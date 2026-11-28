@@ -35,7 +35,7 @@ Ces 4 conteneurs tournent dans `network_mode: "service:sentinel-dvpn"`, **sans p
 
 > **Résilience** : si l'un des 4 micro-services est arrêté ou indisponible, `osint-hub` bascule silencieusement sans bloquer l'investigation principale (fallback gracieux).
 
-> **Budget du Hub** : `osint-hub` (`mem_limit: 128m`) sert désormais l'interface flux « Twitter-like » (mono-fichier `index.html`, zéro dépendance, servi avec `Cache-Control: no-store` — l'UI affichée est toujours la dernière poussée, aucun cache navigateur vieilli) et la table `term_index` (boucle d'auto-enrichissement des termes, bornée — voir [03](03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md) §2.4). Le cache d'arbres LRU (16 entrées) reste inchangé.
+> **Budget du Hub** : `osint-hub` (`mem_limit: 128m`) sert désormais l'interface flux « Twitter-like » (mono-fichier `index.html`, zéro dépendance, servi avec `Cache-Control: no-store` — l'UI affichée est toujours la dernière poussée, aucun cache navigateur vieilli) et la table `term_index` (boucle d'auto-enrichissement des termes, bornée — voir [03](03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md) §2.4). Le cache d'arbres LRU (16 entrées) reste inchangé. `index.html` est de plus **monté en lecture seule** dans le conteneur hub (`compose.yml`) : toute mise à jour du dépôt est servie en live. Après un `git pull`, `./osint-stack.sh` **reconstruit automatiquement** les images locales dont les sources sont plus récentes que l'image (`should_build_local`) et **recrée les conteneurs** encore accrochés à l'ancienne image (`reconcile_container_image`).
 
 ---
 

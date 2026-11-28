@@ -12,6 +12,8 @@ Ce dossier contient **l'intégralité de la plateforme OSINT V2** (**10 conteneu
 
 Ce script unique installe les dépendances système (`podman`, `podman-compose`, `curl`), active `podman.socket`, détecte votre UID/SELinux, charge ou construit les 9 conteneurs et démarre toute la stack — avec **connexion automatique au tunnel VPN gratuit le plus performant (7 essais en cascade)** dès le démarrage.
 
+> **Mise à jour après un `git pull`** : relancez simplement `./osint-stack.sh`. Les images locales dont les sources sont plus récentes que l'image sont **reconstruites automatiquement**, les conteneurs concernés **recréés sur la nouvelle image** (une image locale n'est pas un volume : supprimer conteneur/volumes ne suffit pas, le script le fait tout seul), et le front-end `containers/hub/index.html` est **monté en lecture seule** dans le conteneur hub — `app.py` le relit à chaque `GET /` (servi avec `Cache-Control: no-store`), donc l'UI affichée est toujours la dernière version du dépôt.
+
 ---
 
 ## Interfaces graphiques locales (`127.0.0.1` uniquement)

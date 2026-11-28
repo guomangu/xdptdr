@@ -10,6 +10,11 @@
 #   ./osint-stack.sh status         # Affiche l'état des conteneurs et les URLs locales
 #   ./osint-stack.sh logs [svc]     # Affiche les journaux en temps réel
 #   ./osint-stack.sh update         # Met à jour et reconstruit les images puis relance
+#
+#   Après un `git pull` : relancez simplement ./osint-stack.sh — les images locales dont
+#   les sources sont plus récentes que l'image sont reconstruites automatiquement, les
+#   conteneurs concernés sont recréés sur la nouvelle image, et le front-end index.html
+#   est monté en lecture seule dans le conteneur hub (servi en live à chaque GET /).
 #   ./osint-stack.sh export-images  # Exporte les images conteneurs dans ./images/ (mode hors-ligne)
 #   ./osint-stack.sh check-ip       # Teste l'IP sortante / Kill Switch depuis SpiderFoot
 #   ./osint-stack.sh help           # Affiche cette aide
@@ -229,12 +234,61 @@ load_local_image_archives() {
     return "${loaded}"
 }
 
+# Vrai si un fichier du contexte de build (Containerfile inclus) est plus récent que la
+# création de l'image → l'image locale est obsolète après un `git pull` (rebuild requis).
+sources_newer_than_image() {
+    local img="$1" ctx="$2"
+    if ! podman image exists "${img}"; then return 0; fi
+    local img_created img_epoch newest_src
+    img_created="$(podman image inspect "${img}" --format '{{.Created}}' 2>/dev/null || true)"
+    [ -n "${img_created}" ] || return 0
+    img_epoch="$(date -d "${img_created}" +%s 2>/dev/null || echo 0)"
+    [ "${img_epoch}" -gt 0 ] || return 0
+    newest_src="$(find "${ctx}" -type f -printf '%T@\n' 2>/dev/null | sort -nr | head -1 | cut -d. -f1)"
+    [ -n "${newest_src}" ] || return 1
+    [ "${newest_src}" -gt "${img_epoch}" ]
+}
+
+# Décide s'il faut (re)construire une image locale (jamais en mode archives hors-ligne).
+should_build_local() {
+    local img="$1" ctx="$2" force="$3" offline="$4"
+    if [ "${force}" = "true" ]; then return 0; fi
+    if ! podman image exists "${img}"; then return 0; fi
+    if [ "${offline}" = "true" ]; then return 1; fi
+    sources_newer_than_image "${img}" "${ctx}"
+}
+
+# Si le conteneur tourne encore sur une ancienne version de l'image, on le supprime :
+# `compose up -d` le recrée aussitôt sur la nouvelle image (plus de suppression manuelle).
+reconcile_container_image() {
+    local cname="$1" img="$2"
+    if ! podman container exists "${cname}" 2>/dev/null; then return 0; fi
+    local running_img want_img
+    running_img="$(podman inspect "${cname}" --format '{{.Image}}' 2>/dev/null || true)"
+    want_img="$(podman image inspect "${img}" --format '{{.Id}}' 2>/dev/null || true)"
+    if [ -n "${running_img}" ] && [ -n "${want_img}" ] && [ "${running_img}" != "${want_img}" ]; then
+        info "Image ${img} reconstruite : recréation du conteneur ${cname} sur la nouvelle image..."
+        podman rm -f "${cname}" >/dev/null 2>&1 || true
+    fi
+    return 0
+}
+
 provision_containers() {
     local force_rebuild="${1:-false}"
 
     # Si des archives .tar sont présentes dans ./images/ et qu'on ne force pas un rebuild, on les charge d'abord
     if [ "${force_rebuild}" = "false" ]; then
         load_local_image_archives || true
+    fi
+
+    # Mode hors-ligne : avec des archives .tar présentes, on ne tente jamais de rebuild
+    # (pas de réseau) — on fait confiance aux images chargées depuis ./images/.
+    local offline_archives="false"
+    if [ -d "${IMAGES_DIR}" ]; then
+        shopt -s nullglob
+        local _tars=("${IMAGES_DIR}"/*.tar)
+        shopt -u nullglob
+        if [ "${#_tars[@]}" -gt 0 ]; then offline_archives="true"; fi
     fi
 
     # 1. Portainer CE
@@ -262,7 +316,7 @@ provision_containers() {
     fi
 
     # 2. Sentinel dVPN (basé sur ghcr.io/sentinel-official/sentinel-dvpncli:latest + Web UI)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_SENTINEL}"; then
+    if should_build_local "${IMG_SENTINEL}" "${SCRIPT_DIR}/containers/sentinel" "${force_rebuild}" "${offline_archives}"; then
         info "Construction de l'image Sentinel dVPN + Web UI (${IMG_SENTINEL})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
@@ -275,7 +329,7 @@ provision_containers() {
     fi
 
     # 4. SpiderFoot OSINT (construit depuis le dépôt officiel smicallef/spiderfoot)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_SPIDERFOOT}"; then
+    if should_build_local "${IMG_SPIDERFOOT}" "${SCRIPT_DIR}/containers/spiderfoot" "${force_rebuild}" "${offline_archives}"; then
         info "Construction de l'image SpiderFoot OSINT (${IMG_SPIDERFOOT})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
@@ -288,7 +342,7 @@ provision_containers() {
     fi
 
     # 5. Interface Centrale OSINT Hub (port 8090)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_HUB}"; then
+    if should_build_local "${IMG_HUB}" "${SCRIPT_DIR}/containers/hub" "${force_rebuild}" "${offline_archives}"; then
         info "Construction de l'interface centrale OSINT Hub (${IMG_HUB})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
@@ -301,7 +355,7 @@ provision_containers() {
     fi
 
     # 6. Micro-conteneur SOCMINT (port interne 8091 — Maigret + Holehe)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_SOCMINT}"; then
+    if should_build_local "${IMG_SOCMINT}" "${SCRIPT_DIR}/containers/socmint" "${force_rebuild}" "${offline_archives}"; then
         info "Construction du micro-conteneur SOCMINT (${IMG_SOCMINT})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
@@ -314,7 +368,7 @@ provision_containers() {
     fi
 
     # 7. Micro-conteneur Headless Renderer (port interne 8092 — Chromium headless)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_RENDERER}"; then
+    if should_build_local "${IMG_RENDERER}" "${SCRIPT_DIR}/containers/renderer" "${force_rebuild}" "${offline_archives}"; then
         info "Construction du micro-conteneur Headless Renderer (${IMG_RENDERER})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
@@ -327,7 +381,7 @@ provision_containers() {
     fi
 
     # 8. Micro-conteneur Document Forensics (port interne 8093 — ExifTool + Poppler + OCR)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_FORENSICS}"; then
+    if should_build_local "${IMG_FORENSICS}" "${SCRIPT_DIR}/containers/forensics" "${force_rebuild}" "${offline_archives}"; then
         info "Construction du micro-conteneur Document Forensics (${IMG_FORENSICS})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
@@ -340,7 +394,7 @@ provision_containers() {
     fi
 
     # 9. Micro-conteneur Tor-over-VPN (SOCKS5 interne 127.0.0.1:9050 — Dark Web .onion)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_TOR}"; then
+    if should_build_local "${IMG_TOR}" "${SCRIPT_DIR}/containers/tor" "${force_rebuild}" "${offline_archives}"; then
         info "Construction du micro-conteneur Tor-over-VPN (${IMG_TOR})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
@@ -351,6 +405,16 @@ provision_containers() {
     else
         ok "Image déjà présente : ${IMG_TOR}"
     fi
+
+    # Recrée les conteneurs qui tournent encore sur une ancienne image (ex. après un
+    # `git pull` + rebuild) : `compose up -d` les recrée aussitôt sur la nouvelle image.
+    reconcile_container_image "sentinel-dvpn" "${IMG_SENTINEL}" || true
+    reconcile_container_image "spiderfoot-osint" "${IMG_SPIDERFOOT}" || true
+    reconcile_container_image "osint-hub" "${IMG_HUB}" || true
+    reconcile_container_image "osint-socmint" "${IMG_SOCMINT}" || true
+    reconcile_container_image "osint-renderer" "${IMG_RENDERER}" || true
+    reconcile_container_image "osint-forensics" "${IMG_FORENSICS}" || true
+    reconcile_container_image "osint-tor" "${IMG_TOR}" || true
 
     ok "Toutes les images conteneurs sont prêtes."
 }
