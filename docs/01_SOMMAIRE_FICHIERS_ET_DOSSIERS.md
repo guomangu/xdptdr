@@ -10,7 +10,7 @@ Ce document constitue le **point d'entrée cartographique** du projet `osint-hub
 | :--- | :--- | :--- |
 | Modifier un endpoint REST, un outil MCP ou le schéma SQLite | [03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md](03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md) | `containers/hub/app.py`, `vault.py`, `mcp_server.py` |
 | Modifier la détection multi-termes, les tags, le scoring ou l'arbre récursif | [04_MOTEUR_TAXONOMIE_ARBRE_ET_SCORING.md](04_MOTEUR_TAXONOMIE_ARBRE_ET_SCORING.md) | `containers/hub/taxonomy.py`, `tree_engine.py` |
-| Modifier l'interface Web, les filtres bi-axiaux, l'accordéon arbre ou le graphe Canvas | [02_GUIDE_FORMATION_HUMAINS.md](02_GUIDE_FORMATION_HUMAINS.md) | `containers/hub/index.html` |
+│   └── index.html                         # SPA sans dépendance : page unique « Investigation » (ex-Flux + ex-Recherche fusionnées : barre de recherche + autocomplétion, 4 zones séparées dont ✅ recherchées / 🚫 rejetées, en-tête réductible, 1 recherche max toujours affichée, résultats en cartes par source + cluster « Profil » des résultats validés exportable, micro-tags display_chips cliquables dont SIREN/SIRET, pivot sur une info, type modifiable au clic, enrichissement Internet par résultat) + Graphe Canvas & Arbitrage conflits
 | Modifier le tunnel dVPN, le Kill Switch, les micro-services, HMAC ou `compose.yml` | [05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md](05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md) | `compose.yml`, `osint-stack.sh`, `sentinel-entrypoint.sh`, `containers/{sentinel,socmint,renderer,forensics}/*` |
 
 ---
