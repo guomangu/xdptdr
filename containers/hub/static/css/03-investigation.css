@@ -250,3 +250,6 @@
   background: rgba(0,186,124,0.12); padding: 1px 6px; border-radius: 999px;
 }
 .linked-citation-item .lc-quote { color: var(--muted); font-style: italic; word-break: break-word; }
+.val-links-list { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 2px 0; }
+.lc-pivot { font-size: 0.72rem; font-weight: 700; color: var(--accent); text-decoration: none; }
+.lc-pivot:hover { text-decoration: underline; }

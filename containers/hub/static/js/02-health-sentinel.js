@@ -108,7 +108,8 @@ async function pollLiveScan(scanId) {
     const mins = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
     const secs = String(elapsedSec % 60).padStart(2, '0');
 
-    badge.textContent = st;
+    const labelMap = {FINISHED: 'TERMINÉ', RUNNING: 'EN COURS', STARTING: 'DÉMARRAGE', ABORTED: 'ARRÊTÉ', 'ABORT-REQUESTED': 'ARRÊT...', 'ERROR-FAILED': 'ERREUR'};
+    badge.textContent = labelMap[st] || st;
     badge.className = 'badge ' + (
       st === 'FINISHED' ? 'b-ok' :
       (st === 'ABORTED' || st === 'ERROR-FAILED' ? 'b-err' :

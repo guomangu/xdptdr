@@ -62,21 +62,21 @@ function _renderNativeInfoRow(c, valSet, rejSet) {
   const isRej = rejSet.has(key);
   const tier = _normTier(c.tier);
   const rk = regData(c);
-  const bs = c.bestSource || {};
+  const valListHtml = typeof renderValidatedLinksListHtml === 'function' ? renderValidatedLinksListHtml(c.matchedValidatedTokens) : '';
   const citesHtml = typeof renderLinkedCitationsHtml === 'function'
-    ? renderLinkedCitationsHtml(c.linkedCitations, 2)
+    ? renderLinkedCitationsHtml(c.linkedCitations, 3)
     : (c.citation ? `<div class="pt-card-quote">« ${esc(c.citation)} »</div>` : '');
   return `<div class="native-info-row${isVal ? ' is-val' : (isRej ? ' is-rej' : '')}">
     <div class="native-info-main">
       <div class="row" style="gap:6px; align-items:center;">
         <span class="chip-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${tier}" data-kind="${esc(c.kind || '')}" title="Changer le type">${esc(fluxKindLabel(c.kind))}</span>
         <strong style="font-size:0.88rem; word-break:break-word;">${esc(c.label)}</strong>
-        ${c.validatedLinksCount > 0 ? `<span class="badge b-ok" style="font-size:0.68rem;" title="Liens existants avec vos informations validées">🔗 ${c.validatedLinksCount} lien(s)</span>` : ''}
-        <span class="badge b-info" style="font-size:0.68rem;">×${c.count} src</span>
+        ${c.socialPivot && c.socialPivot.profileUrl ? `<a class="lc-pivot" href="${esc(c.socialPivot.profileUrl)}" target="_blank" rel="noreferrer" title="Compte pivot identifié">👤 ${esc(c.socialPivot.account || c.socialPivot.platform)} ↗</a>` : ''}
         ${c.evidence ? `<span class="badge b-ok" style="font-size:0.68rem;">★${c.evidence}</span>` : ''}
         ${isVal ? `<span class="badge b-ok" style="font-size:0.68rem;">✓ Validé</span>` : ''}
         ${isRej ? `<span class="badge b-err" style="font-size:0.68rem;">✕ Refusé</span>` : ''}
       </div>
+      ${valListHtml}
       ${citesHtml}
     </div>
     <div class="native-info-acts">
@@ -137,14 +137,15 @@ function renderFluxFeed() {
   }
 
   if (_nativeMode === 'rarity') {
-    // Arbre d'Information Natif priorisé par liens validés puis rareté
+    // Arbre d'Information Natif : ne repropose JAMAIS les informations déjà validées (sauf filtre explicite 'validated')
     const infos = _aggregateChips(filteredFindings)
       .sort((a, b) => _compareInfosByPriority(a, b, Math.max(1, filteredFindings.length)))
       .filter(c => {
         const k = normMatchKey(c.token);
-        if (_nativeStatusFilter === 'pending' && (valSet.has(k) || rejSet.has(k))) return false;
-        if (_nativeStatusFilter === 'validated' && !valSet.has(k)) return false;
-        if (_nativeStatusFilter === 'rejected' && !rejSet.has(k)) return false;
+        if (_nativeStatusFilter === 'validated') return valSet.has(k);
+        if (_nativeStatusFilter === 'rejected') return rejSet.has(k);
+        // Par défaut (pending / all / signal) : masquer ce qui est déjà validé ou refusé
+        if (valSet.has(k) || rejSet.has(k)) return false;
         if (_nativeFilterQ) {
           const hay = `${c.token} ${c.label} ${c.kind} ${c.citation || ''} ${(c.sources || []).map(s => s.host + ' ' + s.url).join(' ')}`;
           if (!matchesQ(hay)) return false;

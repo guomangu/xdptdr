@@ -313,17 +313,81 @@ function countValidatedLinksForFinding(lf) {
   return {count: matched.length, matchedTokens: matched};
 }
 
-function renderLinkedCitationsHtml(linkedCitations, maxItems) {
-  const list = (linkedCitations || []).slice(0, maxItems || 2);
+const _SOCIAL_NOISE_SEGMENTS = new Set([
+  'posts', 'post', 'photos', 'photo', 'videos', 'video', 'watch', 'reel', 'reels',
+  'story.php', 'permalink.php', 'sharer', 'share', 'likes', 'comments', 'groups',
+  'events', 'marketplace', 'hashtag', 'explore', 'search', 'status', 'p', 'tv',
+]);
+
+// Repère le compte/profil pivot canonique sur un réseau social (regroupe 38 likes/posts -> 1 seul compte pivot)
+function extractSocialAccountPivot(url) {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    const rd = extractRootDomain(u.hostname);
+    const segs = u.pathname.split('/').filter(Boolean);
+    if (rd === 'facebook.com' || rd === 'fb.com') {
+      const pid = u.searchParams.get('id');
+      if ((segs[0] === 'profile.php' || segs[0] === 'people') && pid) {
+        return {platform: 'facebook.com', account: 'id:' + pid, profileUrl: `https://www.facebook.com/profile.php?id=${encodeURIComponent(pid)}`};
+      }
+      if (segs[0] === 'people' && segs[1]) {
+        const tail = segs[2] ? '/' + segs[2] : '';
+        return {platform: 'facebook.com', account: segs[1], profileUrl: `https://www.facebook.com/people/${segs[1]}${tail}`};
+      }
+      if (segs[0] && !_SOCIAL_NOISE_SEGMENTS.has(segs[0].toLowerCase())) {
+        return {platform: 'facebook.com', account: segs[0], profileUrl: `https://www.facebook.com/${segs[0]}`};
+      }
+      return {platform: 'facebook.com', account: '', profileUrl: ''};
+    }
+    if (rd === 'linkedin.com' && (segs[0] === 'in' || segs[0] === 'company') && segs[1]) {
+      return {platform: 'linkedin.com', account: segs[1], profileUrl: `https://www.linkedin.com/${segs[0]}/${segs[1]}`};
+    }
+    if ((rd === 'instagram.com' || rd === 'x.com' || rd === 'twitter.com' || rd === 'github.com' || rd === 'tiktok.com') && segs[0] && !_SOCIAL_NOISE_SEGMENTS.has(segs[0].toLowerCase())) {
+      const handle = segs[0].replace(/^@/, '');
+      return {platform: rd, account: '@' + handle, profileUrl: `https://${rd}/${segs[0]}`};
+    }
+    if (rd === 'youtube.com' && segs[0] && (segs[0].startsWith('@') || segs[0] === 'channel' || segs[0] === 'c')) {
+      const acc = segs[0].startsWith('@') ? segs[0] : (segs[1] || segs[0]);
+      return {platform: 'youtube.com', account: acc, profileUrl: `https://www.youtube.com/${segs[0]}${segs[0].startsWith('@') ? '' : '/' + (segs[1] || '')}`};
+    }
+    if (rd === 'reddit.com' && (segs[0] === 'u' || segs[0] === 'user') && segs[1]) {
+      return {platform: 'reddit.com', account: 'u/' + segs[1], profileUrl: `https://www.reddit.com/user/${segs[1]}`};
+    }
+  } catch (e) {}
+  return null;
+}
+
+function renderValidatedLinksListHtml(matchedTokens) {
+  const list = Array.isArray(matchedTokens) ? matchedTokens.filter(Boolean) : [];
   if (!list.length) return '';
-  return `<div class="linked-citations">${list.map(lc => {
+  return `<div class="val-links-list" title="Toutes les informations validées reliées à cette proposition">
+    <span class="muted" style="font-size:0.7rem; font-weight:700;">Liens validés (${list.length}) :</span>
+    ${list.map(t => `<span class="badge b-ok" style="font-size:0.68rem;">✓ ${esc(t)}</span>`).join('')}
+  </div>`;
+}
+
+function renderLinkedCitationsHtml(linkedCitations, maxItems) {
+  const all = linkedCitations || [];
+  if (!all.length) return '';
+  const limit = maxItems || 3;
+  const renderOne = lc => {
     const tokensBadge = (lc.matchedTokens && lc.matchedTokens.length)
-      ? `<span class="lc-match">🔗 ${lc.matchedTokens.slice(0, 3).map(esc).join(' · ')}</span>`
+      ? `<span class="lc-match">🔗 ${lc.matchedTokens.map(esc).join(' · ')}</span>`
       : '';
     const linkHtml = lc.url
       ? `<a href="${esc(lc.url)}" target="_blank" rel="noreferrer" title="${esc(lc.title || lc.url)}">${esc(lc.host || 'source')} ↗</a>`
       : `<span class="muted">${esc(lc.host || 'source')}</span>`;
+    const pivHtml = (lc.socialPivot && lc.socialPivot.profileUrl)
+      ? `<a class="lc-pivot" href="${esc(lc.socialPivot.profileUrl)}" target="_blank" rel="noreferrer" title="Compte pivot identifié">👤 ${esc(lc.socialPivot.account || lc.socialPivot.platform)} ↗</a>`
+      : '';
     const quoteText = String(lc.snippet || lc.title || '').slice(0, 180);
-    return `<div class="linked-citation-item"><div class="lc-hdr">${linkHtml} ${tokensBadge}</div>${quoteText ? `<div class="lc-quote">« ${esc(quoteText)} »</div>` : ''}</div>`;
-  }).join('')}</div>`;
+    return `<div class="linked-citation-item"><div class="lc-hdr">${linkHtml} ${pivHtml} ${tokensBadge}</div>${quoteText ? `<div class="lc-quote">« ${esc(quoteText)} »</div>` : ''}</div>`;
+  };
+  const head = all.slice(0, limit).map(renderOne).join('');
+  const rest = all.slice(limit);
+  const moreHtml = rest.length
+    ? `<details class="lc-more"><summary class="muted" style="font-size:0.7rem; cursor:pointer;">+ ${rest.length} autre(s) citation(s) liée(s)</summary>${rest.map(renderOne).join('')}</details>`
+    : '';
+  return `<div class="linked-citations">${head}${moreHtml}</div>`;
 }

@@ -1975,6 +1975,11 @@ def build_display_chips(finding, max_chips=14, term_lookup=None):
         _add("handle", "@", handle, handle, "unique")
     host = extract_host(url) or (value if DOMAIN_RE.match(value or "") else "")
     if host:
+        try:
+            import vault_correlator
+            host = vault_correlator.extract_root_domain(host) or host
+        except Exception:
+            pass
         _add("domain", "🌐", host, host, "unique")
     if IPV4_RE.match(value or ""):
         _add("ip", "🖧️", value, value, "unique")

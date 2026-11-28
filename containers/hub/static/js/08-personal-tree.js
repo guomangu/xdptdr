@@ -82,65 +82,59 @@ function _aggregateChips(items) {
     if (host && rejDomains.has(host)) return;
     const lfConf = lf.confidence ?? lf.anchor_score ?? 0.5;
     const vlinks = typeof countValidatedLinksForFinding === 'function' ? countValidatedLinksForFinding(lf) : {count: 0, matchedTokens: []};
+    const spiv = typeof extractSocialAccountPivot === 'function' ? extractSocialAccountPivot(lf.url || '') : null;
+    const dedupSrcKey = (spiv && spiv.account) ? `${spiv.platform}:${spiv.account.toLowerCase()}` : (host || lf.source || lf.url || '');
     (lf.display_chips || []).forEach(c => {
-      const key = normMatchKey(c.token || c.label || '');
+      const inferredKind = c.kind || fluxInferKind(c.token || '');
+      let rawTok = String(c.token || c.label || '').trim();
+      let rawLbl = String(c.label || c.token || '').trim();
+      if (inferredKind === 'domain' || fluxInferKind(rawTok) === 'domain') {
+        const rd = extractRootDomain(rawTok);
+        if (rd) { if (rejDomains.has(rd)) return; rawTok = rd; rawLbl = rd; }
+      }
+      const key = normMatchKey(rawTok);
       if (!key) return;
       const tier = _normTier(c.tier);
       const cur = map.get(key) || {
-        token: String(c.token || c.label),
-        label: c.label || String(c.token || ''),
-        icon: c.icon || '',
-        kind: c.kind || fluxInferKind(c.token || ''),
-        tier,
-        count: 0,
-        evidence: evid[key] || 0,
-        maxConf: 0,
-        sources: [],
-        bestSource: null,
-        citation: '',
-        _valLinksSet: new Set(),
-        validatedLinksCount: 0,
-        linkedCitations: [],
+        token: rawTok, label: rawLbl, icon: c.icon || '', kind: inferredKind, tier,
+        count: 0, evidence: evid[key] || 0, maxConf: 0, sources: [], bestSource: null, citation: '',
+        _valLinksSet: new Set(), _domainsSet: new Set(), validatedLinksCount: 0, distinctDomainsCount: 0, socialPivot: null, linkedCitations: [],
       };
       cur.count++;
+      if (host) cur._domainsSet.add(host);
       if ((_TIER_RANK[tier] || 0) > (_TIER_RANK[cur.tier] || 0)) cur.tier = tier;
       if (c.kind && c.kind !== 'keyword') cur.kind = c.kind;
+      if (spiv && spiv.profileUrl && !cur.socialPivot) cur.socialPivot = spiv;
       (vlinks.matchedTokens || []).forEach(mt => cur._valLinksSet.add(mt));
       cur.validatedLinksCount = cur._valLinksSet.size;
-      const s = {
-        url: lf.url || '',
-        title: lf.title || '',
-        source: lf.source || '',
-        host: host || lf.source || '',
-        snippet: lf.snippet || lf.title || '',
-        findingId: lf.id || '',
-        confidence: lfConf,
-        matchedTokens: vlinks.matchedTokens || [],
-      };
+      const s = {url: lf.url || '', title: lf.title || '', source: lf.source || '', host: host || lf.source || '', snippet: lf.snippet || lf.title || '', findingId: lf.id || '', confidence: lfConf, matchedTokens: vlinks.matchedTokens || [], socialPivot: spiv, dedupSrcKey};
       if (!cur.bestSource || s.matchedTokens.length > (cur.bestSource.matchedTokens || []).length || (s.matchedTokens.length === (cur.bestSource.matchedTokens || []).length && lfConf > cur.maxConf)) {
-        cur.maxConf = lfConf;
-        cur.bestSource = s;
-        cur.citation = lf.snippet || lf.title || '';
+        cur.maxConf = lfConf; cur.bestSource = s; cur.citation = lf.snippet || lf.title || '';
       }
-      if (cur.sources.length < 6 && (lf.url || lf.source)) {
-        if (!cur.sources.some(x => x.host === s.host && x.url === s.url)) cur.sources.push(s);
-      }
-      if (cur.linkedCitations.length < 3 && (s.snippet || s.title) && !cur.linkedCitations.some(x => x.host === s.host && x.url === s.url)) {
-        cur.linkedCitations.push({host: s.host, url: s.url, title: s.title, snippet: s.snippet, matchedTokens: s.matchedTokens});
+      if (cur.sources.length < 8 && (lf.url || lf.source) && !cur.sources.some(x => x.dedupSrcKey === dedupSrcKey)) cur.sources.push(s);
+      if (cur.linkedCitations.length < 6 && (s.snippet || s.title)) {
+        const idx = cur.linkedCitations.findIndex(x => x.dedupSrcKey === dedupSrcKey);
+        const entry = {host: s.host, url: s.url, title: s.title, snippet: s.snippet, matchedTokens: s.matchedTokens, socialPivot: spiv, dedupSrcKey};
+        if (idx < 0) cur.linkedCitations.push(entry);
+        else if (s.matchedTokens.length > cur.linkedCitations[idx].matchedTokens.length) cur.linkedCitations[idx] = entry;
       }
       map.set(key, cur);
     });
   });
   return Array.from(map.values()).map(cur => {
     cur.matchedValidatedTokens = Array.from(cur._valLinksSet || []);
-    delete cur._valLinksSet;
+    cur.distinctDomainsCount = Math.max(1, (cur._domainsSet || new Set()).size);
+    delete cur._valLinksSet; delete cur._domainsSet;
     cur.linkedCitations.sort((a, b) => (b.matchedTokens.length - a.matchedTokens.length));
     return cur;
   });
 }
+const _IDENTITY_KIND_W = {person: 5, name: 5, email: 5, phone: 5, handle: 4, siren: 4, siret: 4, uid: 4, domain: 3, location: 2, role: 2, date: 2, postal: 2, keyword: 1};
 function _compareInfosByPriority(a, b, total) {
+  // 1. Nombre de liens validés  2. Nombre de domaines racines distincts (jamais gonflé par 38 likes FB)  3. Pertinence identité  4. Rareté
   return (b.validatedLinksCount - a.validatedLinksCount)
-    || ((b.sources || []).length - (a.sources || []).length)
+    || (b.distinctDomainsCount - a.distinctDomainsCount)
+    || ((_IDENTITY_KIND_W[b.kind] || 1) - (_IDENTITY_KIND_W[a.kind] || 1))
     || (_rarityScore(b, total) - _rarityScore(a, total));
 }
 // Rareté : tier élevé + faible fréquence + preuves ★ = terme discriminant (intéressant) ; fréquent/commun = moins intéressant
@@ -161,7 +155,7 @@ function renderInfoChip(c) {
   return `<button type="button" class="micro-tag tier-${esc(tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(tier)}" data-kind="${esc(c.kind || '')}"
     title="Valider « ${esc(c.token)} » (${esc(fluxKindLabel(c.kind))}) — ajouter à l'Arbre Personnel Validé">
     <span class="tag-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${esc(tier)}" data-kind="${esc(c.kind || '')}" title="Changer le type">${esc(fluxKindLabel(c.kind))}</span>
-    <span>${esc(c.label)}</span>${c.count > 1 ? `<span class="cnt">×${c.count}</span>` : ''}${c.evidence ? `<span class="ev">★${c.evidence}</span>` : ''}
+    <span>${esc(c.label)}</span>${c.evidence ? `<span class="ev">★${c.evidence}</span>` : ''}
     <span class="tag-act ok" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur cette info">⇄</span>
     <span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Refuser cette info">✕</span>
   </button>`;
@@ -213,6 +207,17 @@ function triageReject(regId) {
   const info = _actionStore.get(regId);
   if (!info) return;
   const bs = info.bestSource || {};
+  const isDom = info.kind === 'domain' || fluxInferKind(info.token || '') === 'domain';
+  if (isDom) {
+    const rd = extractRootDomain(info.token);
+    if (rd) {
+      if (!HubState.rejectedDomains) HubState.rejectedDomains = new Set();
+      HubState.rejectedDomains.add(rd);
+      if (HubState.invId && typeof dispatchAsyncAction === 'function') {
+        dispatchAsyncAction('triage_reject_source', {domain: rd}, {targetBlock: 'bloc-2-triage'});
+      }
+    }
+  }
   fluxRefuseValue(info.token, info.kind, {
     label: info.label,
     tier: info.tier,
@@ -378,19 +383,22 @@ function renderPersonalTree() {
       const first = queue[0];
       const rk = regData(first);
       const bs = first.bestSource || {};
+      const valListHtml = typeof renderValidatedLinksListHtml === 'function' ? renderValidatedLinksListHtml(first.matchedValidatedTokens) : '';
       const citesHtml = typeof renderLinkedCitationsHtml === 'function'
-        ? renderLinkedCitationsHtml(first.linkedCitations, 2)
+        ? renderLinkedCitationsHtml(first.linkedCitations, 3)
         : `<div class="triage-quote">« ${esc(first.citation || bs.snippet || bs.title || '')} »</div>`;
       return `<div class="triage-card tier-${tierObj.key}">
         <div class="triage-card-top">
           <span class="tier-pill tier-${tierObj.key}">${tierObj.label}</span>
-          ${first.validatedLinksCount > 0 ? `<span class="badge b-ok" title="Nombre de liens avec vos informations validées">🔗 ${first.validatedLinksCount} lien(s)</span>` : ''}
-          <span class="muted">1 / ${queue.length} · ×${first.count} src</span>
+          ${first.validatedLinksCount > 0 ? `<span class="badge b-ok" title="Nombre total d'informations validées reliées">🔗 ${first.validatedLinksCount} lien(s) validé(s)</span>` : ''}
+          <span class="muted">1 / ${queue.length}</span>
         </div>
         <div class="triage-val-row">
           <span class="chip-kind" data-action="set-kind" data-token="${esc(first.token)}" data-tier="${tierObj.key}" data-kind="${esc(first.kind || '')}" title="Changer le type">${esc(fluxKindLabel(first.kind))}</span>
           <span class="triage-val">${esc(first.label)}</span>
+          ${first.socialPivot && first.socialPivot.profileUrl ? `<a class="lc-pivot" href="${esc(first.socialPivot.profileUrl)}" target="_blank" rel="noreferrer" title="Compte social pivot (valider 1 seule fois)">👤 ${esc(first.socialPivot.account || first.socialPivot.platform)} ↗</a>` : ''}
         </div>
+        ${valListHtml}
         ${citesHtml}
         <div class="triage-actions">
           <button type="button" class="btn-ok" onclick="triageValidate('${rk}')">✓ Valider</button>
