@@ -10,6 +10,9 @@ RUN pip install --no-cache-dir maigret holehe
 
 WORKDIR /opt/socmint
 COPY worker.py /opt/socmint/worker.py
+COPY signatures.py /opt/socmint/signatures.py
+COPY torproxy.py /opt/socmint/torproxy.py
+COPY signatures_lite.json /opt/socmint/signatures_lite.json
 
 EXPOSE 8091
 

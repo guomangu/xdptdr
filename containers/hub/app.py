@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import apikeys
+import connector_result
 import darkweb
 import deep_sources
 import export_service
@@ -3122,6 +3123,24 @@ class HubHandler(BaseHTTPRequestHandler):
             mode = str(body.get("mode", "auto")).strip().lower()
             inv_id = str(body.get("inv_id", "")).strip()
             self._send_json(run_socmint_sync(target, mode=mode, inv_id=inv_id))
+            return
+
+        # --- LOT 4 : callback streaming socmint-worker (hits énumération keyless, temps réel) ---
+        if parsed.path == "/api/socmint/callback":
+            inv_id = str(body.get("inv_id", "")).strip() or "socmint"
+            target = str(body.get("target", "") or body.get("query", "")).strip()
+            raw_results = body.get("results") if isinstance(body.get("results"), list) else [body]
+
+            def _pub(i, e, d):
+                sse_bus.publish(i, "socmint_hit", d)
+                sse_bus.publish(i, "finding.upserted", {"inv_id": i, "finding": d, "source": "socmint"})
+
+            ingest = connector_result.ingest_connector_results(
+                raw_results, inv_id=inv_id, target=target or "socmint",
+                sse_publish=_pub, sse_event="socmint_hit",
+            )
+            log_activity("socmint", f"Callback énumération keyless : {ingest['ingested']} hit(s) (+{ingest['stored']} au Coffre)")
+            self._send_json({"ok": True, **ingest})
             return
 
         # --- Gestionnaire centralisé de clés API + synchro SpiderFoot ---

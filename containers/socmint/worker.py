@@ -4,6 +4,7 @@ Micro-service SOCMINT (127.0.0.1:8091) — Maigret (pseudos) + Holehe (e-mails).
 Serveur HTTP en bibliothèque standard Python 3.11.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -16,6 +17,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import signatures as sig_engine
 
 PORT = int(os.environ.get("SOCMINT_PORT", "8091"))
 RENDERER_URL = os.environ.get("RENDERER_INTERNAL_URL", "http://127.0.0.1:8092")
@@ -283,6 +286,23 @@ def lookup_username(username, top_sites=150):
         return {"ok": True, "username": u, "count": len(hits), "results": hits[:120]}
 
 
+def _make_http_callback(callback_url):
+    """LOT 4 — stream chaque découverte positive vers le Hub (callback HTTP POST)."""
+    def _cb(result):
+        try:
+            payload = json.dumps({"results": [result]}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                callback_url, data=payload,
+                headers={"Content-Type": "application/json", "User-Agent": "OSINT-Socmint/1.0"},
+                method="POST",
+            )
+            with _DIRECT_OPENER.open(req, timeout=5) as resp:
+                resp.read(1024)
+        except Exception:
+            pass
+    return _cb
+
+
 def lookup_email(email):
     em = (email or "").strip().lower()
     if not _EMAIL_RE.match(em):
@@ -342,7 +362,7 @@ class SocmintHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send_json({"ok": True, "engines": ["maigret", "holehe", "whatsmyname"]})
+            self._send_json({"ok": True, "engines": ["maigret", "holehe", "whatsmyname", "signatures_lite"]})
             return
         self._send_json({"error": "Not found"}, status=404)
 
@@ -355,6 +375,23 @@ class SocmintHandler(BaseHTTPRequestHandler):
         if self.path == "/lookup/email":
             res = lookup_email(body.get("email", ""))
             self._send_json(res)
+            return
+        # LOT 4 : énumération keyless par signatures déclaratives (aucune clé API)
+        if self.path == "/enum/username":
+            username = str(body.get("username", "")).strip()
+            use_tor = bool(body.get("use_tor", False))
+            cb_url = str(body.get("callback_url", "")).strip()
+            cb = _make_http_callback(cb_url) if cb_url else None
+            res = asyncio.run(sig_engine.enum_username(username, use_tor=use_tor, callback=cb))
+            self._send_json({"ok": True, "mode": "enum_username", "username": username, "use_tor": use_tor, "count": len(res), "results": res})
+            return
+        if self.path == "/enum/email":
+            email = str(body.get("email", "")).strip()
+            use_tor = bool(body.get("use_tor", False))
+            cb_url = str(body.get("callback_url", "")).strip()
+            cb = _make_http_callback(cb_url) if cb_url else None
+            res = asyncio.run(sig_engine.enum_email(email, use_tor=use_tor, callback=cb))
+            self._send_json({"ok": True, "mode": "enum_email", "email": email, "use_tor": use_tor, "count": len(res), "results": res})
             return
         self._send_json({"error": "Not found"}, status=404)
 
