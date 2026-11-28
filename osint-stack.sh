@@ -31,6 +31,7 @@ IMG_HUB="localhost/osint-hub:local"
 IMG_SOCMINT="localhost/osint-socmint:local"
 IMG_RENDERER="localhost/osint-renderer:local"
 IMG_FORENSICS="localhost/osint-forensics:local"
+IMG_TOR="localhost/osint-tor:local"
 IMG_SEARXNG="docker.io/searxng/searxng:latest"
 IMG_ARCHIVEBOX="docker.io/archivebox/archivebox:latest"
 IMG_PORTAINER="docker.io/portainer/portainer-ce:latest"
@@ -338,6 +339,19 @@ provision_containers() {
         ok "Image déjà présente : ${IMG_FORENSICS}"
     fi
 
+    # 9. Micro-conteneur Tor-over-VPN (SOCKS5 interne 127.0.0.1:9050 — Dark Web .onion)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_TOR}"; then
+        info "Construction du micro-conteneur Tor-over-VPN (${IMG_TOR})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_TOR}" \
+            -f "${SCRIPT_DIR}/containers/tor/Containerfile" \
+            "${SCRIPT_DIR}/containers/tor"
+    else
+        ok "Image déjà présente : ${IMG_TOR}"
+    fi
+
     ok "Toutes les images conteneurs sont prêtes."
 }
 
@@ -397,7 +411,7 @@ cmd_restart() {
 
 cmd_status() {
     info "État des conteneurs OSINT :"
-    podman ps -a --filter "name=^(osint-hub|sentinel-dvpn|spiderfoot-osint|searxng-osint|archivebox-osint|osint-socmint|osint-renderer|osint-forensics|osint-portainer)$" \
+    podman ps -a --filter "name=^(osint-hub|sentinel-dvpn|spiderfoot-osint|searxng-osint|archivebox-osint|osint-socmint|osint-renderer|osint-forensics|osint-tor|osint-portainer)$" \
         --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
     print_urls
 }
@@ -431,6 +445,7 @@ cmd_export_images() {
         "osint-socmint.tar|${IMG_SOCMINT}" \
         "osint-renderer.tar|${IMG_RENDERER}" \
         "osint-forensics.tar|${IMG_FORENSICS}" \
+        "osint-tor.tar|${IMG_TOR}" \
         "sentinel-dvpn.tar|${IMG_SENTINEL}" \
         "spiderfoot.tar|${IMG_SPIDERFOOT}" \
         "searxng.tar|${IMG_SEARXNG}" \
@@ -470,7 +485,7 @@ Commandes :
   stop | down               Arrête et supprime les conteneurs (conserve toutes les données locales)
   restart                   Redémarre la stack
   status                    Affiche l'état des conteneurs et les URLs locales
-  logs [service]            Affiche les journaux (osint-hub, sentinel-dvpn, spiderfoot, searxng, archivebox, socmint-worker, headless-renderer, doc-forensics, portainer)
+  logs [service]            Affiche les journaux (osint-hub, sentinel-dvpn, spiderfoot, searxng, archivebox, socmint-worker, headless-renderer, doc-forensics, osint-tor, portainer)
   update                    Met à jour / reconstruit les images et recrée les conteneurs
   export-images             Sauvegarde les images en .tar dans ./images/ (copier-coller 100% hors-ligne)
   check-ip                  Vérifie l'IP sortante / le Kill Switch depuis SpiderFoot

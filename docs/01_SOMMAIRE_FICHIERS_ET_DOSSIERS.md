@@ -1,6 +1,6 @@
 # 01 — Sommaire Maître : Inventaire Exhaustif des Fichiers, Modules & Services
 
-Ce document constitue le **point d'entrée cartographique** du projet `osint-hub` (stack OSINT isolée, 9 conteneurs Podman *rootless*, 100 % portable). Il est conçu pour permettre à un **agent IA de développement** de localiser instantanément le fichier exact à lire ou modifier.
+Ce document constitue le **point d'entrée cartographique** du projet `osint-hub` (stack OSINT isolée V2, **10 conteneurs** Podman *rootless*, 100 % portable). Il est conçu pour permettre à un **agent IA de développement** de localiser instantanément le fichier exact à lire ou modifier.
 
 ---
 
@@ -34,10 +34,12 @@ osint/
 │   │   ├── vault.py                           # Coffre SQLite WAL + FTS5, migrations idempotentes, graphe, archives & HMAC
 │   │   ├── taxonomy.py                        # Taxonomie multi-axes (type:*, domain:*, qual:*, src:*), parsing multi-termes & S_anchor
 │   │   ├── tree_engine.py                     # Scoring graphe BFS (S_graph), DSU Union-Find P1, arbre récursif H_norm, Radix & cache LRU
-│   │   ├── webcheck.py                        # Audit passif TLS/X.509 SAN, HTTP headers, technologies, analytics IDs, robots/security.txt
+│   │   ├── webcheck.py                        # Audit passif TLS/X.509 SAN, HTTP headers, technologies, analytics IDs, rel="me", external_uid
+│   │   ├── deep_sources.py                    # Connecteurs Deep Web gratuits sans clé API (Git commits & .keys, PGP HKP, crt.sh, Wayback CDX, Telegram t.me/s/, Pastes)
+│   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
 │   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
-│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 6 outils OSINT aux agents IA
-│   │   └── index.html                         # SPA complète sans dépendance (Arbre Récursif, Filtres bi-axiaux, Graphe Canvas, Console live)
+│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 7 outils OSINT aux agents IA (dont osint_explain_investigation)
+│   │   └── index.html                         # SPA complète sans dépendance (Arbre Récursif, Filtres bi-axiaux, Graphe Canvas, Arbitrage conflits & Chrono-OSINT)
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
 │   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
@@ -54,9 +56,19 @@ osint/
 │   │   ├── Containerfile                      # Chromium headless à la demande, mem_limit: 384m, shm_size: 256m
 │   │   └── renderer.py                        # API interne /health, /render (DOM + screenshot PNG base64)
 │   │
-│   └── forensics/                             # [SERVICE #8] Micro-service Document Forensics (:8093 interne)
-│       ├── Containerfile                      # Alpine 3.20 + ExifTool + Poppler + Tesseract OCR (fra/eng), mem_limit: 128m
-│       └── forensics.py                       # API interne /health, /inspect (EXIF/GPS + texte PDF/OCR + entités)
+│   ├── forensics/                             # [SERVICE #8] Micro-service Document Forensics (:8093 interne)
+│   │   ├── Containerfile                      # Alpine 3.20 + ExifTool + Poppler + Tesseract OCR (fra/eng), mem_limit: 128m
+│   │   └── forensics.py                       # API interne /health, /inspect (EXIF/GPS + texte PDF/OCR + entités)
+│   │
+│   └── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
+│       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
+│
+├── tests/                                     # 5 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
+│   ├── test_taxonomy.py
+│   ├── test_tree_engine.py
+│   ├── test_vault_integrity.py
+│   ├── test_api_contracts.py
+│   └── test_chrono_and_deep_sources.py        # Tests V2 (Deep Web, Dark Web .onion v3, Chrono-OSINT, E.164, Arbitrage & MCP)
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations
@@ -78,7 +90,7 @@ osint/
 
 ---
 
-## 3. Cartographie des 9 services, ports, réseau et budgets mémoire
+## 3. Cartographie des 10 services, ports, réseau et budgets mémoire
 
 | # | Service (`compose.yml`) | Conteneur | Image | Mode réseau | Port(s) | RAM (`mem_limit`) | Persistance |
 | :-: | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
@@ -90,7 +102,8 @@ osint/
 | 6 | `socmint-worker` | `osint-socmint` | `localhost/osint-socmint:local` | `service:sentinel-dvpn` | `8091` (interne uniquement) | `192m` | `tmpfs:/tmp` |
 | 7 | `headless-renderer` | `osint-renderer` | `localhost/osint-renderer:local` | `service:sentinel-dvpn` | `8092` (interne uniquement) | `384m` (`shm: 256m`) | `tmpfs:/tmp` |
 | 8 | `doc-forensics` | `osint-forensics` | `localhost/osint-forensics:local` | `service:sentinel-dvpn` | `8093` (interne uniquement) | `128m` | `tmpfs:/tmp` |
-| 9 | `portainer` | `osint-portainer` | `docker.io/portainer/portainer-ce:latest` | Bridge local | `127.0.0.1:9000` | — | `./portainer-data` |
+| 9 | `osint-tor` | `osint-tor` | `localhost/osint-tor:local` | `service:sentinel-dvpn` | `9050` (SOCKS5 interne uniquement) | `96m` (`read_only`) | `tmpfs:/var/lib/tor` |
+| 10 | `portainer` | `osint-portainer` | `docker.io/portainer/portainer-ce:latest` | Bridge local | `127.0.0.1:9000` | — | `./portainer-data` |
 
 ---
 

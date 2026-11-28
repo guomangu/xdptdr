@@ -1,0 +1,14 @@
+# Micro-conteneur Tor-over-VPN (SOCKS5 127.0.0.1:9050 interne)
+# Partage le namespace réseau de sentinel-dvpn : tous les circuits Tor transitent
+# strictement par le tunnel dVPN (IP réelle jamais exposée, même au garde d'entrée Tor).
+FROM docker.io/library/alpine:3.20
+
+RUN apk add --no-cache tor && \
+    mkdir -p /etc/tor /var/lib/tor && \
+    printf "SocksPort 127.0.0.1:9050\nDataDirectory /var/lib/tor\nAvoidDiskWrites 1\nClientOnly 1\nLog notice stdout\n" > /etc/tor/torrc && \
+    chown -R tor:tor /var/lib/tor /etc/tor/torrc
+
+USER tor
+EXPOSE 9050
+
+ENTRYPOINT ["tor", "-f", "/etc/tor/torrc"]

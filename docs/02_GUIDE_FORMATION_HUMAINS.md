@@ -77,9 +77,10 @@ Disponible à la fois dans **🎯 Recherche & Investigation** et dans **📚 Cof
 
 ---
 
-## 5. Bonnes pratiques OpSec & Portabilité
+## 5. Bonnes pratiques OpSec, Chrono-OSINT, Dark Web & Portabilité
 
-- **Zéro fuite IP** : vérifier que la pastille topbar affiche `VPN ACTIF` + `Kill Switch ON` avant toute investigation sensible.
+- **Zéro fuite IP (`Tor-over-VPN`)** : vérifier que la pastille topbar affiche `VPN ACTIF` + `Kill Switch ON` avant toute investigation sensible. Le 10e conteneur `osint-tor` (`127.0.0.1:9050`) fait transiter ses circuits Tor exclusivement par le tunnel Sentinel dVPN.
+- **Chrono-OSINT & Arbitrage humain** : dans l'onglet **🕸️ Graphe & Timeline**, la frise affiche le cycle de vie (`C:` création, `U:` mise à jour, `X:` fermeture) ainsi que le **profil circadien** (fuseau horaire UTC estimé). Lorsqu'une contradiction `CONFLICTS_WITH` est détectée (anachronisme ou lieu incompatible), utilisez les boutons **✅ Confirmer homonyme distinct** ou **🔗 Forcer la fusion** pour trancher explicitement.
 - **Lecture hors-ligne privilégiée** : utiliser **📖 Lire hors-ligne** (archives locales dans `hub-data/archives/`) pour relire une preuve sans recontacter le serveur distant.
 - **Portabilité par copier-coller** :
   ```bash

@@ -123,6 +123,16 @@ MCP_TOOLS = [
             },
         },
     },
+    {
+        "name": "osint_explain_investigation",
+        "description": "Génère une synthèse structurée d'enquête prête pour agent IA : preuves à plus fort ancrage, chronologie Chrono-OSINT (created/updated/closed + profil circadien), contradictions CONFLICTS_WITH, pivots clés (e-mails, clés SSH/PGP, rel=me, external_uid, .onion) et pistes restantes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "inv_id": {"type": "string", "description": "Identifiant d'investigation à synthétiser (vide = dernière investigation ou coffre global).", "default": ""},
+            },
+        },
+    },
 ]
 
 

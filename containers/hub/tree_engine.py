@@ -13,11 +13,13 @@ Pipeline déterministe :
   7. Cache LRU borné (16 entrées max) invalidé automatiquement à chaque écriture SQLite
 """
 
+import email.utils
 import math
 import re
 import threading
 import urllib.parse
 from collections import Counter, OrderedDict, deque
+from datetime import datetime, timezone
 
 import taxonomy
 
@@ -44,6 +46,15 @@ STRONG_RELATION_TYPES = {
     "CORROBORATES",
     "SHARES_AVATAR",
     "AFFILIATED_WITH",
+    # Relations V2 (pivots cryptographiques, immuables, vérifiés & Chrono-OSINT)
+    "SHARES_SSH_KEY",
+    "SHARES_PGP_KEY",
+    "SAME_PLATFORM_UID",
+    "VERIFIED_LINK",
+    "CO_CREATED_WITH",
+    "MIGRATED_TO",
+    "HAS_EMAIL",
+    "HAS_PHONE",
 }
 
 _CACHE_LOCK = threading.Lock()
@@ -165,6 +176,15 @@ def _extract_technical_pivots(item, target_spec=None):
         author_norm = taxonomy.normalize_text(val)
         if len(author_norm) >= 3:
             pivots.add(("exif_author", author_norm))
+
+    # V2 : Identifiants immuables (`external_uid`) & empreintes SSH/PGP
+    ext_uid = str(item.get("external_uid") or "").strip().lower()
+    if ext_uid:
+        pivots.add(("same_platform_uid", f"{host}:{ext_uid}" if host else ext_uid))
+    if data_type == "type:ssh_key" and len(val) >= 16:
+        pivots.add(("shares_ssh_key", val.lower()))
+    if data_type == "type:pgp_key" and len(val) >= 16:
+        pivots.add(("shares_pgp_key", val.lower()))
 
     return pivots
 
@@ -316,6 +336,29 @@ def enrich_and_score_findings(findings, relations, target_spec, gamma=0.85):
 
         x["family"] = taxonomy.assign_family(x["anchor_score"], x["graph_score"])
 
+    # V2.3 — Pénalité circadienne (-0.15) pour les comptes homonymes décalés de > 7h
+    t_profile = compute_temporal_profile(enriched)
+    peak_utc = t_profile.get("peak_hour_utc")
+    if peak_utc is not None and t_profile.get("samples", 0) >= 3:
+        for x in enriched:
+            if x["family"] == "family:direct":
+                continue
+            item_hours = []
+            for col in ("created_at_ext", "updated_at_ext"):
+                raw_ts = x.get(col) or ""
+                if raw_ts and len(str(raw_ts).strip()) > 10:
+                    dt = parse_utc_datetime(raw_ts)
+                    if dt is not None:
+                        item_hours.append(dt.hour)
+            if item_hours:
+                avg_h = sum(item_hours) / len(item_hours)
+                circ_diff = min(abs(avg_h - peak_utc), 24.0 - abs(avg_h - peak_utc))
+                if circ_diff > 7.0:
+                    x["confidence"] = round(max(0.05, x["confidence"] - 0.15), 4)
+                    if "qual:timezone_mismatch" not in x["tags_list"]:
+                        x["tags_list"] = sorted(set(x["tags_list"] + ["qual:timezone_mismatch"]))
+                        x["tags"] = taxonomy.serialize_tags(x["tags_list"])
+
     return enriched
 
 
@@ -439,6 +482,324 @@ def _has_factual_conflict(attrs_a, attrs_b):
         # Contradiction géographique forte si chaque profil est ancré sur une ville distincte
         return True
     return False
+
+
+# ==============================================================================
+# V2.3 — Moteur Chrono-OSINT (created / updated / closed + Profilage Circadien)
+# ==============================================================================
+def parse_utc_datetime(raw):
+    """
+    Parseur stdlib multi-formats convertissant toute date hétérogène en `datetime` UTC :
+    - ISO-8601 (`2024-03-15T14:22:10Z`, `2024-03-15T14:22:10+02:00`, `2024-03-15`)
+    - Wayback CDX 14 chiffres (`20220315142210`)
+    - Timestamps Unix (`1710512530`)
+    - RFC 2822 / TLS X.509 (`Mar 15 14:22:10 2024 GMT`, `Fri, 15 Mar 2024 14:22:10 GMT`)
+    - Année seule (`2018`)
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    s = str(raw).strip()
+    if not s:
+        return None
+
+    # 1. Timestamp Unix numérique (secondes ou millisecondes)
+    if re.fullmatch(r"\d{9,13}", s):
+        try:
+            val = int(s)
+            if len(s) == 13:
+                val = val / 1000.0
+            if 0 < val < 4102444800:  # avant 2100
+                return datetime.fromtimestamp(val, tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            pass
+
+    # 2. Wayback Machine CDX `YYYYMMDDHHMMSS` (14 chiffres)
+    if re.fullmatch(r"\d{14}", s):
+        try:
+            return datetime.strptime(s, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+
+    # 3. Année seule `YYYY`
+    if re.fullmatch(r"(?:19|20)\d{2}", s):
+        return datetime(int(s), 1, 1, tzinfo=timezone.utc)
+
+    # 4. ISO-8601 (avec ou sans 'Z', avec ou sans microsecondes)
+    iso_cand = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(iso_cand)
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+
+    # 5. Format OpenSSL / TLS X.509 (`Mar 15 14:22:10 2024 GMT`)
+    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(re.sub(r"\s+", " ", s), fmt).replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+
+    # 6. RFC 2822 (`Fri, 15 Mar 2024 14:22:10 GMT`)
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt is not None:
+            return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        pass
+
+    return None
+
+
+def normalize_timestamp_utc(raw):
+    """Convertit une date hétérogène en chaîne ISO-8601 UTC canonique (`YYYY-MM-DDTHH:MM:SSZ`) ou `""`."""
+    dt = parse_utc_datetime(raw)
+    if dt is None:
+        return ""
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _has_exact_day_precision(raw):
+    """Retourne True si la date brute a au moins une précision au jour (pas une année seule)."""
+    s = str(raw or "").strip()
+    if not s or re.fullmatch(r"(?:19|20)\d{2}", s):
+        return False
+    return parse_utc_datetime(s) is not None
+
+
+def _share_lexical_or_context_clue(a, b, target_spec=None):
+    """Vérifie que deux artefacts partagent au moins un indice lexical ou contextuel avant liaison temporelle."""
+    # Même cluster déjà résolu ou même domaine/slug
+    if a.get("cluster_id") and a.get("cluster_id") == b.get("cluster_id"):
+        return True
+    toks_a = {
+        t for t in re.split(r"[^a-z0-9]+", taxonomy.normalize_text(f"{a.get('title', '')} {a.get('value', '')}"))
+        if len(t) >= 3
+    }
+    toks_b = {
+        t for t in re.split(r"[^a-z0-9]+", taxonomy.normalize_text(f"{b.get('title', '')} {b.get('value', '')}"))
+        if len(t) >= 3
+    }
+    common = toks_a & toks_b
+    # Exclure les tokens purement techniques génériques
+    generic = {"http", "https", "www", "com", "org", "net", "github", "profile", "profil", "page", "web", "user"}
+    if common - generic:
+        return True
+    if target_spec and target_spec.get("core_tokens"):
+        ct = set(target_spec["core_tokens"])
+        if (toks_a & ct) and (toks_b & ct):
+            return True
+    return False
+
+
+def _extract_target_birth_year(findings, target_spec=None):
+    """Déduit l'année de naissance probable de la cible (depuis target_spec.years ou les ancres directes)."""
+    cand_years = []
+    if target_spec and target_spec.get("years"):
+        for y in target_spec["years"]:
+            try:
+                yi = int(y)
+                if 1930 <= yi <= 2015:
+                    cand_years.append(yi)
+            except (TypeError, ValueError):
+                pass
+    for item in findings or ():
+        if item.get("family") == "family:direct" or float(item.get("anchor_score") or 0) >= 0.85:
+            ys, _ = _extract_factual_attrs(item)
+            for yi in ys:
+                if 1930 <= yi <= 2015:
+                    cand_years.append(yi)
+    if not cand_years:
+        return None
+    return Counter(cand_years).most_common(1)[0][0]
+
+
+def correlate_temporal_lifecycle(findings, target_spec=None):
+    """
+    V2.3 — Croise les dates de cycle de vie (`created_at_ext`, `updated_at_ext`, `closed_at_ext`)
+    pour générer des relations déterministes :
+      - `CO_CREATED_WITH` (w = 0.88) : |t_created(u) - t_created(v)| <= 7 jours
+      - `MIGRATED_TO`     (w = 0.82) : -30 jours <= t_created(v) - t_end(u) <= 90 jours
+      - `CONFLICTS_WITH`  (w = 0.92) : Y_created - Y_birth < 14 (anachronisme biographique)
+    """
+    if not findings:
+        return []
+
+    out_rels = []
+    seen = set()
+
+    def _emit(src_id, rel_type, dst_id, conf, evidence):
+        if not src_id or not dst_id or src_id == dst_id:
+            return
+        if rel_type in ("CO_CREATED_WITH", "CONFLICTS_WITH"):
+            key = (min(src_id, dst_id), rel_type, max(src_id, dst_id))
+        else:
+            key = (src_id, rel_type, dst_id)
+        if key in seen:
+            return
+        seen.add(key)
+        out_rels.append({
+            "src_finding_id": src_id,
+            "relation_type": rel_type,
+            "dst_finding_id": dst_id,
+            "confidence": conf,
+            "evidence": evidence[:160],
+        })
+
+    # Pré-parsing des horodatages externes
+    parsed = []
+    for f in findings:
+        if f.get("source") == "target_root":
+            continue
+        c_raw = f.get("created_at_ext") or ""
+        u_raw = f.get("updated_at_ext") or ""
+        cl_raw = f.get("closed_at_ext") or ""
+        c_dt = parse_utc_datetime(c_raw)
+        u_dt = parse_utc_datetime(u_raw)
+        cl_dt = parse_utc_datetime(cl_raw)
+        if c_dt or u_dt or cl_dt:
+            parsed.append({
+                "item": f,
+                "id": f.get("id", ""),
+                "host": taxonomy.extract_host(f.get("url") or ""),
+                "created": c_dt,
+                "created_exact": _has_exact_day_precision(c_raw),
+                "updated": u_dt,
+                "closed": cl_dt,
+                "end": cl_dt or u_dt,
+                "end_exact": _has_exact_day_precision(cl_raw or u_raw),
+            })
+
+    # 1. Anachronisme biographique (`CONFLICTS_WITH`) : Y_created - Y_birth < 14
+    birth_year = _extract_target_birth_year(findings, target_spec=target_spec)
+    if birth_year is not None:
+        direct_anchors = [
+            f for f in findings
+            if f.get("source") != "target_root"
+            and (f.get("family") == "family:direct" or float(f.get("anchor_score") or 0) >= 0.85)
+        ]
+        anchor_id = direct_anchors[0]["id"] if direct_anchors else None
+        for p in parsed:
+            if not p["created"]:
+                continue
+            age_at_creation = p["created"].year - birth_year
+            if age_at_creation < 14:
+                # Lier le conflit à l'ancre directe (ou à un autre finding compatible)
+                ref_id = anchor_id
+                if ref_id and ref_id != p["id"]:
+                    _emit(
+                        ref_id,
+                        "CONFLICTS_WITH",
+                        p["id"],
+                        0.92,
+                        f"Anachronisme Chrono-OSINT : créé en {p['created'].year} vs naissance estimée {birth_year} (âge {age_at_creation} ans)",
+                    )
+
+    # 2. Paires temporelles (`CO_CREATED_WITH` & `MIGRATED_TO`) — plafonné à 120 artefacts datés pour O(n^2) maîtrisé
+    dated = parsed[:120]
+    for i in range(len(dated)):
+        a = dated[i]
+        for j in range(i + 1, len(dated)):
+            b = dated[j]
+            if a["id"] == b["id"]:
+                continue
+            # Éviter de relier deux pages identiques sur le même URL
+            url_a = (a["item"].get("url") or "").strip().lower()
+            url_b = (b["item"].get("url") or "").strip().lower()
+            if url_a and url_a == url_b:
+                continue
+
+            if not _share_lexical_or_context_clue(a["item"], b["item"], target_spec=target_spec):
+                continue
+
+            # 2a. Co-création (`CO_CREATED_WITH`) : |Δt_created| <= 7 jours
+            if a["created"] and b["created"] and a["created_exact"] and b["created_exact"]:
+                delta_days = abs((a["created"] - b["created"]).total_seconds()) / 86400.0
+                if delta_days <= 7.0:
+                    _emit(
+                        a["id"],
+                        "CO_CREATED_WITH",
+                        b["id"],
+                        0.88,
+                        f"Co-création détectée : Δt={delta_days:.1f}j ({a['created'].strftime('%Y-%m-%d')} ↔ {b['created'].strftime('%Y-%m-%d')})",
+                    )
+
+            # 2b. Migration / Relais (`MIGRATED_TO`) : -30j <= t_created(v) - t_end(u) <= 90j
+            if a["host"] != b["host"] or not a["host"]:
+                for u_rec, v_rec in ((a, b), (b, a)):
+                    if u_rec["end"] and u_rec["end_exact"] and v_rec["created"] and v_rec["created_exact"]:
+                        # S'assurer que u existait avant v (ou avait une fin explicite closed_at_ext)
+                        if u_rec["closed"] or (u_rec["created"] and u_rec["created"] < v_rec["created"]):
+                            diff_days = (v_rec["created"] - u_rec["end"]).total_seconds() / 86400.0
+                            if -30.0 <= diff_days <= 90.0:
+                                _emit(
+                                    u_rec["id"],
+                                    "MIGRATED_TO",
+                                    v_rec["id"],
+                                    0.82,
+                                    f"Relais d'identité : fin {u_rec['end'].strftime('%Y-%m-%d')} → création {v_rec['created'].strftime('%Y-%m-%d')} (Δt={diff_days:+.0f}j)",
+                                )
+
+    return out_rels
+
+
+def compute_temporal_profile(findings):
+    """
+    V2.3 — Profilage circadien : agrège les heures UTC (00h–23h) des événements liés
+    aux ancres `family:direct` pour estimer la fenêtre de sommeil de 6 heures et le
+    fuseau horaire probable (`estimated_utc_offset`).
+    """
+    hourly = [0] * 24
+    total_samples = 0
+    for f in findings or ():
+        if f.get("source") == "target_root":
+            continue
+        is_direct = f.get("family") == "family:direct" or float(f.get("anchor_score") or 0) >= 0.85
+        if not is_direct:
+            continue
+        for col in ("created_at_ext", "updated_at_ext"):
+            raw = f.get(col) or ""
+            # Ignorer les dates sans heure précise (ex: YYYY-MM-DD ou YYYY)
+            if not raw or len(str(raw).strip()) <= 10:
+                continue
+            dt = parse_utc_datetime(raw)
+            if dt is not None:
+                hourly[dt.hour] += 1
+                total_samples += 1
+
+    if total_samples < 3:
+        return {
+            "samples": total_samples,
+            "hourly_utc": hourly,
+            "sleep_window_utc": None,
+            "estimated_utc_offset": None,
+            "peak_hour_utc": None,
+        }
+
+    # Fenêtre glissante circulaire de 6 heures avec le moins d'activité = fenêtre de sommeil estimée
+    best_start = 0
+    best_sum = None
+    for start in range(24):
+        w_sum = sum(hourly[(start + k) % 24] for k in range(6))
+        if best_sum is None or w_sum < best_sum:
+            best_sum = w_sum
+            best_start = start
+
+    # En moyenne, le milieu du sommeil est ~03h30 heure locale -> décalage UTC ≈ 3 - (best_start + 3) mod 24
+    mid_sleep_utc = (best_start + 3) % 24
+    raw_offset = (3 - mid_sleep_utc) % 24
+    if raw_offset > 12:
+        raw_offset -= 24
+
+    peak_hour = max(range(24), key=lambda h: hourly[h])
+    return {
+        "samples": total_samples,
+        "hourly_utc": hourly,
+        "sleep_window_utc": [best_start, (best_start + 6) % 24],
+        "estimated_utc_offset": int(raw_offset),
+        "peak_hour_utc": int(peak_hour),
+    }
 
 
 # ==============================================================================
@@ -944,6 +1305,10 @@ def build_recursive_tree(
     target_spec = taxonomy.parse_target_spec(target) if target else None
 
     enriched = enrich_and_score_findings(findings, relations, target_spec=target_spec, gamma=0.85)
+    # V2.3 — Corrélation Chrono-OSINT (CO_CREATED_WITH / MIGRATED_TO / CONFLICTS_WITH) + profil circadien
+    temporal_relations = correlate_temporal_lifecycle(enriched, target_spec=target_spec)
+    temporal_profile = compute_temporal_profile(enriched)
+    all_relations = list(relations or []) + temporal_relations
 
     # Filtrage optionnel par tags (ex: ["type:email", "domain:code_devops"]) et/ou famille
     req_tags = set(taxonomy.parse_tags_field(filter_tags)) if filter_tags else set()
@@ -965,7 +1330,7 @@ def build_recursive_tree(
             continue
 
         identity_clusters = resolve_identity_clusters(
-            fam_items, relations, family_key=fam_key, target_spec=target_spec
+            fam_items, all_relations, family_key=fam_key, target_spec=target_spec
         )
         id_nodes = []
         for idx_c, cluster in enumerate(identity_clusters):
@@ -1034,8 +1399,16 @@ def build_recursive_tree(
         "signal_ratio": round(
             (by_family.get("family:direct", 0) + by_family.get("family:ecosystem", 0)) / total, 4
         ) if total else 0.0,
+        "temporal_profile": temporal_profile,
+        "temporal_relations_count": len(temporal_relations),
     }
-    return {"tree": tree_roots, "stats": stats, "enriched": enriched}
+    return {
+        "tree": tree_roots,
+        "stats": stats,
+        "enriched": enriched,
+        "temporal_relations": temporal_relations,
+        "temporal_profile": temporal_profile,
+    }
 
 
 # ==============================================================================

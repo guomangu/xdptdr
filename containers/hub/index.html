@@ -431,6 +431,7 @@
   <!-- ==================== TAB 1C : GRAPHE RELATIONNEL & TIMELINE ==================== -->
   <div id="tab-graph" class="tab-panel">
     <div id="graph-correlations-banner"></div>
+    <div id="graph-conflicts-panel"></div>
     <div class="card">
       <h2>
         <span>🕸️ Graphe Relationnel OSINT &amp; Frise Chronologique (Canvas pur)</span>
@@ -470,7 +471,7 @@
           </div>
         </div>
       </div>
-      <h3 style="margin-top:16px;">⏱️ Frise chronologique des événements (<span id="timeline-count">0</span>)</h3>
+      <h3 style="margin-top:16px;">⏱️ Frise chronologique Chrono-OSINT (<span id="timeline-count">0</span>) <span id="chrono-profile-badge" class="badge" style="display:none; margin-left:8px;"></span></h3>
       <div id="timeline-strip" class="timeline-strip">
         <span class="muted">Aucun événement chronologique chargé.</span>
       </div>
@@ -822,8 +823,8 @@ async function refreshHealth() {
     const ipText = sent.public_ip ? sent.public_ip.ip : 'Inconnue';
 
     const v = h.vault || {findings: 0, archives: 0, relations: 0};
-    const microUp = [s.socmint && s.socmint.up, s.renderer && s.renderer.up, s.forensics && s.forensics.up].filter(Boolean).length;
-    const microTitle = `SOCMINT: ${s.socmint && s.socmint.up ? 'ON' : 'OFF'} | Renderer: ${s.renderer && s.renderer.up ? 'ON' : 'OFF'} | Forensics: ${s.forensics && s.forensics.up ? 'ON' : 'OFF'}`;
+    const microUp = [s.socmint && s.socmint.up, s.renderer && s.renderer.up, s.forensics && s.forensics.up, s.tor && s.tor.up].filter(Boolean).length;
+    const microTitle = `SOCMINT: ${s.socmint && s.socmint.up ? 'ON' : 'OFF'} | Renderer: ${s.renderer && s.renderer.up ? 'ON' : 'OFF'} | Forensics: ${s.forensics && s.forensics.up ? 'ON' : 'OFF'} | Tor-over-VPN: ${s.tor && s.tor.up ? 'ON' : 'OFF'}`;
     document.getElementById('status-bar').innerHTML = `
       <span class="pill" title="Sentinel / Auto-VPN"><span class="dot ${sent.up ? 'ok' : 'err'}"></span> VPN ${vpnUp ? 'ACTIF' : 'En attente'}</span>
       <span class="pill" title="Kill Switch iptables"><span class="dot ${ksActive ? 'ok' : 'err'}"></span> Kill Switch ${ksActive ? 'ON' : 'OFF'}</span>
@@ -1976,6 +1977,7 @@ function renderToolsCards() {
     {icon: '🧑‍💻', name: 'socmint-worker (Maigret + Holehe)', up: s.socmint && s.socmint.up, port: '127.0.0.1:8091 (interne)', desc: 'Recherche moderne de pseudos & vérification d\'e-mails (192m RAM, isolé VPN).'},
     {icon: '📸', name: 'headless-renderer (Chromium)', up: s.renderer && s.renderer.up, port: '127.0.0.1:8092 (interne)', desc: 'Rendu JS/SPA à la demande et captures PNG pleine page (384m RAM, isolé VPN).'},
     {icon: '🔬', name: 'doc-forensics (ExifTool + Poppler + OCR)', up: s.forensics && s.forensics.up, port: '127.0.0.1:8093 (interne)', desc: 'Extraction EXIF/GPS, métadonnées PDF et OCR français/anglais (128m RAM, isolé VPN).'},
+    {icon: '🧅', name: 'osint-tor (Tor-over-VPN SOCKS5h)', up: s.tor && s.tor.up, port: '127.0.0.1:9050 (interne)', desc: 'Résolution .onion confinée dans le tunnel Sentinel dVPN sans fuite DNS locale (96m RAM, read-only).'},
     {icon: '🤖', name: 'Passerelle MCP (Agents IA)', up: true, port: 'POST 127.0.0.1:8090/api/mcp', desc: 'Serveur JSON-RPC 2.0 exposant 6 outils OSINT natifs (search_vault, get_tree, investigate, archive, correlations, vpn_rotate).'},
   ];
   document.getElementById('tools-cards').innerHTML =
@@ -2270,6 +2272,8 @@ async function loadGraph() {
   const signalOnly = document.getElementById('graph-signal-only') && document.getElementById('graph-signal-only').checked ? '1' : '0';
   const data = await api('/api/vault/graph?inv_id=' + encodeURIComponent(invId) + '&signal_only=' + signalOnly);
   renderCorrelationsBanner('graph-correlations-banner', data.correlations || []);
+  renderConflictsPanel('graph-conflicts-panel', data.conflicts || [], invId);
+  renderChronoProfileBadge(data.temporal_profile || null);
 
   const rawNodes = data.nodes || [];
   _gEdges = data.edges || [];
@@ -2497,6 +2501,60 @@ async function onGraphNodeClick(node) {
   `;
 }
 
+function renderChronoProfileBadge(profile) {
+  const el = document.getElementById('chrono-profile-badge');
+  if (!el) return;
+  if (!profile || !profile.samples || profile.estimated_utc_offset === null || profile.estimated_utc_offset === undefined) {
+    el.style.display = 'none';
+    return;
+  }
+  const off = profile.estimated_utc_offset >= 0 ? `+${profile.estimated_utc_offset}` : `${profile.estimated_utc_offset}`;
+  const sw = Array.isArray(profile.sleep_window_utc) ? `${String(profile.sleep_window_utc[0]).padStart(2, '0')}h–${String(profile.sleep_window_utc[1]).padStart(2, '0')}h UTC` : '';
+  el.style.display = 'inline-block';
+  el.className = 'badge b-info';
+  el.textContent = `🕒 Profil circadien : UTC${off} · Sommeil ${sw} (${profile.samples} évts)`;
+}
+
+function renderConflictsPanel(containerId, conflicts, invId) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!conflicts || !conflicts.length) {
+    el.innerHTML = '';
+    return;
+  }
+  el.innerHTML = `
+    <div class="card" style="border:1px solid #f59e0b; background:rgba(245,158,11,0.07); margin-bottom:12px;">
+      <h2><span>⚖️ Arbitrage humain des contradictions CONFLICTS_WITH (${conflicts.length})</span></h2>
+      ${conflicts.map(c => `
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; margin-bottom:6px; background:#0b1220; border-radius:8px; border:1px solid #1e293b;">
+          <div style="min-width:260px; flex:1;">
+            <div style="font-weight:600;">${esc(c.src_title)} <span style="color:#f59e0b;">⚡ CONFLICTS_WITH ⚡</span> ${esc(c.dst_title)}</div>
+            <div class="muted" style="font-size:0.76rem;">${esc(c.evidence || 'Contradiction factuelle ou chronologique détectée')} ${c.resolved ? '· <span style="color:#22c55e;">Arbitré</span>' : ''}</div>
+          </div>
+          <div class="row" style="gap:6px;">
+            <button class="sec sm" onclick="resolveConflictAction('${esc(invId || c.inv_id || '')}','${esc(c.src_id)}','${esc(c.dst_id)}','confirm_homonym')">✅ Confirmer homonyme distinct</button>
+            <button class="sm" onclick="resolveConflictAction('${esc(invId || c.inv_id || '')}','${esc(c.src_id)}','${esc(c.dst_id)}','force_merge')">🔗 Forcer la fusion</button>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+async function resolveConflictAction(invId, srcId, dstId, action) {
+  const res = await api('/api/vault/conflict/resolve', {
+    method: 'POST',
+    body: JSON.stringify({inv_id: invId, src_id: srcId, dst_id: dstId, action}),
+  });
+  if (res.ok) {
+    toast(action === 'force_merge' ? '🔗 Nœuds fusionnés (conflit levé)' : '✅ Homonyme distinct confirmé');
+    await loadGraph();
+    if (document.getElementById('tab-vault').classList.contains('active')) loadVault();
+  } else {
+    toast('❌ ' + (res.error || 'Erreur arbitrage'));
+  }
+}
+
 function renderTimeline() {
   document.getElementById('timeline-count').textContent = _gTimeline.length;
   const strip = document.getElementById('timeline-strip');
@@ -2506,6 +2564,11 @@ function renderTimeline() {
   }
   strip.innerHTML = _gTimeline.slice(-60).map(t => {
     const col = CAT_COLORS[t.category] || '#94a3b8';
+    const life = [
+      t.created_at_ext ? `C:${t.created_at_ext.slice(0, 10)}` : '',
+      t.updated_at_ext ? `U:${t.updated_at_ext.slice(0, 10)}` : '',
+      t.closed_at_ext ? `X:${t.closed_at_ext.slice(0, 10)}` : '',
+    ].filter(Boolean).join(' · ');
     return `
       <div class="tl-item" onclick="focusGraphNode('${esc(t.id)}')">
         <div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
@@ -2513,7 +2576,7 @@ function renderTimeline() {
           <span class="muted" style="font-size:0.72rem;">${esc(t.ts)}</span>
         </div>
         <div style="font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(t.title)}</div>
-        <div class="muted" style="font-size:0.72rem;">${esc(t.source)} · ${Math.round((t.confidence ?? 0.85) * 100)}%</div>
+        <div class="muted" style="font-size:0.72rem;">${esc(t.source)} · ${Math.round((t.confidence ?? 0.85) * 100)}%${life ? ' · ' + esc(life) : ''}</div>
       </div>
     `;
   }).join('');

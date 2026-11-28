@@ -40,6 +40,7 @@ DOMAIN_LABELS = {
     "domain:security_exposure": "⚠️ Sécurité & Fuites",
     "domain:corporate_legal": "⚖️ Juridique & WHOIS",
     "domain:identity_civil": "👤 Identité & Biographie",
+    "domain:darkweb": "🧅 Dark Web & Tor",
 }
 
 TYPE_LABELS = {
@@ -53,6 +54,7 @@ TYPE_LABELS = {
     "type:email": "E-mail",
     "type:phone": "Téléphone",
     "type:pgp_key": "Clé PGP",
+    "type:ssh_key": "Clé SSH publique",
     "type:postal_address": "Adresse postale",
     # Réseau & Infrastructure
     "type:domain": "Domaine",
@@ -62,6 +64,7 @@ TYPE_LABELS = {
     "type:asn": "ASN / BGP",
     "type:dns_record": "Enregistrement DNS",
     "type:open_port": "Port ouvert",
+    "type:onion_service": "Service .onion",
     # Web & Applicatif
     "type:web_page": "Page web",
     "type:tls_cert": "Certificat TLS",
@@ -280,6 +283,144 @@ def extract_domain_radical(domain):
     return reg.split(".")[0]
 
 
+# ==============================================================================
+# V2.5 — Normalisation Téléphonique E.164 & Variantes de Recherche Booléennes
+# ==============================================================================
+_DIAL_CODE_TO_ISO = {
+    "33": "FR",
+    "1": "US",
+    "44": "GB",
+    "32": "BE",
+    "41": "CH",
+    "49": "DE",
+    "34": "ES",
+    "39": "IT",
+    "352": "LU",
+    "31": "NL",
+    "351": "PT",
+    "212": "MA",
+    "213": "DZ",
+    "216": "TN",
+    "81": "JP",
+    "82": "KR",
+    "61": "AU",
+    "55": "BR",
+}
+
+_ISO_TO_DIAL_CODE = {
+    "FR": "33",
+    "US": "1",
+    "CA": "1",
+    "GB": "44",
+    "BE": "32",
+    "CH": "41",
+    "DE": "49",
+    "ES": "34",
+    "IT": "39",
+    "LU": "352",
+    "NL": "31",
+    "PT": "351",
+}
+
+_PHONE_CANDIDATE_RE = re.compile(
+    r"(?<!\d)(?:\+\d{1,3}[\s.-]?|00\d{1,3}[\s.-]?|0[1-9][\s.-]?)(?:\(?\d{1,4}\)?[\s.-]?){2,6}\d{2,4}(?!\d)"
+)
+
+
+def normalize_phone_e164(raw_phone, default_country="FR"):
+    """
+    V2.5 — Normalise un numéro de téléphone vers le format canonique E.164 (+33612345678),
+    déduit l'indicatif pays (`country_iso`) et génère des variantes de recherche booléennes.
+    100 % bibliothèque standard Python.
+    """
+    raw = str(raw_phone or "").strip()
+    if not raw:
+        return {"ok": False, "error": "Numéro vide"}
+
+    cleaned = re.sub(r"[\s.\-()/]+", "", raw)
+    if cleaned.startswith("00") and len(cleaned) >= 10:
+        cleaned = "+" + cleaned[2:]
+
+    dial_code = ""
+    country_iso = (default_country or "FR").upper()
+    national_digits = ""
+
+    if cleaned.startswith("+"):
+        digits = re.sub(r"\D", "", cleaned[1:])
+        if len(digits) < 8 or len(digits) > 15:
+            return {"ok": False, "error": "Longueur E.164 invalide"}
+        # Trouver l'indicatif le plus long correspondant (3, 2 ou 1 chiffres)
+        for ln in (3, 2, 1):
+            pref = digits[:ln]
+            if pref in _DIAL_CODE_TO_ISO:
+                dial_code = pref
+                country_iso = _DIAL_CODE_TO_ISO[pref]
+                national_digits = digits[ln:]
+                break
+        if not dial_code:
+            dial_code = digits[:2]
+            country_iso = "INTL"
+            national_digits = digits[2:]
+        e164 = "+" + digits
+    else:
+        digits = re.sub(r"\D", "", cleaned)
+        if len(digits) < 8 or len(digits) > 15:
+            return {"ok": False, "error": "Longueur nationale invalide"}
+        dial_code = _ISO_TO_DIAL_CODE.get(country_iso, "33")
+        if country_iso in ("FR", "BE", "CH", "GB", "DE") and digits.startswith("0") and len(digits) >= 9:
+            national_digits = digits[1:]
+            e164 = f"+{dial_code}{national_digits}"
+        elif digits.startswith(dial_code) and len(digits) >= 10:
+            national_digits = digits[len(dial_code):]
+            e164 = f"+{digits}"
+        else:
+            national_digits = digits
+            e164 = f"+{dial_code}{national_digits}"
+
+    variants = [e164]
+    # Variantes nationales & formatées (spécialement adaptées FR 06 12 34 56 78 / 06.12.34.56.78)
+    if country_iso == "FR" and len(national_digits) == 9:
+        nat10 = "0" + national_digits
+        pairs = [nat10[i:i + 2] for i in range(0, 10, 2)]
+        variants.extend([
+            " ".join(pairs),
+            ".".join(pairs),
+            "-".join(pairs),
+            nat10,
+            f"+33 {national_digits[0]} " + " ".join(national_digits[i:i + 2] for i in range(1, 9, 2)),
+        ])
+    elif country_iso in ("US", "CA") and len(national_digits) == 10:
+        a, b, c = national_digits[:3], national_digits[3:6], national_digits[6:]
+        variants.extend([
+            f"({a}) {b}-{c}",
+            f"{a}-{b}-{c}",
+            f"{a}.{b}.{c}",
+            national_digits,
+        ])
+    else:
+        if national_digits:
+            variants.append("0" + national_digits if not national_digits.startswith("0") else national_digits)
+
+    unique_variants = []
+    seen = set()
+    for v in variants:
+        if v and v not in seen:
+            seen.add(v)
+            unique_variants.append(v)
+
+    bool_query = " OR ".join(f'"{v}"' for v in unique_variants[:4])
+    return {
+        "ok": True,
+        "raw": raw,
+        "e164": e164,
+        "country_iso": country_iso,
+        "dial_code": f"+{dial_code}",
+        "national": ("0" + national_digits) if (country_iso == "FR" and len(national_digits) == 9) else national_digits,
+        "search_variants": unique_variants,
+        "boolean_query": bool_query,
+    }
+
+
 def parse_target_spec(target):
     """
     Analyse automatiquement tous les termes d'une cible simple ou composée
@@ -298,6 +439,22 @@ def parse_target_spec(target):
     emails = sorted({m.lower() for m in EMAIL_RE.findall(unquoted)})
     ips = sorted({m for m in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", unquoted)})
     handles = sorted({h.lstrip("@").lower() for h in HANDLE_RE.findall(" " + unquoted + " ")})
+    # Extraction des numéros de téléphone (normalisation E.164)
+    phones_raw = []
+    phones = []
+    seen_e164 = set()
+    for pm in _PHONE_CANDIDATE_RE.findall(unquoted):
+        pm_s = pm.strip()
+        if IPV4_RE.fullmatch(pm_s) or pm_s in ips:
+            continue
+        digit_cnt = sum(c.isdigit() for c in pm_s)
+        if digit_cnt < 9 or digit_cnt > 15:
+            continue
+        norm_p = normalize_phone_e164(pm_s)
+        if norm_p.get("ok") and norm_p["e164"] not in seen_e164:
+            seen_e164.add(norm_p["e164"])
+            phones_raw.append(pm_s)
+            phones.append(norm_p)
     domains = []
     for tok in re.split(r"\s+", unquoted):
         t_clean = tok.strip('"\',;()[]')
@@ -313,6 +470,8 @@ def parse_target_spec(target):
         residual = re.sub(re.escape(em), " ", residual, flags=re.IGNORECASE)
     for ip in ips:
         residual = re.sub(re.escape(ip), " ", residual)
+    for pr in phones_raw:
+        residual = residual.replace(pr, " ")
     for h in handles:
         residual = re.sub(r"@" + re.escape(h), " ", residual, flags=re.IGNORECASE)
     for d in domains:
@@ -366,6 +525,9 @@ def parse_target_spec(target):
     elif IPV4_RE.fullmatch(unquoted):
         kind = "ip"
         core_entity = unquoted
+    elif phones and not remaining_tokens and not emails and not domains and not ips and not handles:
+        kind = "phone"
+        core_entity = phones[0]["e164"]
     elif " " not in unquoted and DOMAIN_RE.fullmatch(unquoted) and not unquoted.startswith("@"):
         kind = "domain"
         reg_domain = extract_registrable_domain(unquoted)
@@ -423,6 +585,8 @@ def parse_target_spec(target):
 
     for em in emails:
         _add_qual("email", em, 1.0)
+    for ph in phones:
+        _add_qual("phone", ph["e164"], 0.95)
     for d in domains:
         _add_qual("domain", d, 1.0)
     for ip in ips:
@@ -486,6 +650,7 @@ def parse_target_spec(target):
         "tokens": tokens,
         "slugs": sorted(all_slugs),
         "emails": emails,
+        "phones": phones,
         "domains": domains,
         "ips": ips,
         "usernames": handles,
@@ -512,8 +677,22 @@ def normalize_source_tag(source):
         return "src:webcheck"
     if "forensics" in s or "exif" in s:
         return "src:forensics"
-    if "github" in s:
+    if "tor" in s or "onion" in s or "darkweb" in s:
+        return "src:tor_onion"
+    if "ahmia" in s:
+        return "src:ahmia"
+    if "telegram" in s:
+        return "src:telegram"
+    if "pgp" in s or "hkp" in s:
+        return "src:pgp_hkp"
+    if "crtsh" in s or "crt.sh" in s:
+        return "src:crtsh"
+    if "wayback" in s:
+        return "src:wayback"
+    if "github" in s or "gitlab" in s or "git_keys" in s:
         return "src:github"
+    if "paste" in s or "gist" in s:
+        return "src:paste"
     return "src:searxng"
 
 
@@ -619,6 +798,12 @@ def _detect_type_and_category(title, value, url, snippet, sf_type, source):
             return "contact", "type:email", extra
         return "document", _doc_type_from_path(path, blob), extra
 
+    # 2b. Services .onion (Dark Web) & Clés SSH publiques
+    if host.endswith(".onion") or ".onion" in val_l or "tor_onion" in src_l or "ahmia" in src_l:
+        return "web", "type:onion_service", extra
+    if "ssh-" in val_l or "ssh_key" in blob or "clé ssh" in blob or "git_keys" in src_l:
+        return "contact", "type:ssh_key", extra
+
     # 3. Détection par risques & expositions
     if SECRET_RE.search(f"{title} {value} {snippet}"):
         return "leak", "type:secret_token", extra
@@ -701,6 +886,10 @@ def _detect_domain_tag(primary_type, title, value, url, snippet, source, target_
     src_l = (source or "").lower()
     secondary = []
 
+    # 0. Dark Web & Tor (.onion)
+    if primary_type == "type:onion_service" or host.endswith(".onion") or "tor_onion" in src_l or "ahmia" in src_l or "darkweb" in src_l:
+        return "domain:darkweb", secondary
+
     # 1. Sécurité & Expositions
     if primary_type in ("type:credential_leak", "type:paste", "type:vulnerability", "type:secret_token"):
         return "domain:security_exposure", secondary
@@ -708,7 +897,7 @@ def _detect_domain_tag(primary_type, title, value, url, snippet, source, target_
         return "domain:security_exposure", secondary
 
     # 2. Code & DevOps
-    if primary_type in ("type:source_code", "type:api_endpoint") or any(h in host for h in CODE_DEVOPS_HOSTS):
+    if primary_type in ("type:source_code", "type:api_endpoint", "type:ssh_key") or any(h in host for h in CODE_DEVOPS_HOSTS):
         return "domain:code_devops", secondary
 
     # 3. Documents & Métadonnées

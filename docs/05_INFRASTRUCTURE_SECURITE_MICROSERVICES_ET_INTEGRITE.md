@@ -22,17 +22,18 @@ Référence technique dédiée aux couches **infrastructure, confinement réseau
 
 ---
 
-## 2. Contrats des 3 micro-services internes (`127.0.0.1:8091–8093`)
+## 2. Contrats des 4 micro-services internes (`127.0.0.1:8091–8093` & `127.0.0.1:9050`)
 
-Ces 3 conteneurs tournent dans `network_mode: "service:sentinel-dvpn"`, **sans port publié sur l'hôte**, avec stockage stateless `tmpfs: [/tmp]` et budgets RAM stricts :
+Ces 4 conteneurs tournent dans `network_mode: "service:sentinel-dvpn"`, **sans port publié sur l'hôte**, avec stockage stateless `tmpfs` et budgets RAM stricts :
 
-| Service | Port interne | RAM / SHM | Endpoints internes | Usage par le Hub (`app.py` / `vault.py`) |
+| Service | Port interne | RAM / SHM | Endpoints / Protocole | Usage par le Hub (`app.py` / `vault.py` / `darkweb.py`) |
 | :--- | :---: | :---: | :--- | :--- |
 | **`osint-socmint`** (`containers/socmint/worker.py`) | `127.0.0.1:8091` | `192m` | `GET /health`<br>`POST /lookup/username` (`{username, top_sites}`)<br>`POST /lookup/email` (`{email}`) | Déclenché automatiquement si cible ou qualificateur = pseudo (`@handle`) ou e-mail (Maigret / Holehe), ou manuellement via `POST /api/socmint/lookup`. |
 | **`osint-renderer`** (`containers/renderer/renderer.py`) | `127.0.0.1:8092` | `384m`<br>`shm: 256m` | `GET /health`<br>`POST /render` (`{url, screenshot}`) → `{ok, html, screenshot_png_b64, final_url}` | Fallback automatique de `vault.archive_url()` si page SPA JavaScript (`__next_data__`, texte < 1500 car.), échec `urllib`, ou si `visual_capture=true`. |
 | **`osint-forensics`** (`containers/forensics/forensics.py`) | `127.0.0.1:8093` | `128m` | `GET /health`<br>`POST /inspect` (`{url, max_bytes}`) → `{ok, metadata, extracted_text, entities}` | Auto-analyse asynchrone des 3 premiers PDF/documents d'une investigation (`run_auto_forensics_async`), ou via `POST /api/forensics/inspect`. Extrait EXIF, GPS, auteurs (`Author`/`Creator`) et texte OCR (`fra`/`eng`). |
+| **`osint-tor`** (`containers/tor/Containerfile`) | `127.0.0.1:9050` | `96m`<br>`read_only` | `SOCKS5h` (RFC 1928, `ATYP=0x03`, zéro fuite DNS locale) | Confiné en `Tor-over-VPN` (circuits Tor établis uniquement à travers `sentinel-dvpn`). Utilisé par `darkweb.py` en mode actif opt-in (`allow_onion_fetch: true`) pour récupérer le texte brut d'URLs `.onion` v3 (56 car. base32) et le sceller `SHA-256 + HMAC-SHA256`. |
 
-> **Résilience** : si l'un des 3 micro-services est arrêté ou indisponible, `osint-hub` bascule silencieusement sans bloquer l'investigation principale (fallback gracieux).
+> **Résilience** : si l'un des 4 micro-services est arrêté ou indisponible, `osint-hub` bascule silencieusement sans bloquer l'investigation principale (fallback gracieux).
 
 ---
 

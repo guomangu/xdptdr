@@ -14,6 +14,8 @@ COPY taxonomy.py /opt/osint-hub/taxonomy.py
 COPY tree_engine.py /opt/osint-hub/tree_engine.py
 COPY mcp_server.py /opt/osint-hub/mcp_server.py
 COPY vault.py /opt/osint-hub/vault.py
+COPY deep_sources.py /opt/osint-hub/deep_sources.py
+COPY darkweb.py /opt/osint-hub/darkweb.py
 COPY app.py /opt/osint-hub/app.py
 COPY index.html /opt/osint-hub/index.html
 

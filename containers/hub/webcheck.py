@@ -162,6 +162,71 @@ def _detect_technologies(headers_lower, html_sample):
     return sorted(techs), sorted(analytics)
 
 
+def extract_rel_me_links(html_sample, base_url=""):
+    """
+    V2.5 — Extrait les liens vérifiés IndieWeb / Mastodon (`<a rel="me" href="...">`
+    et `<link rel="me" href="...">`) prouvant une propriété bidirectionnelle.
+    """
+    if not html_sample:
+        return []
+    links = []
+    seen = set()
+    # Recherche les balises <a> et <link> contenant rel="...me..."
+    tag_re = re.compile(r"<(?:a|link)\b[^>]*>", re.IGNORECASE)
+    rel_re = re.compile(r"""\brel\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+    href_re = re.compile(r"""\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", re.IGNORECASE)
+
+    for tag in tag_re.findall(html_sample):
+        rm = rel_re.search(tag)
+        if not rm:
+            continue
+        rel_val = (rm.group(1) or rm.group(2) or rm.group(3) or "").lower().split()
+        if "me" not in rel_val:
+            continue
+        hm = href_re.search(tag)
+        if not hm:
+            continue
+        href = (hm.group(1) or hm.group(2) or hm.group(3) or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:")):
+            continue
+        if base_url and not href.startswith(("http://", "https://")):
+            href = urllib.parse.urljoin(base_url, href)
+        if href.startswith(("http://", "https://")) and href not in seen:
+            seen.add(href)
+            links.append(href)
+            if len(links) >= 30:
+                break
+    return links
+
+
+def extract_external_uids(html_sample, host=""):
+    """
+    V2.5 — Extrait les identifiants numériques immuables de plateforme (`external_uid`)
+    présents dans le DOM HTML (`data-user-id`, `twitter:creator:id`, `profile_id`, etc.).
+    """
+    if not html_sample:
+        return []
+    found = []
+    seen = set()
+    patterns = (
+        ("data-user-id", r"""data-user-id\s*=\s*["'](\d{3,22})["']"""),
+        ("twitter_creator_id", r"""name\s*=\s*["']twitter:creator:id["'][^>]*content\s*=\s*["'](\d{3,22})["']"""),
+        ("fb_profile_id", r"""(?:al:ios:url|al:android:url)["'][^>]*content\s*=\s*["']fb://profile/(\d{5,22})["']"""),
+        ("octolytics_uid", r"""name\s*=\s*["']octolytics-dimension-user_id["'][^>]*content\s*=\s*["'](\d{1,22})["']"""),
+        ("orcid_id", r"""\b(\d{4}-\d{4}-\d{4}-\d{3}[\dX])\b"""),
+    )
+    for kind, pat in patterns:
+        for m in re.findall(pat, html_sample, flags=re.IGNORECASE):
+            uid = str(m).strip()
+            key = (kind, uid)
+            if uid and key not in seen:
+                seen.add(key)
+                found.append({"kind": kind, "uid": uid, "host": host})
+                if len(found) >= 15:
+                    return found
+    return found
+
+
 def _fetch_text_opportunistic(opener, url, timeout=3.0, max_bytes=32768):
     try:
         req = urllib.request.Request(
@@ -259,6 +324,8 @@ def run_webcheck(url_or_domain, timeout=6.0):
         headers_lower = {}
 
     technologies, analytics_ids = _detect_technologies(headers_lower, html_sample)
+    rel_me_links = extract_rel_me_links(html_sample, base_url=http_info["final_url"])
+    external_uids = extract_external_uids(html_sample, host=host)
 
     # 3. Fichiers d'exposition standard (timeout court 3s)
     base_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -282,6 +349,8 @@ def run_webcheck(url_or_domain, timeout=6.0):
         "http": http_info,
         "technologies": technologies,
         "analytics_ids": analytics_ids,
+        "rel_me_links": rel_me_links,
+        "external_uids": external_uids,
         "robots_txt": robots_info,
         "security_txt": security_txt_info,
         "elapsed_ms": elapsed_ms,
@@ -313,6 +382,8 @@ def webcheck_to_findings(wc, target=""):
             "category": "infra",
             "tags": ["webcheck", "tls-san", "infra"],
             "confidence": 0.92,
+            "created_at_ext": tls.get("notBefore", ""),
+            "closed_at_ext": tls.get("notAfter", ""),
             "relation_type": "HAS_SUBDOMAIN" if host and clean_san.endswith(host) else "SHARES_TLS_SAN",
         })
 
@@ -364,5 +435,40 @@ def webcheck_to_findings(wc, target=""):
                 "confidence": 0.95,
                 "relation_type": "CONTAINS_CONTACT",
             })
+
+    # 5. Liens vérifiés IndieWeb / Mastodon (`rel="me"`)
+    for link in (wc.get("rel_me_links") or [])[:20]:
+        items.append({
+            "source": "webcheck",
+            "title": f"Lien vérifié rel=\"me\" ({host}) -> {link}",
+            "value": link,
+            "url": link,
+            "snippet": f"Balise <a/link rel=\"me\"> détectée sur {url} prouvant une propriété bidirectionnelle",
+            "engine": "webcheck-rel-me",
+            "category": "identity",
+            "tags": ["webcheck", "rel:me", "qual:verified_link"],
+            "confidence": 0.92,
+            "relation_type": "VERIFIED_LINK",
+        })
+
+    # 6. Identifiants numériques immuables (`external_uid`)
+    for uinfo in (wc.get("external_uids") or [])[:10]:
+        uid = uinfo.get("uid", "")
+        ukind = uinfo.get("kind", "uid")
+        if not uid:
+            continue
+        items.append({
+            "source": "webcheck",
+            "title": f"Plateforme UID ({ukind}) : {uid}",
+            "value": uid,
+            "url": url,
+            "snippet": f"Identifiant numérique immuable ({ukind}) extrait du DOM de {host}",
+            "engine": "webcheck-uid",
+            "category": "identity",
+            "tags": ["webcheck", "external_uid", f"uid:{ukind}"],
+            "confidence": 0.96,
+            "external_uid": f"{ukind}:{uid}",
+            "relation_type": "SAME_PLATFORM_UID",
+        })
 
     return items

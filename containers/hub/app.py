@@ -22,11 +22,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import apikeys
+import darkweb
+import deep_sources
 import mcp_server
 import taxonomy
 import tree_engine
 import vault
 import webcheck
+
+# Ré-export des connecteurs Deep Web V2.1 / V2.4 pour cohérence d'API
+enrich_git_identity_artifacts = deep_sources.enrich_git_identity_artifacts
+query_pgp_keyserver = deep_sources.query_pgp_keyserver
+query_crtsh_logs = deep_sources.query_crtsh_logs
+query_wayback_cdx = deep_sources.query_wayback_cdx
+query_telegram_public = deep_sources.query_telegram_public
+query_paste_mirrors = deep_sources.query_paste_mirrors
 
 HUB_PORT = int(os.environ.get("HUB_PORT", "8090"))
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
@@ -208,6 +218,8 @@ def build_osint_queries(target, preset="general"):
         return queries
 
     # Preset "general" : requête précise noyau + qualificateurs en priorité, puis filet de sécurité noyau
+    if ttype == "phone" and spec.get("phones"):
+        return [spec["phones"][0]["boolean_query"]]
     if q_clause and core.lower() != t.lower():
         return [f"{core_q} {q_clause}", core_q]
     return [t]
@@ -524,6 +536,7 @@ def get_global_health():
     socmint = http_json(f"{SOCMINT_URL}/health", timeout=1.5)
     renderer = http_json(f"{RENDERER_URL}/health", timeout=1.5)
     forensics = http_json(f"{FORENSICS_URL}/health", timeout=1.5)
+    tor_st = darkweb.check_tor_socks(timeout=1.0)
 
     sentinel_data = sentinel["json"] if sentinel["ok"] and isinstance(sentinel["json"], dict) else {}
     return {
@@ -553,6 +566,7 @@ def get_global_health():
             "socmint": {"up": bool(socmint["ok"])},
             "renderer": {"up": bool(renderer["ok"])},
             "forensics": {"up": bool(forensics["ok"])},
+            "tor": {"up": bool(tor_st.get("up")), "socks": f"{tor_st.get('host', '127.0.0.1')}:{tor_st.get('port', 9050)}"},
         },
     }
 
@@ -1766,6 +1780,7 @@ def perform_investigation(
     if ttype == "person":
         run_person_enrichments_async(target_spec, inv_id)
     run_github_enrichment_async(target_spec["core_entity"], inv_id)
+    run_deep_sources_async(target_spec, inv_id, classified_results)
 
     inv = {
         "id": inv_id,
@@ -1815,8 +1830,167 @@ def perform_investigation(
     }
 
 
+def run_deep_sources_async(target_spec, inv_id, classified_results=None):
+    """
+    V2.1 & V2.4 — Enrichissement asynchrone Deep Web gratuit sans clé API :
+      - PGP HKP (`keys.openpgp.org`) sur e-mail ou identité nominative
+      - Certificate Transparency (`crt.sh`) sur domaine propre ou domaine d'e-mail pro
+      - GitHub / GitLab commits & clés SSH (`.keys`) sur handles ou profils détectés
+      - Wayback Machine CDX sur les top URLs directes
+      - Telegram Web (`t.me/s/`) sur les variantes d'identifiants
+      - Pastes publics (GitHub Gists)
+    """
+    def _worker():
+        core = target_spec.get("core_entity", "")
+        kind = target_spec.get("kind", "keyword")
+        total_added = 0
+
+        # 1. PGP HKP (e-mail ou personne)
+        pgp_queries = list(target_spec.get("emails") or [])
+        if kind == "person" and core and core not in pgp_queries:
+            pgp_queries.append(core)
+        for pq in pgp_queries[:2]:
+            r = deep_sources.query_pgp_keyserver(pq, inv_id=inv_id, target=core)
+            total_added += int(r.get("findings_added", 0))
+
+        # 2. Certificate Transparency (`crt.sh`) sur domaine propre ou domaine pro
+        crt_domains = list(target_spec.get("domains") or [])
+        if kind == "domain" and core and core not in crt_domains:
+            crt_domains.insert(0, core)
+        if target_spec.get("email_domain"):
+            crt_domains.append(target_spec["email_domain"])
+        for dom in crt_domains[:2]:
+            r = deep_sources.query_crtsh_logs(dom, inv_id=inv_id, target=core)
+            total_added += int(r.get("findings_added", 0))
+
+        # 3. Git commits & SSH keys (`.keys`)
+        git_handles = list(target_spec.get("usernames") or [])
+        if kind == "username" and core and core not in git_handles:
+            git_handles.insert(0, core)
+        for item in (classified_results or [])[:25]:
+            u = str(item.get("url") or "")
+            m_gh = re.match(r"https?://(?:www\.)?github\.com/([a-zA-Z0-9-]{2,39})/?$", u, re.IGNORECASE)
+            if m_gh and m_gh.group(1).lower() not in ("topics", "explore", "search", "features", "pricing"):
+                if m_gh.group(1) not in git_handles:
+                    git_handles.append(m_gh.group(1))
+        for gh_u in git_handles[:2]:
+            r = deep_sources.enrich_git_identity_artifacts(gh_u, platform="github", inv_id=inv_id, target=core)
+            total_added += int(r.get("findings_added", 0))
+
+        # 4. Wayback CDX sur les 2 meilleures URLs directes
+        direct_urls = [
+            it.get("url") for it in (classified_results or [])
+            if it.get("url") and it.get("family") == "family:direct"
+        ]
+        for du in direct_urls[:2]:
+            r = deep_sources.query_wayback_cdx(du, inv_id=inv_id, target=core)
+            total_added += int(r.get("findings_added", 0))
+
+        # 5. Telegram Web (`t.me/s/`) sur handles ou variantes nominatives
+        tg_cands = list(git_handles)
+        if kind == "person" and not tg_cands:
+            tg_cands = [v["username"].replace(".", "_") for v in taxonomy.generate_identity_variants(target_spec, max_variants=3)]
+        if tg_cands:
+            r = deep_sources.query_telegram_public(tg_cands[:3], inv_id=inv_id, target=core)
+            total_added += int(r.get("findings_added", 0))
+
+        # 6. Surveillance Pastes / Gists
+        if core and len(core) >= 3:
+            r = deep_sources.query_paste_mirrors(git_handles[0] if git_handles else core, inv_id=inv_id, target=core)
+            total_added += int(r.get("findings_added", 0))
+
+        if total_added > 0:
+            vault.reclassify_investigation(inv_id=inv_id)
+            log_activity("deep_sources", f"Deep Web V2 : +{total_added} artefact(s) enrichi(s) pour '{core}' (Chrono-OSINT recalculé)")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def explain_investigation(inv_id=""):
+    """
+    V2.6 — Génère une synthèse structurée d'enquête prête pour agent IA (MCP `osint_explain_investigation`) :
+      - preuves à plus fort ancrage (`family:direct`)
+      - chronologie `created`/`updated`/`closed` + profil circadien
+      - contradictions détectées (`CONFLICTS_WITH`)
+      - pivots structurels extraits (e-mails, clés SSH/PGP, `rel="me"`, `external_uid`, `.onion`)
+      - pistes restantes recommandées
+    """
+    if not inv_id:
+        invs = load_investigations()
+        if invs:
+            inv_id = invs[0].get("id", "")
+
+    tree_res = vault.get_vault_tree(inv_id=inv_id)
+    graph_res = vault.get_graph_data(inv_id=inv_id, limit=300)
+    conflicts = vault.get_conflicts(inv_id=inv_id)
+    nodes = [n for n in (graph_res.get("nodes") or []) if n.get("source") != "target_root"]
+
+    direct_proofs = sorted(
+        [n for n in nodes if n.get("family") == "family:direct"],
+        key=lambda x: float(x.get("confidence") or 0),
+        reverse=True,
+    )[:12]
+
+    chronology = [
+        {
+            "id": n["id"],
+            "title": n.get("title") or n.get("value") or "",
+            "source": n.get("source", ""),
+            "created_at_ext": n.get("created_at_ext", ""),
+            "updated_at_ext": n.get("updated_at_ext", ""),
+            "closed_at_ext": n.get("closed_at_ext", ""),
+        }
+        for n in nodes
+        if n.get("created_at_ext") or n.get("updated_at_ext") or n.get("closed_at_ext")
+    ]
+    chronology.sort(key=lambda x: x["created_at_ext"] or x["updated_at_ext"] or x["closed_at_ext"])
+
+    pivots = {
+        "emails": sorted({n["value"] for n in nodes if n.get("data_type") == "type:email" and n.get("value")})[:20],
+        "ssh_keys": sorted({n["value"] for n in nodes if n.get("data_type") == "type:ssh_key" and n.get("value")})[:10],
+        "pgp_keys": sorted({n["value"] for n in nodes if n.get("data_type") == "type:pgp_key" and n.get("value")})[:10],
+        "external_uids": sorted({n["external_uid"] for n in nodes if n.get("external_uid")})[:15],
+        "verified_rel_me": sorted({n["url"] for n in nodes if "rel:me" in str(n.get("tags") or "") and n.get("url")})[:15],
+        "onion_services": sorted({n["url"] for n in nodes if n.get("data_type") == "type:onion_service" and n.get("url")})[:15],
+    }
+
+    next_leads = []
+    if not pivots["emails"]:
+        next_leads.append("Lancer un enrichissement Git Commits / PGP HKP pour découvrir une adresse e-mail pivot.")
+    if not pivots["onion_services"]:
+        next_leads.append("Exécuter une recherche Dark Web passive (Ahmia) via POST /api/darkweb/search.")
+    unresolved = [c for c in conflicts if not c.get("resolved")]
+    if unresolved:
+        next_leads.append(f"Arbitrer {len(unresolved)} contradiction(s) CONFLICTS_WITH (confirmer homonyme ou forcer la fusion).")
+    if not chronology:
+        next_leads.append("Déclencher Wayback CDX / crt.sh / GitHub API pour alimenter la frise Chrono-OSINT (created/updated/closed).")
+
+    return {
+        "ok": True,
+        "inv_id": inv_id,
+        "target": tree_res.get("target", ""),
+        "stats": tree_res.get("stats", {}),
+        "temporal_profile": graph_res.get("temporal_profile") or tree_res.get("stats", {}).get("temporal_profile", {}),
+        "direct_proofs": [
+            {
+                "id": p["id"],
+                "title": p.get("title") or p.get("value") or "",
+                "url": p.get("url", ""),
+                "source": p.get("source", ""),
+                "confidence": p.get("confidence", 0.0),
+                "data_type": p.get("data_type", ""),
+            }
+            for p in direct_proofs
+        ],
+        "chronology": chronology[:30],
+        "conflicts": conflicts,
+        "key_pivots": pivots,
+        "next_leads": next_leads,
+    }
+
+
 def dispatch_mcp(payload):
-    """Connecte les 6 outils MCP aux fonctions réelles du Hub."""
+    """Connecte les 7 outils MCP aux fonctions réelles du Hub."""
     def _tool_search(args):
         return vault.search_vault(
             query=str(args.get("query", "")),
@@ -1869,6 +2043,9 @@ def dispatch_mcp(payload):
         )
         return res["json"] or {"ok": False, "error": res.get("error", "Erreur Sentinel")}
 
+    def _tool_explain(args):
+        return explain_investigation(inv_id=str(args.get("inv_id", "")))
+
     return mcp_server.handle_mcp_request(
         payload,
         {
@@ -1878,6 +2055,7 @@ def dispatch_mcp(payload):
             "osint_archive_url": _tool_archive,
             "osint_get_correlations": _tool_correlations,
             "osint_vpn_rotate": _tool_vpn_rotate,
+            "osint_explain_investigation": _tool_explain,
         },
     )
 
@@ -2105,6 +2283,11 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "correlations": vault.get_critical_correlations(inv_id=inv_id)})
             return
 
+        if parsed.path == "/api/vault/conflicts":
+            inv_id = qs.get("inv_id", [""])[0]
+            self._send_json({"ok": True, "conflicts": vault.get_conflicts(inv_id=inv_id)})
+            return
+
         if parsed.path == "/api/investigate/autopivot/status":
             inv_id = qs.get("inv_id", [""])[0]
             with _AUTOPIVOT_LOCK:
@@ -2270,6 +2453,76 @@ class HubHandler(BaseHTTPRequestHandler):
             keep_id = str(body.get("keep_id", "")).strip()
             merge_id = str(body.get("merge_id", "")).strip()
             self._send_json(vault.merge_findings(keep_id, merge_id))
+            return
+
+        # --- V2.6 : Arbitrage humain des contradictions CONFLICTS_WITH ---
+        if parsed.path == "/api/vault/conflict/resolve":
+            inv_id = str(body.get("inv_id", "")).strip()
+            src_id = str(body.get("src_id", "")).strip()
+            dst_id = str(body.get("dst_id", "")).strip()
+            action = str(body.get("action", "confirm_homonym")).strip()
+            res = vault.resolve_conflict(inv_id, src_id, dst_id, action=action)
+            if res.get("ok"):
+                log_activity("conflict", f"Arbitrage humain ({action}) sur {src_id} ↔ {dst_id}")
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        # --- V2.1 / V2.4 : Enrichissement manuel Deep Web gratuit ---
+        if parsed.path == "/api/deep/enrich":
+            source_type = str(body.get("source", "all")).strip().lower()
+            query = str(body.get("query", "")).strip()
+            inv_id = str(body.get("inv_id", "manual")).strip()
+            target = str(body.get("target", query)).strip()
+            force_refresh = bool(body.get("force_refresh", False))
+            if not query:
+                self._send_json({"ok": False, "error": "Paramètre 'query' requis."}, status=400)
+                return
+            if source_type == "git":
+                res = deep_sources.enrich_git_identity_artifacts(
+                    query, platform=str(body.get("platform", "github")), inv_id=inv_id, target=target, force_refresh=force_refresh
+                )
+            elif source_type == "pgp":
+                res = deep_sources.query_pgp_keyserver(query, inv_id=inv_id, target=target, force_refresh=force_refresh)
+            elif source_type == "crtsh":
+                res = deep_sources.query_crtsh_logs(query, inv_id=inv_id, target=target, force_refresh=force_refresh)
+            elif source_type == "wayback":
+                res = deep_sources.query_wayback_cdx(
+                    query, inv_id=inv_id, target=target, is_dead=bool(body.get("is_dead", False)), force_refresh=force_refresh
+                )
+            elif source_type == "telegram":
+                res = deep_sources.query_telegram_public([query], inv_id=inv_id, target=target, force_refresh=force_refresh)
+            elif source_type == "pastes":
+                res = deep_sources.query_paste_mirrors(query, inv_id=inv_id, target=target, force_refresh=force_refresh)
+            else:
+                spec = taxonomy.parse_target_spec(query)
+                run_deep_sources_async(spec, inv_id, [])
+                res = {"ok": True, "async": True, "message": f"Enrichissement Deep Web lancé en arrière-plan pour '{query}'."}
+            self._send_json(res)
+            return
+
+        # --- V2.2 : Recherche Dark Web (Mode Passif Ahmia par défaut + Mode Actif .onion opt-in) ---
+        if parsed.path == "/api/darkweb/search":
+            query = str(body.get("query", "")).strip()
+            onion_url = str(body.get("onion_url", "")).strip()
+            inv_id = str(body.get("inv_id", "")).strip()
+            target = str(body.get("target", query or onion_url)).strip()
+            allow_onion_fetch = bool(body.get("allow_onion_fetch", False))
+            force_refresh = bool(body.get("force_refresh", False))
+            if onion_url:
+                health = get_global_health()
+                vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Tor-over-VPN")
+                res = darkweb.fetch_onion_active(
+                    onion_url, inv_id=inv_id, target=target, allow_onion_fetch=allow_onion_fetch, vpn_ip=vpn_ip
+                )
+                log_activity("darkweb", f"Fetch .onion actif ({'OK' if res.get('ok') else 'BLOQUÉ'}) : {onion_url[:64]}")
+                self._send_json(res, status=200 if res.get("ok") else 400)
+                return
+            if not query:
+                self._send_json({"ok": False, "error": "Paramètre 'query' ou 'onion_url' requis."}, status=400)
+                return
+            res = darkweb.search_ahmia_passive(query, inv_id=inv_id, target=target, force_refresh=force_refresh)
+            log_activity("darkweb", f"Recherche Dark Web passive (Ahmia) pour '{query}' : {len(res.get('results') or [])} résultat(s)")
+            self._send_json(res)
             return
 
         # --- Recalcul / Reclassification multi-axes & clusters d'identités ---

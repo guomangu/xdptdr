@@ -222,7 +222,11 @@ def init_db():
                     data_type TEXT DEFAULT 'type:web_page',
                     data_domain TEXT DEFAULT 'domain:web_presence',
                     anchor_score REAL DEFAULT 0.50,
-                    avatar_dhash TEXT DEFAULT ''
+                    avatar_dhash TEXT DEFAULT '',
+                    created_at_ext TEXT DEFAULT '',
+                    updated_at_ext TEXT DEFAULT '',
+                    closed_at_ext TEXT DEFAULT '',
+                    external_uid TEXT DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_findings_cat ON findings(category);
                 CREATE INDEX IF NOT EXISTS idx_findings_inv ON findings(inv_id);
@@ -305,6 +309,10 @@ def init_db():
             _ensure_column(conn, "findings", "data_domain", "TEXT DEFAULT 'domain:web_presence'")
             _ensure_column(conn, "findings", "anchor_score", "REAL DEFAULT 0.50")
             _ensure_column(conn, "findings", "avatar_dhash", "TEXT DEFAULT ''")
+            _ensure_column(conn, "findings", "created_at_ext", "TEXT DEFAULT ''")
+            _ensure_column(conn, "findings", "updated_at_ext", "TEXT DEFAULT ''")
+            _ensure_column(conn, "findings", "closed_at_ext", "TEXT DEFAULT ''")
+            _ensure_column(conn, "findings", "external_uid", "TEXT DEFAULT ''")
             _ensure_column(conn, "archives", "hmac_seal", "TEXT DEFAULT ''")
             _ensure_column(conn, "archives", "screenshot_path", "TEXT DEFAULT ''")
 
@@ -438,6 +446,69 @@ def _correlate_avatar_dhash_in_conn(conn, inv_id, fid, dhash_hex, now):
     return linked
 
 
+def _correlate_crypto_and_uid_in_conn(conn, inv_id, fid, data_type, value, external_uid, now):
+    """
+    V2 — Corrèle automatiquement les pivots à certitude quasi absolue :
+      - `SHARES_SSH_KEY` (w = 0.99) : même empreinte de clé SSH publique (`type:ssh_key`)
+      - `SHARES_PGP_KEY` (w = 0.98) : même empreinte PGP (`type:pgp_key`)
+      - `SAME_PLATFORM_UID` (w = 0.98) : même identifiant numérique immuable (`external_uid`)
+    """
+    linked = 0
+    rel_inv = inv_id or "global"
+    val_clean = str(value or "").strip().lower()
+    uid_clean = str(external_uid or "").strip().lower()
+
+    if data_type == "type:ssh_key" and len(val_clean) >= 16:
+        rows = conn.execute(
+            "SELECT id FROM findings WHERE id != ? AND data_type = 'type:ssh_key' AND LOWER(value) = ?",
+            (fid, val_clean),
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO relations
+                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                VALUES (?, ?, 'SHARES_SSH_KEY', ?, 0.99, ?, ?)
+                """,
+                (rel_inv, fid, r["id"], f"Clé SSH identique : {val_clean[:48]}", now),
+            )
+            linked += 1
+
+    if data_type == "type:pgp_key" and len(val_clean) >= 16:
+        rows = conn.execute(
+            "SELECT id FROM findings WHERE id != ? AND data_type = 'type:pgp_key' AND LOWER(value) = ?",
+            (fid, val_clean),
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO relations
+                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                VALUES (?, ?, 'SHARES_PGP_KEY', ?, 0.98, ?, ?)
+                """,
+                (rel_inv, fid, r["id"], f"Empreinte PGP identique : {val_clean[:48]}", now),
+            )
+            linked += 1
+
+    if uid_clean:
+        rows = conn.execute(
+            "SELECT id FROM findings WHERE id != ? AND LOWER(external_uid) = ?",
+            (fid, uid_clean),
+        ).fetchall()
+        for r in rows:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO relations
+                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                VALUES (?, ?, 'SAME_PLATFORM_UID', ?, 0.98, ?, ?)
+                """,
+                (rel_inv, fid, r["id"], f"Identifiant immuable : {uid_clean[:64]}", now),
+            )
+            linked += 1
+
+    return linked
+
+
 def link_avatar_dhash(finding_id, dhash_hex):
     """Associe un dHash 64-bit à un finding existant et corrèle automatiquement par distance de Hamming."""
     init_db()
@@ -529,33 +600,53 @@ def store_findings(inv_id, target, items):
                 fid = uuid.uuid4().hex[:12]
                 tags_serialized = taxonomy.serialize_tags(tags)
                 avatar_dhash = str(item.get("avatar_dhash", "") or "").strip().lower()[:16]
+                created_at_ext = tree_engine.normalize_timestamp_utc(item.get("created_at_ext", ""))
+                updated_at_ext = tree_engine.normalize_timestamp_utc(item.get("updated_at_ext", ""))
+                closed_at_ext = tree_engine.normalize_timestamp_utc(item.get("closed_at_ext", ""))
+                external_uid = str(item.get("external_uid", "") or "").strip()[:120]
 
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO findings
-                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score, avatar_dhash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score, avatar_dhash, created_at_ext, updated_at_ext, closed_at_ext, external_uid)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         fid, inv_id, target, source, cat, tags_serialized, title, value, url, snippet,
                         engine, now, arch_id, dedup_key, confidence, observed_at,
                         family, "", data_type, data_domain, anchor_score, avatar_dhash,
+                        created_at_ext, updated_at_ext, closed_at_ext, external_uid,
                     ),
                 )
                 if cur.rowcount > 0:
                     inserted += 1
                     actual_fid = fid
                     fts_tags_tokens = " ".join(tags + [family])
-                    fts_content = " ".join([value, url, snippet, fts_tags_tokens, engine])
+                    fts_content = " ".join([value, url, snippet, fts_tags_tokens, engine, external_uid])
                     conn.execute(
                         "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
                         ("finding", actual_fid, target, cat, title or value, fts_content),
                     )
                     if avatar_dhash:
                         _correlate_avatar_dhash_in_conn(conn, inv_id, actual_fid, avatar_dhash, now)
+                    if external_uid or data_type in ("type:ssh_key", "type:pgp_key"):
+                        _correlate_crypto_and_uid_in_conn(conn, inv_id, actual_fid, data_type, value, external_uid, now)
                 else:
                     existing = conn.execute("SELECT id FROM findings WHERE dedup_key = ?", (dedup_key,)).fetchone()
                     actual_fid = existing["id"] if existing else fid
+                    # Enrichir les colonnes temporelles / external_uid si elles étaient vides
+                    if existing and (created_at_ext or updated_at_ext or closed_at_ext or external_uid):
+                        conn.execute(
+                            """
+                            UPDATE findings SET
+                                created_at_ext = CASE WHEN COALESCE(created_at_ext, '') = '' THEN ? ELSE created_at_ext END,
+                                updated_at_ext = CASE WHEN COALESCE(updated_at_ext, '') = '' THEN ? ELSE updated_at_ext END,
+                                closed_at_ext  = CASE WHEN COALESCE(closed_at_ext, '')  = '' THEN ? ELSE closed_at_ext  END,
+                                external_uid   = CASE WHEN COALESCE(external_uid, '')   = '' THEN ? ELSE external_uid   END
+                            WHERE id = ?
+                            """,
+                            (created_at_ext, updated_at_ext, closed_at_ext, external_uid, actual_fid),
+                        )
 
                 if url and cat != "contact":
                     url_to_fid[url] = actual_fid
@@ -642,7 +733,11 @@ def get_graph_data(inv_id="", limit=220, signal_only=False):
                 [
                     {
                         "id": n["id"],
-                        "ts": n.get("observed_at") or n.get("created_at") or "",
+                        "ts": n.get("created_at_ext") or n.get("observed_at") or n.get("created_at") or "",
+                        "created_at_ext": n.get("created_at_ext") or "",
+                        "updated_at_ext": n.get("updated_at_ext") or "",
+                        "closed_at_ext": n.get("closed_at_ext") or "",
+                        "external_uid": n.get("external_uid") or "",
                         "category": n.get("category", "web"),
                         "family": n.get("family", "family:ecosystem"),
                         "data_type": n.get("data_type", "type:web_page"),
@@ -656,9 +751,167 @@ def get_graph_data(inv_id="", limit=220, signal_only=False):
                 key=lambda x: x["ts"],
             )
 
-            return {"nodes": nodes, "edges": edges, "timeline": timeline}
+            # V2.3 / V2.6 : exposer les conflits actifs et le profil circadien
+            node_map = {n["id"]: n for n in nodes}
+            conflicts = []
+            for e in edges:
+                if str(e.get("relation_type") or "").upper() == "CONFLICTS_WITH":
+                    sn = node_map.get(e["src_finding_id"]) or {}
+                    dn = node_map.get(e["dst_finding_id"]) or {}
+                    conflicts.append({
+                        "id": e.get("id"),
+                        "inv_id": e.get("inv_id", inv_id),
+                        "src_id": e["src_finding_id"],
+                        "dst_id": e["dst_finding_id"],
+                        "src_title": sn.get("title") or sn.get("value") or e["src_finding_id"],
+                        "src_url": sn.get("url") or "",
+                        "src_family": sn.get("family") or "",
+                        "dst_title": dn.get("title") or dn.get("value") or e["dst_finding_id"],
+                        "dst_url": dn.get("url") or "",
+                        "dst_family": dn.get("family") or "",
+                        "confidence": e.get("confidence", 0.9),
+                        "evidence": e.get("evidence") or "",
+                        "resolved": "[ARBITRAGE HUMAIN" in str(e.get("evidence") or ""),
+                    })
+
+            temporal_profile = tree_engine.compute_temporal_profile(nodes)
+
+            return {
+                "nodes": nodes,
+                "edges": edges,
+                "timeline": timeline,
+                "conflicts": conflicts,
+                "temporal_profile": temporal_profile,
+            }
         finally:
             conn.close()
+
+
+def get_conflicts(inv_id=""):
+    """V2.6 — Liste toutes les paires de contradictions CONFLICTS_WITH avec résumés des nœuds."""
+    init_db()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if inv_id:
+                rows = conn.execute(
+                    "SELECT * FROM relations WHERE inv_id = ? AND relation_type = 'CONFLICTS_WITH' ORDER BY created_at DESC",
+                    (inv_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM relations WHERE relation_type = 'CONFLICTS_WITH' ORDER BY created_at DESC LIMIT 100"
+                ).fetchall()
+            out = []
+            for r in rows:
+                sn = conn.execute("SELECT id, title, value, url, family, confidence, created_at_ext FROM findings WHERE id = ?", (r["src_finding_id"],)).fetchone()
+                dn = conn.execute("SELECT id, title, value, url, family, confidence, created_at_ext FROM findings WHERE id = ?", (r["dst_finding_id"],)).fetchone()
+                if not sn or not dn:
+                    continue
+                out.append({
+                    "id": r["id"],
+                    "inv_id": r["inv_id"],
+                    "src_id": sn["id"],
+                    "dst_id": dn["id"],
+                    "src_title": sn["title"] or sn["value"] or sn["id"],
+                    "src_url": sn["url"] or "",
+                    "src_family": sn["family"] or "",
+                    "src_confidence": sn["confidence"] or 0.5,
+                    "dst_title": dn["title"] or dn["value"] or dn["id"],
+                    "dst_url": dn["url"] or "",
+                    "dst_family": dn["family"] or "",
+                    "dst_confidence": dn["confidence"] or 0.5,
+                    "confidence": r["confidence"] or 0.9,
+                    "evidence": r["evidence"] or "",
+                    "resolved": "[ARBITRAGE HUMAIN" in str(r["evidence"] or ""),
+                })
+            return out
+        finally:
+            conn.close()
+
+
+def resolve_conflict(inv_id, src_id, dst_id, action="confirm_homonym"):
+    """
+    V2.6 — Arbitrage humain sur une contradiction `CONFLICTS_WITH` :
+      - `confirm_homonym` : confirme que les deux nœuds sont des homonymes distincts
+        (marque le conflit validé + classe le nœud le plus faible en `family:homonym` + tag `qual:human_verified_homonym`).
+      - `force_merge` : lève la contradiction `CONFLICTS_WITH` et fusionne les deux nœuds via `merge_findings`.
+    """
+    init_db()
+    if not src_id or not dst_id or src_id == dst_id:
+        return {"ok": False, "error": "Identifiants de conflit invalides."}
+
+    act = (action or "").strip().lower()
+    if act == "force_merge":
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                conn.execute(
+                    """
+                    DELETE FROM relations
+                    WHERE relation_type = 'CONFLICTS_WITH'
+                      AND ((src_finding_id = ? AND dst_finding_id = ?) OR (src_finding_id = ? AND dst_finding_id = ?))
+                    """,
+                    (src_id, dst_id, dst_id, src_id),
+                )
+                sn = conn.execute("SELECT id, confidence, anchor_score FROM findings WHERE id = ?", (src_id,)).fetchone()
+                dn = conn.execute("SELECT id, confidence, anchor_score FROM findings WHERE id = ?", (dst_id,)).fetchone()
+                conn.commit()
+            finally:
+                conn.close()
+        if not sn or not dn:
+            return {"ok": False, "error": "Un des deux nœuds est introuvable."}
+        keep_id, merge_id = (src_id, dst_id) if float(sn["confidence"] or 0) >= float(dn["confidence"] or 0) else (dst_id, src_id)
+        res = merge_findings(keep_id, merge_id)
+        res["action"] = "force_merge"
+        return res
+
+    if act == "confirm_homonym":
+        now = _utc_now_iso()
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                sn = conn.execute("SELECT id, inv_id, tags, confidence FROM findings WHERE id = ?", (src_id,)).fetchone()
+                dn = conn.execute("SELECT id, inv_id, tags, confidence FROM findings WHERE id = ?", (dst_id,)).fetchone()
+                if not sn or not dn:
+                    return {"ok": False, "error": "Un des deux nœuds est introuvable."}
+                weaker = dn if float(sn["confidence"] or 0) >= float(dn["confidence"] or 0) else sn
+                rel_inv = inv_id or sn["inv_id"] or "global"
+                # Mettre à jour ou créer l'arête CONFLICTS_WITH marquée arbitrée
+                updated_rows = conn.execute(
+                    """
+                    UPDATE relations
+                    SET evidence = CASE
+                        WHEN INSTR(evidence, '[ARBITRAGE HUMAIN') > 0 THEN evidence
+                        ELSE TRIM(evidence || ' [ARBITRAGE HUMAIN: Homonyme confirmé]')
+                    END,
+                    confidence = 1.0
+                    WHERE relation_type = 'CONFLICTS_WITH'
+                      AND ((src_finding_id = ? AND dst_finding_id = ?) OR (src_finding_id = ? AND dst_finding_id = ?))
+                    """,
+                    (src_id, dst_id, dst_id, src_id),
+                ).rowcount
+                if updated_rows == 0:
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO relations
+                        (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                        VALUES (?, ?, 'CONFLICTS_WITH', ?, 1.0, '[ARBITRAGE HUMAIN: Homonyme confirmé]', ?)
+                        """,
+                        (rel_inv, src_id, dst_id, now),
+                    )
+                w_tags = set(taxonomy.parse_tags_field(weaker["tags"])) | {"qual:human_verified_homonym"}
+                conn.execute(
+                    "UPDATE findings SET family = 'family:homonym', tags = ? WHERE id = ?",
+                    (taxonomy.serialize_tags(w_tags), weaker["id"]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        tree_engine.invalidate_tree_cache()
+        return {"ok": True, "action": "confirm_homonym", "homonym_id": weaker["id"], "src_id": src_id, "dst_id": dst_id}
+
+    return {"ok": False, "error": f"Action d'arbitrage inconnue : {action}"}
 
 
 def merge_findings(keep_id, merge_id):
@@ -1581,6 +1834,25 @@ def reclassify_investigation(inv_id=""):
                     relations=relations,
                     target=target,
                 )
+                # V2.3 — Persister les relations Chrono-OSINT inférées (CO_CREATED_WITH / MIGRATED_TO / CONFLICTS_WITH)
+                now_ts = _utc_now_iso()
+                for trel in built.get("temporal_relations") or ():
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO relations
+                        (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            iid or "global",
+                            trel["src_finding_id"],
+                            trel["relation_type"],
+                            trel["dst_finding_id"],
+                            float(trel.get("confidence") or 0.85),
+                            str(trel.get("evidence") or "")[:160],
+                            now_ts,
+                        ),
+                    )
                 for item in built["enriched"]:
                     tags_ser = taxonomy.serialize_tags(item["tags_list"])
                     conn.execute(

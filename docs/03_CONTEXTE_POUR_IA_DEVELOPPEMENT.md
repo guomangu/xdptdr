@@ -6,9 +6,9 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 
 ## 1. Architecture système & topologie réseau
 
-- **9 conteneurs** orchestrés par `compose.yml` et `osint-stack.sh` :
+- **10 conteneurs** orchestrés par `compose.yml` et `osint-stack.sh` :
   - **Passerelle réseau unique** : `sentinel-dvpn` (`:3845`) porte `/dev/net/tun`, le Kill Switch `iptables` et publie sur `127.0.0.1` les ports opérateur (`8090`, `3845`, `5001`, `8080`, `8000`).
-  - **7 conteneurs en `network_mode: "service:sentinel-dvpn"`** : `spiderfoot-osint` (`:5001`), `searxng-osint` (`:8080`), `archivebox-osint` (`:8000`), `osint-hub` (`:8090`, `128m`), `osint-socmint` (`:8091`, `192m`), `osint-renderer` (`:8092`, `384m`), `osint-forensics` (`:8093`, `128m`).
+  - **8 conteneurs en `network_mode: "service:sentinel-dvpn"`** : `spiderfoot-osint` (`:5001`), `searxng-osint` (`:8080`), `archivebox-osint` (`:8000`), `osint-hub` (`:8090`, `128m`), `osint-socmint` (`:8091`, `192m`), `osint-renderer` (`:8092`, `384m`), `osint-forensics` (`:8093`, `128m`), `osint-tor` (`:9050` SOCKS5h interne, `96m`, `read_only: true`).
   - **1 conteneur d'administration isolé (bridge local)** : `osint-portainer` (`127.0.0.1:9000`).
 - **Communication inter-services** :
   - Tous les services partageant `service:sentinel-dvpn` se parlent en **loopback `127.0.0.1:<port>`**.
@@ -19,7 +19,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 ## 2. Invariants critiques (NE JAMAIS CASSER)
 
 1. **Zéro dépendance `pip` dans `osint-hub` et `sentinel-dvpn/webui.py`** :
-   - Tous les modules de `containers/hub/` (`app.py`, `vault.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `apikeys.py`, `mcp_server.py`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
+   - Tous les modules de `containers/hub/` (`app.py`, `vault.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `deep_sources.py`, `darkweb.py`, `apikeys.py`, `mcp_server.py`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
    - Tout nouveau fichier `.py` ajouté dans `containers/hub/` **DOIT** être ajouté via une directive `COPY` explicite dans `containers/hub/Containerfile`.
 2. **Portabilité totale par copier-coller** :
    - Zéro chemin absolu codé en dur dans les sources. Toutes les données résident dans `HUB_DATA_DIR=/data` (`./hub-data`).
@@ -53,6 +53,8 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `POST` | `/api/webcheck` | `{url, inv_id?, target?}` | Audit passif TLS/X.509 SAN, HTTP headers, technologies, Analytics IDs, `robots.txt` & `security.txt` + injection Coffre. |
 | `POST` | `/api/socmint/lookup` | `{target, mode?: "auto"\|"username"\|"email", inv_id?}` | Appel `socmint-worker` (`:8091` Maigret / Holehe) + injection Coffre. |
 | `POST` | `/api/forensics/inspect` | `{url, inv_id?, target?}` | Appel `doc-forensics` (`:8093` ExifTool + Poppler + OCR) + injection Coffre. |
+| `POST` | `/api/deep/enrich` | `{source: "git"\|"pgp"\|"crtsh"\|"wayback"\|"telegram"\|"pastes"\|"all", query, inv_id?, target?, platform?, is_dead?}` | Déclenche les connecteurs Deep Web gratuits sans clé API (`deep_sources.py`) + injection Coffre. |
+| `POST` | `/api/darkweb/search` | `{query?, onion_url?, allow_onion_fetch?: false, inv_id?, target?}` | Mode passif Ahmia par défaut (`domain:darkweb`, `src:ahmia`), ou mode actif `.onion` v3 opt-in via SOCKS5h (`osint-tor:9050`) scellé `SHA-256 + HMAC-SHA256`. |
 
 ### B. Coffre OSINT, Arbre Récursif, Taxonomie, Graphe & Archives
 | Méthode | Endpoint | Paramètres / Corps | Réponse & comportement |
@@ -63,6 +65,8 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `GET` | `/api/vault/search` | `q?`, `category?`, `inv_id?`, `tags?` (CSV) | Recherche FTS5 (fallback `LIKE`) filtrable par catégorie historique et/ou tags multi-axes (`type:*`, `domain:*`, `qual:*`, `family:*`). |
 | `GET` | `/api/vault/graph` | `inv_id?`, `signal_only?` (`0\|1`) | Retourne `{ok, nodes, edges, timeline, correlations}` (avec `signal_only=1`, ne conserve que `target_root`, `family:direct` et `family:ecosystem`). |
 | `GET` | `/api/vault/correlations` | `inv_id?` | Corrélations critiques (`severity: "high"` ou `"pivot"`). |
+| `GET` | `/api/vault/conflicts` | `inv_id?` | Liste les paires `CONFLICTS_WITH` (actives et arbitrées) avec métadonnées des nœuds. |
+| `POST` | `/api/vault/conflict/resolve` | `{inv_id?, src_id, dst_id, action: "confirm_homonym"\|"force_merge"}` | Arbitrage humain explicite : confirme deux homonymes distincts (`qual:human_verified_homonym`) ou lève le conflit et fusionne. |
 | `POST` | `/api/vault/merge` | `{keep_id, merge_id}` | Fusionne deux nœuds dans SQLite, réassigne les relations, met à jour FTS5 et invalide le cache d'arbre. |
 | `POST` | `/api/vault/sync-spiderfoot` | `{scan_id, inv_id?, target?}` | Importe et classifie jusqu'à 500 événements SpiderFoot dans le Coffre. |
 | `POST` | `/api/archive` / `/api/archive/batch` | `{url, title?, inv_id?, target?, visual_capture?}` ou `{urls: [...], inv_id?, target?}` | Capture hors-ligne via VPN (HTML + texte + PNG optionnel), scellement HMAC-SHA256, tag `qual:archived_offline`, envoi ArchiveBox. |
@@ -78,7 +82,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `GET` / `POST` | `/api/settings/apikeys` | Gestion masquée (`••••1234`) de `hub-data/api_keys.json` (`0600`) + synchro automatique SpiderFoot. |
 | `GET` / `POST` | `/api/cache/stats` / `/api/cache/clear` | Statistiques et purge optionnelle du cache persistant `external_call_cache` (SearXNG, SOCMINT, Web-Check, Forensics). |
 | `GET` / `POST` | `/api/spiderfoot/*` & `/api/sentinel/*` | Ponts transparents vers SpiderFoot (`:5001`) et Sentinel dVPN (`:3845`). |
-| `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **6 outils** : `osint_search_vault`, `osint_get_tree`, `osint_investigate`, `osint_archive_url`, `osint_get_correlations` (inclut `tree_stats`), `osint_vpn_rotate`. |
+| `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **7 outils** : `osint_search_vault`, `osint_get_tree`, `osint_investigate`, `osint_archive_url`, `osint_get_correlations` (inclut `tree_stats`), `osint_vpn_rotate`, `osint_explain_investigation` (synthèse structurée preuves + Chrono-OSINT + conflits + pivots clés). |
 
 ---
 
@@ -96,7 +100,11 @@ findings(
   data_type TEXT DEFAULT 'type:web_page',
   data_domain TEXT DEFAULT 'domain:web_presence',
   anchor_score REAL DEFAULT 0.50,
-  avatar_dhash TEXT DEFAULT ''
+  avatar_dhash TEXT DEFAULT '',
+  created_at_ext TEXT DEFAULT '',   -- Date de création source (ISO-8601 UTC)
+  updated_at_ext TEXT DEFAULT '',   -- Dernière activité / modification source
+  closed_at_ext  TEXT DEFAULT '',   -- Date de fermeture / expiration / HTTP 410
+  external_uid   TEXT DEFAULT ''    -- Identifiant numérique immuable de plateforme
 );
 -- Index : idx_findings_cat, idx_findings_inv, idx_findings_target,
 --         idx_findings_inv_family(inv_id, family, confidence DESC),

@@ -1,6 +1,6 @@
-# Stack OSINT Isolée & Portable : Hub Central (8090) + Auto-VPN/Sentinel + SpiderFoot + SearXNG + ArchiveBox + 3 Micro-Services + Portainer
+# Stack OSINT Isolée & Portable : Hub Central (8090) + Auto-VPN/Sentinel + SpiderFoot + SearXNG + ArchiveBox + 4 Micro-Services (dont Tor-over-VPN) + Portainer
 
-Ce dossier contient **l'intégralité de la plateforme OSINT** (9 conteneurs en symbiose : 6 services cœur + 3 micro-services légers `socmint-worker`, `headless-renderer`, `doc-forensics`, scripts, configuration, coffre SQLite FTS5 + Graphe relationnel, archives scellées HMAC-SHA256 et passerelle MCP). Il est **exportable et importable à la volée** par simple copier-coller sur n'importe quelle machine Linux.
+Ce dossier contient **l'intégralité de la plateforme OSINT V2** (**10 conteneurs** en symbiose : 6 services cœur + 4 micro-services légers `socmint-worker`, `headless-renderer`, `doc-forensics`, `osint-tor`, connecteurs Deep Web sans clé API, moteur Chrono-OSINT, coffre SQLite FTS5 + Graphe relationnel, archives scellées HMAC-SHA256 et passerelle MCP 7 outils). Il est **exportable et importable à la volée** par simple copier-coller sur n'importe quelle machine Linux.
 
 ---
 
@@ -26,7 +26,8 @@ Ce script unique installe les dépendances système (`podman`, `podman-compose`,
 | **🧑‍💻 socmint-worker** | `127.0.0.1:8091` *(interne)* | Recherche moderne de pseudos (*Maigret*) & e-mails (*Holehe*) — piloté par le Hub (`192m` RAM) |
 | **📸 headless-renderer** | `127.0.0.1:8092` *(interne)* | Rendu JS/SPA & captures visuelles PNG (*Chromium headless*) — piloté par le Hub (`384m` RAM) |
 | **🔬 doc-forensics** | `127.0.0.1:8093` *(interne)* | Extraction EXIF/GPS, texte PDF & OCR (*ExifTool + Poppler + Tesseract*) — piloté par le Hub (`128m` RAM) |
-| **🐳 Portainer CE** | `http://127.0.0.1:9000` | Administration visuelle des 9 conteneurs, logs et ressources |
+| **🧅 osint-tor** | `127.0.0.1:9050` *(interne)* | Démon Tor SOCKS5h confiné `Tor-over-VPN` pour recherche & archivage `.onion` v3 (`96m` RAM, read-only) |
+| **🐳 Portainer CE** | `http://127.0.0.1:9000` | Administration visuelle des 10 conteneurs, logs et ressources |
 
 ---
 

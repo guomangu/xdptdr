@@ -232,7 +232,24 @@ services:
     mem_limit: 128m
     restart: unless-stopped
 
-  # 9. Interface Graphique d'Administration : Portainer CE
+  # 9. Micro-conteneur Tor-over-VPN (SOCKS5 127.0.0.1:9050 interne) — Résolution .onion confinée
+  osint-tor:
+    build:
+      context: ./containers/tor
+      dockerfile: Containerfile
+    image: localhost/osint-tor:local
+    container_name: osint-tor
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/lib/tor:mode=0700,uid=100,gid=101
+    mem_limit: 96m
+    restart: unless-stopped
+
+  # 10. Interface Graphique d'Administration : Portainer CE
   portainer:
     image: docker.io/portainer/portainer-ce:latest
     container_name: osint-portainer

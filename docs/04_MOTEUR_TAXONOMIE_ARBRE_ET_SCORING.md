@@ -114,3 +114,19 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
 - **Ajouter un métier ou un lieu** : enrichir `MULTIWORD_ROLES`, `SINGLE_ROLES` ou `KNOWN_LOCATIONS` dans `containers/hub/taxonomy.py` (en minuscules sans accents).
 - **Ajouter un extracteur de palier $P_3+$** : écrire une fonction `_ext_by_xxx(item) -> (key, label)` et l'ajouter au tuple `FACET_EXTRACTORS` dans `containers/hub/tree_engine.py`.
 - **Ajouter un type ou domaine** : ajouter la clé dans `TYPE_LABELS` / `DOMAIN_LABELS` et la règle déterministe dans `_detect_type_and_category` / `_detect_domain_tag` dans `containers/hub/taxonomy.py`.
+
+---
+
+## 7. Extensions V2 : Chrono-OSINT, Normalisation E.164 & Pivots Cryptographiques
+
+1. **Normalisation téléphonique `E.164` (`taxonomy.normalize_phone_e164`)** :
+   - Convertit tout numéro national ou international vers le format canonique `+33612345678`, déduit `country_iso` et génère automatiquement les requêtes booléennes (`"+33612345678" OR "06 12 34 56 78" OR "06.12.34.56.78"`).
+   - Nouveaux axes taxonomiques : `domain:darkweb`, `type:ssh_key`, `type:onion_service`, et sources `src:tor_onion`, `src:ahmia`, `src:telegram`, `src:pgp_hkp`, `src:crtsh`, `src:wayback`, `src:paste`.
+2. **Moteur Chrono-OSINT (`tree_engine.correlate_temporal_lifecycle` & `compute_temporal_profile`)** :
+   - **Normalisation UTC multi-formats (`normalize_timestamp_utc`)** : ISO-8601, RFC 2822 / TLS X.509, Unix epoch, Wayback CDX 14 chiffres (`YYYYMMDDHHMMSS`), `YYYY-MM-DD`, `YYYY`.
+   - **Co-création (`CO_CREATED_WITH`, $w = 0{,}88$)** : $|\Delta t_{\text{created}}(u, v)| \le 7\text{ jours}$ entre deux artefacts partageant un indice lexical/contextuel.
+   - **Migration / Relais (`MIGRATED_TO`, $w = 0{,}82$)** : $-30\text{ jours} \le t_{\text{created}}(v) - t_{\text{end}}(u) \le 90\text{ jours}$.
+   - **Anachronisme biographique (`CONFLICTS_WITH`, $w = 0{,}92$)** : si $Y_{\text{created}} - Y_{\text{birth}} < 14$, injecte une contradiction interdisant la fusion DSU.
+   - **Profilage circadien (`compute_temporal_profile`)** : agrège les heures UTC des ancres `family:direct` pour estimer la fenêtre de sommeil (6h) et le fuseau horaire probable, pénalisant de $-0{,}15$ (`qual:timezone_mismatch`) tout compte homonyme décalé de plus de 7 heures.
+3. **Pivots cryptographiques & immuables (`vault._correlate_crypto_and_uid_in_conn`)** :
+   - Corrélation automatique `SHARES_SSH_KEY` ($w = 0{,}99$), `SHARES_PGP_KEY` ($w = 0{,}98$), `SAME_PLATFORM_UID` ($w = 0{,}98$) et `VERIFIED_LINK` ($w = 0{,}92$ via `<a/link rel="me">`).
