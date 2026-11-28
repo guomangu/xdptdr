@@ -261,10 +261,21 @@ def enrich_and_score_findings(findings, relations, target_spec, gamma=0.85):
             custom_category=item.get("category", ""),
             custom_tags=existing_tags,
             has_archive=bool(item.get("archive_id")),
+            created_at_ext=item.get("created_at_ext", ""),
+            updated_at_ext=item.get("updated_at_ext", ""),
+            closed_at_ext=item.get("closed_at_ext", ""),
+            external_uid=item.get("external_uid", ""),
         )
         item["category"] = cl["category"]
         item["data_type"] = cl["data_type"]
         item["data_domain"] = cl["data_domain"]
+        item["art_domain"] = cl["art_domain"]
+        item["temporal_era"] = cl["temporal_era"]
+        item["vitality_state"] = cl["vitality_state"]
+        item["ref_year"] = cl.get("ref_year", "")
+        item["specificity_tier"] = cl["specificity_tier"]
+        item["specificity_score"] = cl["specificity_score"]
+        item["characteristics"] = cl["characteristics"]
         item["primary_domain_tag"] = cl["data_domain"]
         item["primary_type_tag"] = cl["data_type"]
         item["src_tag"] = cl["src_tag"]
@@ -1057,6 +1068,39 @@ def _ext_by_confidence_band(item):
 
 
 # Pile ordonnée d'extracteurs candidats (priorité 1 -> 6)
+def _ext_by_probabilistic_profile(item):
+    p = str(item.get("primary_profile_path") or "").strip()
+    if p:
+        return f"prof:{p}", p
+    return "prof:racine", "Profil général"
+
+
+def _ext_by_art(item):
+    a = str(item.get("art_domain") or "art:general")
+    return a, taxonomy.ART_LABELS.get(a, a)
+
+
+def _ext_by_temporal_era(item):
+    ry = str(item.get("ref_year") or "").strip()
+    if ry:
+        return f"year:{ry}", f"📅 {ry}"
+    era = str(item.get("temporal_era") or "era:date_inconnue")
+    return era, taxonomy.ERA_LABELS.get(era, era)
+
+
+def _ext_by_specificity_tier(item):
+    t = str(item.get("specificity_tier") or "tier:common")
+    return t, taxonomy.SPECIFICITY_TIER_LABELS.get(t, t)
+
+
+def _ext_by_epistemic_origin(item):
+    chars = item.get("characteristics") or []
+    for k in ("char:tiers_officiel", "char:exposition_fuite", "char:inference_technique", "char:auto_declare"):
+        if k in chars:
+            return k, taxonomy.CHAR_LABELS.get(k, k)
+    return "char:auto_declare", taxonomy.CHAR_LABELS["char:auto_declare"]
+
+
 FACET_EXTRACTORS = (
     ("by_data_type", _ext_by_data_type),
     ("by_platform_or_host", _ext_by_platform_or_host),
@@ -1064,6 +1108,11 @@ FACET_EXTRACTORS = (
     ("by_temporal_bucket", _ext_by_temporal_bucket),
     ("by_source_engine", _ext_by_source_engine),
     ("by_confidence_band", _ext_by_confidence_band),
+    ("by_probabilistic_profile", _ext_by_probabilistic_profile),
+    ("by_art", _ext_by_art),
+    ("by_temporal_era", _ext_by_temporal_era),
+    ("by_specificity_tier", _ext_by_specificity_tier),
+    ("by_epistemic_origin", _ext_by_epistemic_origin),
 )
 
 
@@ -1108,6 +1157,14 @@ def _format_leaf(item):
         "cluster_id": item.get("cluster_id", ""),
         "data_type": item.get("data_type", "type:web_page"),
         "data_domain": item.get("data_domain", "domain:web_presence"),
+        "art_domain": item.get("art_domain", "art:general"),
+        "temporal_era": item.get("temporal_era", "era:date_inconnue"),
+        "vitality_state": item.get("vitality_state", "vitality:date_inconnue"),
+        "specificity_tier": item.get("specificity_tier", "tier:common"),
+        "specificity_score": round(float(item.get("specificity_score") or 0.4), 3),
+        "characteristics": item.get("characteristics") or [],
+        "primary_profile_path": item.get("primary_profile_path", ""),
+        "profile_hypotheses": item.get("profile_hypotheses") or [],
         "tags": item.get("tags_list") or taxonomy.parse_tags_field(item.get("tags")),
         "matched_qualifiers": item.get("matched_qualifiers") or [],
         "title": item.get("title", ""),
@@ -1287,6 +1344,419 @@ def compress_single_child_chains(node, is_root_family=False):
     return node
 
 
+# ==============================================================================
+# Spec 06 §5 — Moteur de Profils Flexibles Probabilistes
+# (Profil -> Sous-Profil -> Sous-Sous-Profil + Soft Clustering + Hypothesis Collapse)
+# ==============================================================================
+_ART_SHORT_LABEL = {
+    "art:ingenierie_code": "Développeur / Code",
+    "art:creation_son_image": "Création / Musique",
+    "art:business_juridique": "Business / Juridique",
+    "art:science_academique": "Sciences / Recherche",
+    "art:citoyen_associatif": "Civique / Associatif",
+    "art:gaming_communaute": "Gaming / Communautés",
+}
+
+
+def _sigmoid(z):
+    if z >= 20.0:
+        return 1.0
+    if z <= -20.0:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def _extract_profile_attrs(item):
+    """Extrait les attributs discriminants d'un finding (art, lieux, années) pour le profilage probabiliste."""
+    text = f"{item.get('title', '')} {item.get('value', '')} {item.get('snippet', '')} {item.get('url', '')}"
+    norm = taxonomy.normalize_text(text)
+    toks = re.split(r"[^a-z0-9]+", norm)
+    locs = sorted({t for t in toks if t in taxonomy.KNOWN_LOCATIONS})
+    years = sorted(set(taxonomy.YEAR_RE.findall(norm)))
+    if item.get("ref_year") and item["ref_year"] not in years:
+        years.append(str(item["ref_year"]))
+    art = str(item.get("art_domain") or "art:general")
+    return {"art": art, "locations": locs, "years": years}
+
+
+def _compute_profile_target_chance(items, profile_attrs, target_spec, has_conflict=False):
+    """
+    Calcule l'indicateur de synthèse `C_profile(H_k) ∈ [5, 99] %` combinant :
+      1. Alignement avec les indices saisis dans l'Omni-Input (`target_spec`)
+      2. Densité de corroboration interne (sources distinctes + clés uniques `tier:unique`)
+      3. Pénalisation en cas de contradiction (lieu/année opposé à la requête ou CONFLICTS_WITH)
+    """
+    if not items:
+        return 10
+    avg_conf = sum(float(x.get("confidence") or 0.5) for x in items) / len(items)
+    max_conf = max(float(x.get("confidence") or 0.5) for x in items)
+    unique_srcs = len({x.get("src_tag") or x.get("source") or "" for x in items})
+    has_unique_key = any(x.get("specificity_tier") == "tier:unique" for x in items)
+
+    z = -0.35 + 2.2 * (0.55 * avg_conf + 0.45 * max_conf)
+    if unique_srcs >= 2:
+        z += 0.45
+    if has_unique_key:
+        z += 0.50
+
+    if target_spec:
+        req_locs = set(target_spec.get("locations") or [])
+        req_years = set(target_spec.get("years") or [])
+        req_roles = set(target_spec.get("roles") or [])
+        p_loc = profile_attrs.get("location", "")
+        p_year = profile_attrs.get("year", "")
+        p_art = profile_attrs.get("art", "")
+
+        if req_locs and p_loc:
+            if p_loc in req_locs:
+                z += 1.35
+            else:
+                z -= 1.85  # Contradiction géographique explicite avec la requête (ex: Colmar vs Paris)
+        if req_years and p_year:
+            if p_year in req_years:
+                z += 0.90
+            elif min(abs(int(p_year) - int(ry)) for ry in req_years) > 3:
+                z -= 1.20
+        if req_roles and p_art and p_art != "art:general":
+            # Vérifier cohérence entre métier demandé et art du sous-profil
+            role_blob = " ".join(req_roles)
+            req_art = taxonomy.detect_art_domain(title=role_blob, snippet=role_blob)
+            if req_art == p_art:
+                z += 0.85
+            elif req_art != "art:general":
+                z -= 0.70
+
+    if has_conflict:
+        z -= 1.40
+
+    pct = int(round(_sigmoid(z) * 100))
+    return max(5, min(99, pct))
+
+
+def build_probabilistic_profiles(enriched, relations, target_spec=None, min_support=2, lift_threshold=1.35):
+    """
+    Spec 06 §5 — Construit dynamiquement la hiérarchie flexible probabiliste :
+      `Profil Racine` -> `Sous-Profil` (Art/Métier) -> `Sous-Sous-Profil` (Lieu · Année)
+    Gère le *Soft Clustering* (`profile_hypotheses`) et l'*Hypothesis Collapse*
+    (effondrement automatique lorsqu'un lien graphe/clé unique relie un élément ambigu à un sous-sous-profil).
+    Met à jour `primary_profile_path` et `profile_hypotheses` sur chaque item de `enriched`.
+    """
+    if not enriched:
+        return {"root": None, "dominant_profile": None, "profiles_count": 0}
+
+    root_name = ""
+    if target_spec and target_spec.get("core_entity"):
+        root_name = " ".join(w.capitalize() for w in target_spec["core_entity"].split()[:3])
+    if not root_name:
+        root_name = "Profil Principal"
+
+    adj = _build_adjacency(enriched, relations, target_spec=target_spec)
+    attrs_by_id = {x["id"]: _extract_profile_attrs(x) for x in enriched}
+
+    # Détection des conflits explicites
+    conflict_ids = set()
+    for rel in relations or ():
+        if str(rel.get("relation_type") or "").upper() == "CONFLICTS_WITH":
+            conflict_ids.add(rel.get("src_finding_id"))
+            conflict_ids.add(rel.get("dst_finding_id"))
+
+    # --- Niveau 1 : Sous-Profils par Sphère d'Art (`art:*`) ---
+    art_groups = {}
+    root_direct_items = []
+    for item in enriched:
+        # Respect d'une confirmation humaine explicite
+        tags_l = item.get("tags_list") or []
+        art = attrs_by_id[item["id"]]["art"]
+        if art != "art:general":
+            art_groups.setdefault(art, []).append(item)
+        else:
+            root_direct_items.append(item)
+
+    # Garde-fou support minimal N_min pour créer un Sous-Profil (ou 1 si seule branche pertinente)
+    eff_min_l1 = min_support if len(enriched) >= 4 else 1
+    sub_profiles_raw = []
+    for art_tag, grp in art_groups.items():
+        if len(grp) >= eff_min_l1:
+            sub_profiles_raw.append((art_tag, grp))
+        else:
+            root_direct_items.extend(grp)
+
+    # --- Niveau 2 : Sous-Sous-Profils (Lieu / Année) au sein de chaque Sous-Profil ---
+    total_n = max(1, len(enriched))
+    corpus_loc_counts = Counter()
+    for a in attrs_by_id.values():
+        for loc in a["locations"]:
+            corpus_loc_counts[loc] += 1
+
+    sub_nodes = []
+    all_profile_candidates = []  # pour trouver le sous-profil dominant
+
+    for art_tag, grp in sub_profiles_raw:
+        art_label = _ART_SHORT_LABEL.get(art_tag, taxonomy.ART_LABELS.get(art_tag, art_tag))
+        sub_path = f"{root_name} · {art_label}"
+
+        # Compter les localisations au sein du sous-profil
+        loc_buckets = {}
+        unlocated = []
+        for it in grp:
+            locs = attrs_by_id[it["id"]]["locations"]
+            if locs:
+                # Si la requête cible une ville présente dans locs, la privilégier
+                req_locs = set((target_spec or {}).get("locations") or [])
+                chosen_loc = next((l for l in locs if l in req_locs), locs[0])
+                loc_buckets.setdefault(chosen_loc, []).append(it)
+            else:
+                unlocated.append(it)
+
+        # Critère de ramification L2 : support >= min_support (ou >= 1 si >= 2 lieux distincts concurrents)
+        valid_subsub = {}
+        eff_min_l2 = 1 if len(loc_buckets) >= 2 else min_support
+        for loc, l_items in loc_buckets.items():
+            # Calcul du Lift statistique (autorisé si >= lift_threshold OU si plusieurs lieux distincts séparent des homonymes)
+            p_loc_given_h = len(l_items) / max(1, len(grp))
+            p_loc_corpus = corpus_loc_counts[loc] / total_n
+            lift = (p_loc_given_h / p_loc_corpus) if p_loc_corpus > 0 else 1.0
+            if len(l_items) >= eff_min_l2 and (lift >= lift_threshold or len(loc_buckets) >= 2 or len(l_items) >= min_support):
+                valid_subsub[loc] = list(l_items)
+            else:
+                unlocated.extend(l_items)
+
+        # Affectation souple (*Soft Clustering*) & Effondrement Probabiliste (*Hypothesis Collapse*)
+        still_unlocated = []
+        subsub_ids = {loc: {x["id"] for x in l_items} for loc, l_items in valid_subsub.items()}
+
+        for it in unlocated:
+            it_id = it["id"]
+            # Vérifier confirmation humaine antérieure
+            confirmed_path = str(it.get("primary_profile_path") or "")
+            tags_l = it.get("tags_list") or []
+            if "qual:profile_confirmed" in tags_l and confirmed_path:
+                matched_loc = next((loc for loc in valid_subsub if loc.capitalize() in confirmed_path), None)
+                if matched_loc:
+                    valid_subsub[matched_loc].append(it)
+                    subsub_ids[matched_loc].add(it_id)
+                    continue
+
+            if not valid_subsub:
+                it["primary_profile_path"] = sub_path
+                it["profile_hypotheses"] = []
+                still_unlocated.append(it)
+                continue
+
+            # Calcul de la probabilité bayésienne P(H_{2,loc} | e) pour chaque sous-sous-profil candidat
+            raw_probs = {}
+            collapsed_to = None
+            for loc, l_items in valid_subsub.items():
+                # Proximité graphe directe (clé unique, e-mail, avatar, relation)
+                neighbors = adj.get(it_id, set())
+                direct_links = len(neighbors & subsub_ids[loc])
+                s_graph = min(1.0, 0.90 if direct_links > 0 else 0.0)
+                conflict = 1.0 if (it_id in conflict_ids and any(x["id"] in conflict_ids for x in l_items)) else 0.0
+
+                prior_weight = math.log(max(1, len(l_items)) + 0.5)
+                req_bonus = 0.6 if (target_spec and loc in (target_spec.get("locations") or [])) else 0.0
+                z_val = -0.2 + 0.45 * prior_weight + req_bonus + 3.2 * s_graph - 2.5 * conflict
+                prob = _sigmoid(z_val)
+                raw_probs[loc] = prob
+                # Hypothesis Collapse : si lien graphe/clé unique fort -> P >= 0.85 -> migration automatique
+                if s_graph >= 0.85 and prob >= 0.85:
+                    collapsed_to = loc
+
+            if collapsed_to is not None:
+                valid_subsub[collapsed_to].append(it)
+                subsub_ids[collapsed_to].add(it_id)
+            else:
+                # Normalisation de la distribution des possibilités
+                s_p = sum(raw_probs.values()) or 1.0
+                hyps = []
+                for loc, pr in sorted(raw_probs.items(), key=lambda kv: kv[1], reverse=True):
+                    hyps.append({
+                        "path": f"{sub_path} · {loc.capitalize()}",
+                        "label": loc.capitalize(),
+                        "chance_pct": int(round((pr / s_p) * 100)),
+                    })
+                it["primary_profile_path"] = sub_path
+                it["profile_hypotheses"] = hyps
+                still_unlocated.append(it)
+
+        # Construire les nœuds Sous-Sous-Profils (Niveau 2)
+        subsub_nodes = []
+        for loc, l_items in valid_subsub.items():
+            # Détecter l'année dominante du sous-sous-profil
+            y_cnt = Counter(y for x in l_items for y in attrs_by_id[x["id"]]["years"])
+            top_year = y_cnt.most_common(1)[0][0] if y_cnt else ""
+            ss_label = f"{sub_path} · {loc.capitalize()}" + (f" · ~{top_year}" if top_year else "")
+            for x in l_items:
+                x["primary_profile_path"] = ss_label
+                x["profile_hypotheses"] = []
+
+            has_conf = any(x["id"] in conflict_ids for x in l_items)
+            chance = _compute_profile_target_chance(
+                l_items, {"art": art_tag, "location": loc, "year": top_year}, target_spec, has_conflict=has_conf
+            )
+            soft_cands = [
+                {
+                    "id": u["id"],
+                    "title": u.get("title") or u.get("value") or "",
+                    "url": u.get("url") or "",
+                    "chance_pct": next((h["chance_pct"] for h in (u.get("profile_hypotheses") or []) if h["label"].lower() == loc), 0),
+                }
+                for u in still_unlocated
+                if any(h["label"].lower() == loc for h in (u.get("profile_hypotheses") or []))
+            ]
+            ss_node = _make_node(
+                node_type="sub_sub_profile",
+                key=f"profile:{art_tag}:{loc}",
+                label=ss_label,
+                depth=2,
+                children=[],
+                leaves=[_format_leaf(x) for x in _sort_leaves(l_items)],
+                default_expanded=(chance >= 70),
+                extra={
+                    "profile_path": ss_label,
+                    "chance_pct": chance,
+                    "direct_count": len(l_items),
+                    "inherited_count": 0,
+                    "soft_candidates": soft_cands[:10],
+                    "attributes": {"art": art_tag, "location": loc, "year": top_year},
+                },
+            )
+            subsub_nodes.append(ss_node)
+            all_profile_candidates.append(ss_node)
+
+        subsub_nodes.sort(key=lambda n: (-int(n.get("chance_pct") or 0), -int(n.get("total_leaves") or 0)))
+
+        sub_chance = _compute_profile_target_chance(
+            grp, {"art": art_tag, "location": "", "year": ""}, target_spec, has_conflict=False
+        )
+        # Si un sous-sous-profil a une chance élevée, le sous-profil parent reflète au moins la moyenne pondérée
+        if subsub_nodes:
+            best_child_chance = subsub_nodes[0]["chance_pct"]
+            sub_chance = max(sub_chance, int(round(0.6 * best_child_chance + 0.4 * sub_chance)))
+
+        sub_node = _make_node(
+            node_type="sub_profile",
+            key=f"profile:{art_tag}",
+            label=sub_path,
+            depth=1,
+            children=subsub_nodes,
+            leaves=[_format_leaf(x) for x in _sort_leaves(still_unlocated)],
+            default_expanded=(sub_chance >= 60),
+            extra={
+                "profile_path": sub_path,
+                "chance_pct": sub_chance,
+                "direct_count": len(still_unlocated),
+                "inherited_count": sum(c["total_leaves"] for c in subsub_nodes),
+                "soft_candidates": [],
+                "attributes": {"art": art_tag},
+            },
+        )
+        sub_nodes.append(sub_node)
+        all_profile_candidates.append(sub_node)
+
+    sub_nodes.sort(key=lambda n: (-int(n.get("chance_pct") or 0), -int(n.get("total_leaves") or 0)))
+
+    for x in root_direct_items:
+        x["primary_profile_path"] = root_name
+        x["profile_hypotheses"] = []
+
+    root_chance = _compute_profile_target_chance(enriched, {"art": "art:general"}, target_spec)
+    root_node = _make_node(
+        node_type="profile_root",
+        key=f"profile:root:{taxonomy.normalize_text(root_name) or 'main'}",
+        label=root_name,
+        depth=0,
+        children=sub_nodes,
+        leaves=[_format_leaf(x) for x in _sort_leaves(root_direct_items)],
+        default_expanded=True,
+        extra={
+            "profile_path": root_name,
+            "chance_pct": root_chance,
+            "direct_count": len(root_direct_items),
+            "inherited_count": sum(c["total_leaves"] for c in sub_nodes),
+            "soft_candidates": [],
+        },
+    )
+
+    dominant = None
+    if all_profile_candidates:
+        all_profile_candidates.sort(key=lambda n: (-int(n.get("chance_pct") or 0), -int(n.get("depth") or 0), -int(n.get("total_leaves") or 0)))
+        dom = all_profile_candidates[0]
+        dominant = {
+            "label": dom["label"],
+            "profile_path": dom["profile_path"],
+            "chance_pct": dom["chance_pct"],
+            "total_leaves": dom["total_leaves"],
+            "attributes": dom.get("attributes") or {},
+        }
+    else:
+        dominant = {
+            "label": root_node["label"],
+            "profile_path": root_node["profile_path"],
+            "chance_pct": root_node["chance_pct"],
+            "total_leaves": root_node["total_leaves"],
+            "attributes": {},
+        }
+
+    return {
+        "root": root_node,
+        "dominant_profile": dominant,
+        "profiles_count": 1 + len(all_profile_candidates),
+    }
+
+
+def _build_generic_axis_roots(filtered, primary_fn, secondary_fn, min_split_size, max_depth, used_base):
+    """Construit les racines d'arbre pour les axes dynamiques (`art`, `time`, `rarity`, `evidence`)."""
+    p0_groups = {}
+    p0_labels = {}
+    for item in filtered:
+        k0, l0 = primary_fn(item)
+        p0_groups.setdefault(k0, []).append(item)
+        p0_labels[k0] = l0
+
+    roots = []
+    for k0, items0 in p0_groups.items():
+        p1_groups = {}
+        p1_labels = {}
+        for it in items0:
+            k1, l1 = secondary_fn(it)
+            p1_groups.setdefault(k1, []).append(it)
+            p1_labels[k1] = l1
+
+        p1_nodes = []
+        for k1, items1 in p1_groups.items():
+            children, leaves = partition_recursive(
+                items1,
+                depth=2,
+                used_extractors=set(used_base),
+                min_split_size=min_split_size,
+                max_depth=max_depth,
+            )
+            p1_nodes.append(_make_node(
+                node_type="facet",
+                key=k1,
+                label=p1_labels[k1],
+                depth=1,
+                children=children,
+                leaves=leaves,
+                default_expanded=(len(p1_groups) <= 2),
+            ))
+        p1_nodes.sort(key=_node_sort_key)
+        root_node = _make_node(
+            node_type="axis_root",
+            key=k0,
+            label=p0_labels[k0],
+            depth=0,
+            children=p1_nodes,
+            leaves=[],
+            default_expanded=True,
+        )
+        roots.append(compress_single_child_chains(root_node, is_root_family=True))
+
+    roots.sort(key=_node_sort_key)
+    return roots
+
+
 def build_recursive_tree(
     findings,
     relations,
@@ -1295,13 +1765,18 @@ def build_recursive_tree(
     max_depth=7,
     filter_tags=None,
     filter_family="",
+    root_axis="identity",
 ):
     """
     Point d'entrée principal : construit l'arbre récursif multi-paliers complet
-    et retourne `{tree, stats, enriched}`.
+    selon l'axe racine choisi (`profiles`, `identity`, `art`, `time`, `rarity`, `evidence`)
+    et retourne `{tree, stats, enriched, temporal_relations, temporal_profile, profiles, root_axis}`.
     """
     min_split_size = max(2, min(50, int(min_split_size or 6)))
     max_depth = max(3, min(10, int(max_depth or 7)))
+    axis = str(root_axis or "identity").strip().lower()
+    if axis not in ("profiles", "identity", "art", "time", "rarity", "evidence"):
+        axis = "identity"
     target_spec = taxonomy.parse_target_spec(target) if target else None
 
     enriched = enrich_and_score_findings(findings, relations, target_spec=target_spec, gamma=0.85)
@@ -1309,6 +1784,9 @@ def build_recursive_tree(
     temporal_relations = correlate_temporal_lifecycle(enriched, target_spec=target_spec)
     temporal_profile = compute_temporal_profile(enriched)
     all_relations = list(relations or []) + temporal_relations
+
+    # Spec 06 §5 — Profilage Probabiliste Hiérarchique (toujours calculé pour alimenter primary_profile_path & portrait)
+    profiles_res = build_probabilistic_profiles(enriched, all_relations, target_spec=target_spec)
 
     # Filtrage optionnel par tags (ex: ["type:email", "domain:code_devops"]) et/ou famille
     req_tags = set(taxonomy.parse_tags_field(filter_tags)) if filter_tags else set()
@@ -1322,73 +1800,115 @@ def build_recursive_tree(
     by_family = Counter(x["family"] for x in filtered)
     by_domain = Counter(x["primary_domain_tag"] for x in filtered)
     by_type = Counter(x["primary_type_tag"] for x in filtered)
+    by_art = Counter(x.get("art_domain", "art:general") for x in filtered)
+    by_era = Counter(x.get("temporal_era", "era:date_inconnue") for x in filtered)
+    by_vitality = Counter(x.get("vitality_state", "vitality:date_inconnue") for x in filtered)
+    by_tier = Counter(x.get("specificity_tier", "tier:common") for x in filtered)
 
-    tree_roots = []
-    for fam_key in taxonomy.FAMILY_ORDER:
-        fam_items = [x for x in filtered if x["family"] == fam_key]
-        if not fam_items:
-            continue
-
-        identity_clusters = resolve_identity_clusters(
-            fam_items, all_relations, family_key=fam_key, target_spec=target_spec
+    if axis == "profiles":
+        # Si un filtre est actif, reconstruire les profils sur `filtered`
+        if filter_family or req_tags:
+            p_filt = build_probabilistic_profiles(filtered, all_relations, target_spec=target_spec)
+            tree_roots = [p_filt["root"]] if p_filt["root"] else []
+        else:
+            tree_roots = [profiles_res["root"]] if profiles_res["root"] else []
+    elif axis == "art":
+        tree_roots = _build_generic_axis_roots(
+            filtered, _ext_by_art, _ext_by_temporal_era, min_split_size, max_depth, ("by_art", "by_temporal_era")
         )
-        id_nodes = []
-        for idx_c, cluster in enumerate(identity_clusters):
-            domain_groups = {}
-            for item in cluster["items"]:
-                domain_groups.setdefault(item["primary_domain_tag"], []).append(item)
+    elif axis == "time":
+        tree_roots = _build_generic_axis_roots(
+            filtered,
+            _ext_by_temporal_era,
+            lambda it: (it.get("vitality_state", "vitality:date_inconnue"), taxonomy.VITALITY_LABELS.get(it.get("vitality_state", ""), "Vitalité")),
+            min_split_size,
+            max_depth,
+            ("by_temporal_era", "by_temporal_bucket"),
+        )
+    elif axis == "rarity":
+        tree_roots = _build_generic_axis_roots(
+            filtered, _ext_by_specificity_tier, _ext_by_data_type, min_split_size, max_depth, ("by_specificity_tier", "by_data_type")
+        )
+        tier_order = {"tier:unique": 0, "tier:rare": 1, "tier:common": 2, "tier:characteristic": 3}
+        tree_roots.sort(key=lambda n: tier_order.get(n.get("key", ""), 9))
+    elif axis == "evidence":
+        def _ext_persist(it):
+            chs = it.get("characteristics") or []
+            for ck in ("char:immuable", "char:archive_scellee", "char:volatil"):
+                if ck in chs:
+                    return ck, taxonomy.CHAR_LABELS.get(ck, ck)
+            return "char:volatil", taxonomy.CHAR_LABELS["char:volatil"]
 
-            dom_nodes = []
-            for dom_tag, dom_items in domain_groups.items():
-                children, leaves = partition_recursive(
-                    dom_items,
-                    depth=3,
-                    used_extractors=set(),
-                    min_split_size=min_split_size,
-                    max_depth=max_depth,
-                )
-                dom_nodes.append(_make_node(
-                    node_type="domain",
-                    key=dom_tag,
-                    label=taxonomy.DOMAIN_LABELS.get(dom_tag, dom_tag),
-                    depth=2,
-                    children=children,
-                    leaves=leaves,
-                    default_expanded=False,
+        tree_roots = _build_generic_axis_roots(
+            filtered, _ext_by_epistemic_origin, _ext_persist, min_split_size, max_depth, ("by_epistemic_origin",)
+        )
+    else:
+        # Mode classique `identity` (P0 Familles -> P1 Clusters DSU -> P2 Domaines -> P3..PN Entropie)
+        tree_roots = []
+        for fam_key in taxonomy.FAMILY_ORDER:
+            fam_items = [x for x in filtered if x["family"] == fam_key]
+            if not fam_items:
+                continue
+
+            identity_clusters = resolve_identity_clusters(
+                fam_items, all_relations, family_key=fam_key, target_spec=target_spec
+            )
+            id_nodes = []
+            for idx_c, cluster in enumerate(identity_clusters):
+                domain_groups = {}
+                for item in cluster["items"]:
+                    domain_groups.setdefault(item["primary_domain_tag"], []).append(item)
+
+                dom_nodes = []
+                for dom_tag, dom_items in domain_groups.items():
+                    children, leaves = partition_recursive(
+                        dom_items,
+                        depth=3,
+                        used_extractors=set(),
+                        min_split_size=min_split_size,
+                        max_depth=max_depth,
+                    )
+                    dom_nodes.append(_make_node(
+                        node_type="domain",
+                        key=dom_tag,
+                        label=taxonomy.DOMAIN_LABELS.get(dom_tag, dom_tag),
+                        depth=2,
+                        children=children,
+                        leaves=leaves,
+                        default_expanded=False,
+                    ))
+
+                dom_nodes.sort(key=_node_sort_key)
+                if idx_c == 0 and fam_key in ("family:direct", "family:ecosystem") and dom_nodes:
+                    dom_nodes[0]["default_expanded"] = True
+
+                id_nodes.append(_make_node(
+                    node_type="identity",
+                    key=cluster["cluster_id"],
+                    label=cluster["label"],
+                    depth=1,
+                    children=dom_nodes,
+                    leaves=[],
+                    default_expanded=(idx_c == 0 and fam_key in ("family:direct", "family:ecosystem")),
+                    extra={
+                        "cluster_id": cluster["cluster_id"],
+                        "primary_finding_id": cluster["primary_finding_id"],
+                        "primary_target": cluster["primary_target"],
+                    },
                 ))
 
-            dom_nodes.sort(key=_node_sort_key)
-            # Ouvrir automatiquement la facette la plus riche de la 1re identité directe/écosystème
-            if idx_c == 0 and fam_key in ("family:direct", "family:ecosystem") and dom_nodes:
-                dom_nodes[0]["default_expanded"] = True
-
-            id_nodes.append(_make_node(
-                node_type="identity",
-                key=cluster["cluster_id"],
-                label=cluster["label"],
-                depth=1,
-                children=dom_nodes,
+            id_nodes.sort(key=_node_sort_key)
+            root_node = _make_node(
+                node_type="family",
+                key=fam_key,
+                label=taxonomy.FAMILY_LABELS.get(fam_key, fam_key),
+                depth=0,
+                children=id_nodes,
                 leaves=[],
-                default_expanded=(idx_c == 0 and fam_key in ("family:direct", "family:ecosystem")),
-                extra={
-                    "cluster_id": cluster["cluster_id"],
-                    "primary_finding_id": cluster["primary_finding_id"],
-                    "primary_target": cluster["primary_target"],
-                },
-            ))
-
-        id_nodes.sort(key=_node_sort_key)
-        root_node = _make_node(
-            node_type="family",
-            key=fam_key,
-            label=taxonomy.FAMILY_LABELS.get(fam_key, fam_key),
-            depth=0,
-            children=id_nodes,
-            leaves=[],
-            default_expanded=(fam_key in ("family:direct", "family:ecosystem")),
-            extra={"identity_count": len(id_nodes)},
-        )
-        tree_roots.append(compress_single_child_chains(root_node, is_root_family=True))
+                default_expanded=(fam_key in ("family:direct", "family:ecosystem")),
+                extra={"identity_count": len(id_nodes)},
+            )
+            tree_roots.append(compress_single_child_chains(root_node, is_root_family=True))
 
     total = len(filtered)
     stats = {
@@ -1396,11 +1916,17 @@ def build_recursive_tree(
         "by_family": dict(by_family),
         "by_domain": dict(by_domain),
         "by_type": dict(by_type),
+        "by_art": dict(by_art),
+        "by_era": dict(by_era),
+        "by_vitality": dict(by_vitality),
+        "by_tier": dict(by_tier),
         "signal_ratio": round(
             (by_family.get("family:direct", 0) + by_family.get("family:ecosystem", 0)) / total, 4
         ) if total else 0.0,
         "temporal_profile": temporal_profile,
         "temporal_relations_count": len(temporal_relations),
+        "dominant_profile": profiles_res.get("dominant_profile"),
+        "root_axis": axis,
     }
     return {
         "tree": tree_roots,
@@ -1408,6 +1934,8 @@ def build_recursive_tree(
         "enriched": enriched,
         "temporal_relations": temporal_relations,
         "temporal_profile": temporal_profile,
+        "profiles": profiles_res,
+        "root_axis": axis,
     }
 
 

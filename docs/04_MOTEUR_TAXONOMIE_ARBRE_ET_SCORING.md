@@ -130,3 +130,15 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
    - **Profilage circadien (`compute_temporal_profile`)** : agrège les heures UTC des ancres `family:direct` pour estimer la fenêtre de sommeil (6h) et le fuseau horaire probable, pénalisant de $-0{,}15$ (`qual:timezone_mismatch`) tout compte homonyme décalé de plus de 7 heures.
 3. **Pivots cryptographiques & immuables (`vault._correlate_crypto_and_uid_in_conn`)** :
    - Corrélation automatique `SHARES_SSH_KEY` ($w = 0{,}99$), `SHARES_PGP_KEY` ($w = 0{,}98$), `SAME_PLATFORM_UID` ($w = 0{,}98$) et `VERIFIED_LINK` ($w = 0{,}92$ via `<a/link rel="me">`).
+
+---
+
+## 8. Extensions Spec 06 : Compilateur d'Entropie, Taxonomie Étendue & Profils Flexibles Probabilistes
+
+1. **Compilateur d'Entropie & Raw Dump Parser (`taxonomy.parse_target_spec`)** :
+   - Stratification en 4 strates (`tier:unique`, `tier:rare`, `tier:common`, `tier:characteristic`) avec mode paragraphe multi-lignes ($> 12$ mots), exclusions `-terme`, opérateurs (`site:`, `filetype:`) et contraintes temporelles (`2020..2026`, `avant/depuis YYYY`).
+   - Indice de résolvabilité $R_Q \in [0, 1]$ déterminant automatiquement le régime (`chirurgical`, `cible`, `exploration`) et les connecteurs à exécuter (`execution_plan`).
+2. **Nouveaux axes taxonomiques** : `art:*` (6 sphères d'activité), `era:*` & `vitality:*` (dynamique temporelle), `char:*` (épistémologie, persistance, ancrage spatial, potentiel de pivot).
+3. **Profilage Probabiliste Hiérarchique (`tree_engine.build_probabilistic_profiles`)** :
+   - Emboîtement statistique `Profil` → `Sous-Profil` (`art:*`) → `Sous-Sous-Profil` (Lieu · Année) avec score de chance bayésien $C_{\text{profile}} \in [5, 99]\%$, affectation souple (`profile_hypotheses`) et effondrement automatique (*Hypothesis Collapse*) dès qu'un lien graphe/clé unique relie une trace ambiguë à un sous-sous-profil.
+   - Pivot d'axe instantané en mémoire (`root_axis` ∈ `profiles`, `identity`, `art`, `time`, `rarity`, `evidence`) mis en cache LRU.

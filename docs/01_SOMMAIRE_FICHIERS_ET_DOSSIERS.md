@@ -38,8 +38,8 @@ osint/
 │   │   ├── deep_sources.py                    # Connecteurs Deep Web gratuits sans clé API (Git commits & .keys, PGP HKP, crt.sh, Wayback CDX, Telegram t.me/s/, Pastes)
 │   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
 │   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
-│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 7 outils OSINT aux agents IA (dont osint_explain_investigation)
-│   │   └── index.html                         # SPA complète sans dépendance (Arbre Récursif, Filtres bi-axiaux, Graphe Canvas, Arbitrage conflits & Chrono-OSINT)
+│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 9 outils OSINT (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
+│   │   └── index.html                         # SPA complète sans dépendance (Omni-Input Entropie, Profils Probabilistes, Pivot 6 axes, Fiche Portrait, Graphe Canvas & Arbitrage conflits)
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
 │   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
@@ -63,12 +63,13 @@ osint/
 │   └── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
 │       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
-├── tests/                                     # 5 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
+├── tests/                                     # 6 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
 │   ├── test_taxonomy.py
 │   ├── test_tree_engine.py
 │   ├── test_vault_integrity.py
 │   ├── test_api_contracts.py
-│   └── test_chrono_and_deep_sources.py        # Tests V2 (Deep Web, Dark Web .onion v3, Chrono-OSINT, E.164, Arbitrage & MCP)
+│   ├── test_chrono_and_deep_sources.py        # Tests V2 (Deep Web, Dark Web .onion v3, Chrono-OSINT, E.164, Arbitrage & MCP)
+│   └── test_entropy_and_axes.py               # Tests Spec 06 (Compilateur d'Entropie, Profils Probabilistes, Pivot 6 axes & Portrait)
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations

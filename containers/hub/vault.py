@@ -226,7 +226,15 @@ def init_db():
                     created_at_ext TEXT DEFAULT '',
                     updated_at_ext TEXT DEFAULT '',
                     closed_at_ext TEXT DEFAULT '',
-                    external_uid TEXT DEFAULT ''
+                    external_uid TEXT DEFAULT '',
+                    specificity_tier TEXT DEFAULT 'tier:common',
+                    specificity_score REAL DEFAULT 0.40,
+                    art_domain TEXT DEFAULT 'art:general',
+                    temporal_era TEXT DEFAULT 'era:date_inconnue',
+                    vitality_state TEXT DEFAULT 'vitality:date_inconnue',
+                    characteristics TEXT DEFAULT '[]',
+                    primary_profile_path TEXT DEFAULT '',
+                    profile_hypotheses TEXT DEFAULT '[]'
                 );
                 CREATE INDEX IF NOT EXISTS idx_findings_cat ON findings(category);
                 CREATE INDEX IF NOT EXISTS idx_findings_inv ON findings(inv_id);
@@ -313,12 +321,23 @@ def init_db():
             _ensure_column(conn, "findings", "updated_at_ext", "TEXT DEFAULT ''")
             _ensure_column(conn, "findings", "closed_at_ext", "TEXT DEFAULT ''")
             _ensure_column(conn, "findings", "external_uid", "TEXT DEFAULT ''")
+            _ensure_column(conn, "findings", "specificity_tier", "TEXT DEFAULT 'tier:common'")
+            _ensure_column(conn, "findings", "specificity_score", "REAL DEFAULT 0.40")
+            _ensure_column(conn, "findings", "art_domain", "TEXT DEFAULT 'art:general'")
+            _ensure_column(conn, "findings", "temporal_era", "TEXT DEFAULT 'era:date_inconnue'")
+            _ensure_column(conn, "findings", "vitality_state", "TEXT DEFAULT 'vitality:date_inconnue'")
+            _ensure_column(conn, "findings", "characteristics", "TEXT DEFAULT '[]'")
+            _ensure_column(conn, "findings", "primary_profile_path", "TEXT DEFAULT ''")
+            _ensure_column(conn, "findings", "profile_hypotheses", "TEXT DEFAULT '[]'")
             _ensure_column(conn, "archives", "hmac_seal", "TEXT DEFAULT ''")
             _ensure_column(conn, "archives", "screenshot_path", "TEXT DEFAULT ''")
 
             # Index secondaires multi-axes (créés après les migrations de colonnes)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_family ON findings(inv_id, family, confidence DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_cluster ON findings(inv_id, cluster_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_art ON findings(inv_id, art_domain, confidence DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_tier ON findings(inv_id, specificity_tier, confidence DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_profile ON findings(inv_id, primary_profile_path, confidence DESC)")
             conn.commit()
         finally:
             conn.close()
@@ -604,18 +623,26 @@ def store_findings(inv_id, target, items):
                 updated_at_ext = tree_engine.normalize_timestamp_utc(item.get("updated_at_ext", ""))
                 closed_at_ext = tree_engine.normalize_timestamp_utc(item.get("closed_at_ext", ""))
                 external_uid = str(item.get("external_uid", "") or "").strip()[:120]
+                specificity_tier = cl.get("specificity_tier", "tier:common")
+                specificity_score = float(cl.get("specificity_score", 0.40))
+                art_domain = cl.get("art_domain", "art:general")
+                temporal_era = cl.get("temporal_era", "era:date_inconnue")
+                vitality_state = cl.get("vitality_state", "vitality:date_inconnue")
+                chars_json = json.dumps(cl.get("characteristics") or [], ensure_ascii=False)
 
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO findings
-                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score, avatar_dhash, created_at_ext, updated_at_ext, closed_at_ext, external_uid)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score, avatar_dhash, created_at_ext, updated_at_ext, closed_at_ext, external_uid, specificity_tier, specificity_score, art_domain, temporal_era, vitality_state, characteristics, primary_profile_path, profile_hypotheses)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         fid, inv_id, target, source, cat, tags_serialized, title, value, url, snippet,
                         engine, now, arch_id, dedup_key, confidence, observed_at,
                         family, "", data_type, data_domain, anchor_score, avatar_dhash,
                         created_at_ext, updated_at_ext, closed_at_ext, external_uid,
+                        specificity_tier, specificity_score, art_domain, temporal_era,
+                        vitality_state, chars_json, "", "[]",
                     ),
                 )
                 if cur.rowcount > 0:
@@ -1651,19 +1678,22 @@ def _resolve_investigation_target(conn, inv_id):
     return row2["target"] if row2 else ""
 
 
-def get_vault_tree(inv_id="", query="", tags=None, family="", min_split=6, max_depth=7):
+def get_vault_tree(inv_id="", query="", tags=None, family="", min_split=6, max_depth=7, root_axis="identity"):
     """
     Construit (ou renvoie depuis le cache LRU) l'arbre récursif multi-paliers
-    pour un dossier (`inv_id`) ou pour l'ensemble du coffre.
+    selon l'axe racine choisi (`profiles`, `identity`, `art`, `time`, `rarity`, `evidence`).
     """
     init_db()
     q = (query or "").strip()
     fam = (family or "").strip()
+    axis = (root_axis or "identity").strip().lower()
+    if axis not in ("profiles", "identity", "art", "time", "rarity", "evidence"):
+        axis = "identity"
     req_tags = tuple(taxonomy.parse_tags_field(tags)) if tags else ()
     min_split = max(2, min(50, int(min_split or 6)))
     max_depth = max(3, min(10, int(max_depth or 7)))
 
-    cache_key = (inv_id or "", q, req_tags, fam, min_split, max_depth)
+    cache_key = (inv_id or "", q, req_tags, fam, axis, min_split, max_depth)
     cached = tree_engine.get_cached_tree(cache_key)
     if cached is not None:
         return cached
@@ -1745,17 +1775,25 @@ def get_vault_tree(inv_id="", query="", tags=None, family="", min_split=6, max_d
         max_depth=max_depth,
         filter_tags=req_tags,
         filter_family=fam,
+        root_axis=axis,
     )
     result = {
         "ok": True,
         "inv_id": inv_id,
         "target": target,
+        "root_axis": axis,
         "stats": built["stats"],
         "tree": built["tree"],
+        "profiles": built.get("profiles"),
         "labels": {
             "families": taxonomy.FAMILY_LABELS,
             "domains": taxonomy.DOMAIN_LABELS,
             "types": taxonomy.TYPE_LABELS,
+            "arts": taxonomy.ART_LABELS,
+            "eras": taxonomy.ERA_LABELS,
+            "vitality": taxonomy.VITALITY_LABELS,
+            "tiers": taxonomy.SPECIFICITY_TIER_LABELS,
+            "chars": taxonomy.CHAR_LABELS,
         },
     }
     tree_engine.put_cached_tree(cache_key, result)
@@ -1764,18 +1802,21 @@ def get_vault_tree(inv_id="", query="", tags=None, family="", min_split=6, max_d
 
 def get_vault_tags(inv_id="", family=""):
     """
-    Retourne les compteurs de tags par axe (`by_type`, `by_domain`, `by_family`, `by_qual`, `by_src`)
-    pour alimenter la barre de filtrage bi-axiale en temps réel.
+    Retourne les compteurs de tags par axe (`by_type`, `by_domain`, `by_family`,
+    `by_art`, `by_era`, `by_vitality`, `by_tier`, `by_char`) pour la barre multi-axes.
     """
-    tree_res = get_vault_tree(inv_id=inv_id, family=family)
-    # Si family filtré, calculer aussi by_family sans filtre pour garder les compteurs de famille
+    tree_res = get_vault_tree(inv_id=inv_id, family=family, root_axis="identity")
     stats = tree_res.get("stats") or {}
     by_type = dict(sorted((stats.get("by_type") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
     by_domain = dict(sorted((stats.get("by_domain") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
+    by_art = dict(sorted((stats.get("by_art") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
+    by_era = dict(sorted((stats.get("by_era") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
+    by_vitality = dict(sorted((stats.get("by_vitality") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
+    by_tier = dict(sorted((stats.get("by_tier") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
     by_family = dict(stats.get("by_family") or {})
 
     if family:
-        all_stats = (get_vault_tree(inv_id=inv_id).get("stats") or {})
+        all_stats = (get_vault_tree(inv_id=inv_id, root_axis="identity").get("stats") or {})
         by_family = dict(all_stats.get("by_family") or {})
 
     return {
@@ -1785,11 +1826,149 @@ def get_vault_tags(inv_id="", family=""):
         "by_type": by_type,
         "by_domain": by_domain,
         "by_family": by_family,
+        "by_art": by_art,
+        "by_era": by_era,
+        "by_vitality": by_vitality,
+        "by_tier": by_tier,
         "labels": {
             "families": taxonomy.FAMILY_LABELS,
             "domains": taxonomy.DOMAIN_LABELS,
             "types": taxonomy.TYPE_LABELS,
+            "arts": taxonomy.ART_LABELS,
+            "eras": taxonomy.ERA_LABELS,
+            "vitality": taxonomy.VITALITY_LABELS,
+            "tiers": taxonomy.SPECIFICITY_TIER_LABELS,
+            "chars": taxonomy.CHAR_LABELS,
         },
+    }
+
+
+def get_vault_profiles(inv_id=""):
+    """Spec 06 §7.2 — Retourne l'arbre statistique des profils, sous-profils et sous-sous-profils."""
+    tree_res = get_vault_tree(inv_id=inv_id, root_axis="profiles")
+    prof = tree_res.get("profiles") or {}
+    return {
+        "ok": True,
+        "inv_id": inv_id,
+        "target": tree_res.get("target", ""),
+        "root": prof.get("root"),
+        "dominant_profile": prof.get("dominant_profile"),
+        "profiles_count": prof.get("profiles_count", 0),
+        "stats": tree_res.get("stats", {}),
+    }
+
+
+def confirm_profile_hypothesis(inv_id, finding_id, profile_path, action="confirm"):
+    """
+    Spec 06 §7.2 — Valide (`confirm`) ou écarte (`reject`) une hypothèse de sous-profil
+    pour un finding ambigu, met à jour SQLite et invalide le cache LRU.
+    """
+    init_db()
+    if not finding_id:
+        return {"ok": False, "error": "finding_id requis."}
+    act = str(action or "confirm").strip().lower()
+    if act not in ("confirm", "reject"):
+        return {"ok": False, "error": f"Action invalide : {action}"}
+
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT id, inv_id, tags, primary_profile_path, profile_hypotheses FROM findings WHERE id = ?", (finding_id,)).fetchone()
+            if not row:
+                return {"ok": False, "error": "Découverte introuvable."}
+            tags_set = set(taxonomy.parse_tags_field(row["tags"]))
+            if act == "confirm":
+                tags_set.add("qual:profile_confirmed")
+                tags_set.discard("qual:profile_rejected")
+                conn.execute(
+                    "UPDATE findings SET primary_profile_path = ?, profile_hypotheses = '[]', tags = ? WHERE id = ?",
+                    (str(profile_path or "")[:180], taxonomy.serialize_tags(tags_set), finding_id),
+                )
+            else:
+                tags_set.add("qual:profile_rejected")
+                try:
+                    hyps = json.loads(row["profile_hypotheses"] or "[]")
+                except Exception:
+                    hyps = []
+                hyps = [h for h in hyps if h.get("path") != profile_path]
+                conn.execute(
+                    "UPDATE findings SET profile_hypotheses = ?, tags = ? WHERE id = ?",
+                    (json.dumps(hyps, ensure_ascii=False), taxonomy.serialize_tags(tags_set), finding_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    tree_engine.invalidate_tree_cache()
+    return {"ok": True, "action": act, "finding_id": finding_id, "profile_path": profile_path}
+
+
+def build_investigation_portrait(inv_id=""):
+    """
+    Spec 06 §7.2 & §8.3 — Fiche Portrait Auto-Assemblée synthétisant le sous-profil dominant,
+    les clés uniques validées, la répartition % par `art:*`, les bornes temporelles et les conflits.
+    """
+    init_db()
+    tree_res = get_vault_tree(inv_id=inv_id, root_axis="profiles")
+    graph_res = get_graph_data(inv_id=inv_id, limit=400)
+    nodes = [n for n in (graph_res.get("nodes") or []) if n.get("source") != "target_root"]
+    conflicts = get_conflicts(inv_id=inv_id)
+    prof = tree_res.get("profiles") or {}
+    stats = tree_res.get("stats") or {}
+
+    unique_keys = {
+        "emails": sorted({n["value"] for n in nodes if n.get("data_type") == "type:email" and n.get("value")})[:20],
+        "phones": sorted({n["value"] for n in nodes if n.get("data_type") == "type:phone" and n.get("value")})[:10],
+        "ssh_keys": sorted({n["value"] for n in nodes if n.get("data_type") == "type:ssh_key" and n.get("value")})[:10],
+        "pgp_keys": sorted({n["value"] for n in nodes if n.get("data_type") == "type:pgp_key" and n.get("value")})[:10],
+        "external_uids": sorted({n["external_uid"] for n in nodes if n.get("external_uid")})[:15],
+        "domains": sorted({n["value"] for n in nodes if n.get("data_type") in ("type:domain", "type:subdomain") and n.get("value")})[:15],
+    }
+
+    by_art = stats.get("by_art") or {}
+    art_non_gen = {k: v for k, v in by_art.items() if k != "art:general" and v > 0}
+    art_total = sum(art_non_gen.values()) or 1
+    art_distribution = [
+        {
+            "art": k,
+            "label": taxonomy.ART_LABELS.get(k, k),
+            "count": v,
+            "pct": int(round((v / art_total) * 100)),
+        }
+        for k, v in sorted(art_non_gen.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    dates = sorted(
+        d for n in nodes for d in (n.get("created_at_ext"), n.get("updated_at_ext"), n.get("closed_at_ext"))
+        if d
+    )
+    locs_cnt = {}
+    for n in nodes:
+        txt = taxonomy.normalize_text(f"{n.get('title', '')} {n.get('snippet', '')}")
+        for tok in re.split(r"[^a-z0-9]+", txt):
+            if tok in taxonomy.KNOWN_LOCATIONS:
+                locs_cnt[tok] = locs_cnt.get(tok, 0) + 1
+    top_locations = [
+        {"location": k.capitalize(), "count": v}
+        for k, v in sorted(locs_cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+    ]
+
+    return {
+        "ok": True,
+        "inv_id": inv_id,
+        "target": tree_res.get("target", ""),
+        "total_findings": len(nodes),
+        "dominant_profile": prof.get("dominant_profile"),
+        "profiles_count": prof.get("profiles_count", 0),
+        "unique_keys": unique_keys,
+        "art_distribution": art_distribution,
+        "temporal_bounds": {
+            "first_seen": dates[0] if dates else "",
+            "last_seen": dates[-1] if dates else "",
+            "temporal_profile": graph_res.get("temporal_profile") or {},
+        },
+        "locations": top_locations,
+        "conflicts_count": len(conflicts),
+        "unresolved_conflicts": len([c for c in conflicts if not c.get("resolved")]),
     }
 
 
@@ -1859,7 +2038,10 @@ def reclassify_investigation(inv_id=""):
                         """
                         UPDATE findings
                         SET category = ?, tags = ?, family = ?, cluster_id = ?,
-                            data_type = ?, data_domain = ?, anchor_score = ?, confidence = ?
+                            data_type = ?, data_domain = ?, anchor_score = ?, confidence = ?,
+                            specificity_tier = ?, specificity_score = ?, art_domain = ?,
+                            temporal_era = ?, vitality_state = ?, characteristics = ?,
+                            primary_profile_path = ?, profile_hypotheses = ?
                         WHERE id = ?
                         """,
                         (
@@ -1871,6 +2053,14 @@ def reclassify_investigation(inv_id=""):
                             item["data_domain"],
                             item["anchor_score"],
                             item["confidence"],
+                            item.get("specificity_tier", "tier:common"),
+                            float(item.get("specificity_score", 0.40)),
+                            item.get("art_domain", "art:general"),
+                            item.get("temporal_era", "era:date_inconnue"),
+                            item.get("vitality_state", "vitality:date_inconnue"),
+                            json.dumps(item.get("characteristics") or [], ensure_ascii=False),
+                            str(item.get("primary_profile_path", ""))[:180],
+                            json.dumps(item.get("profile_hypotheses") or [], ensure_ascii=False),
                             item["id"],
                         ),
                     )

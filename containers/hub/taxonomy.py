@@ -12,6 +12,7 @@ Axes normalisés :
 import re
 import unicodedata
 import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 
 # ==============================================================================
@@ -84,6 +85,151 @@ TYPE_LABELS = {
     "type:paste": "Paste / Dump",
     "type:vulnerability": "Vulnérabilité / CVE",
     "type:secret_token": "Jeton / Secret",
+}
+
+# ==============================================================================
+# V3 (Spec 06) — Référentiels Entropie (tier:*), Art (art:*), Temps (era:*, vitality:*) & Preuve (char:*)
+# ==============================================================================
+SPECIFICITY_TIER_LABELS = {
+    "tier:unique": "🔑 Info Unique",
+    "tier:rare": "💎 Info Rare",
+    "tier:common": "🏷️ Info Commune",
+    "tier:characteristic": "🧭 Caractéristique",
+}
+
+ART_LABELS = {
+    "art:ingenierie_code": "💻 Ingénierie & Code",
+    "art:creation_son_image": "🎵 Création, Son & Image",
+    "art:business_juridique": "⚖️ Business, Finance & Droit",
+    "art:science_academique": "🔬 Sciences & Recherche",
+    "art:citoyen_associatif": "🏛️ Vie Civique & Associative",
+    "art:gaming_communaute": "🎮 Gaming & Communautés",
+    "art:general": "🌐 Général",
+}
+
+PLATFORM_TO_ART = {
+    # Ingénierie & Code
+    "github.com": "art:ingenierie_code",
+    "gitlab.com": "art:ingenierie_code",
+    "bitbucket.org": "art:ingenierie_code",
+    "stackoverflow.com": "art:ingenierie_code",
+    "stackexchange.com": "art:ingenierie_code",
+    "npmjs.com": "art:ingenierie_code",
+    "pypi.org": "art:ingenierie_code",
+    "hub.docker.com": "art:ingenierie_code",
+    "crates.io": "art:ingenierie_code",
+    "codeberg.org": "art:ingenierie_code",
+    "gist.github.com": "art:ingenierie_code",
+    # Création, Son & Image
+    "soundcloud.com": "art:creation_son_image",
+    "bandcamp.com": "art:creation_son_image",
+    "youtube.com": "art:creation_son_image",
+    "vimeo.com": "art:creation_son_image",
+    "behance.net": "art:creation_son_image",
+    "deviantart.com": "art:creation_son_image",
+    "flickr.com": "art:creation_son_image",
+    "dribbble.com": "art:creation_son_image",
+    "spotify.com": "art:creation_son_image",
+    "artstation.com": "art:creation_son_image",
+    # Business, Finance & Droit
+    "linkedin.com": "art:business_juridique",
+    "societe.com": "art:business_juridique",
+    "pappers.fr": "art:business_juridique",
+    "infogreffe.fr": "art:business_juridique",
+    "crunchbase.com": "art:business_juridique",
+    "annuaire-entreprises.data.gouv.fr": "art:business_juridique",
+    "bodacc.fr": "art:business_juridique",
+    "opencorporates.com": "art:business_juridique",
+    # Sciences & Recherche
+    "orcid.org": "art:science_academique",
+    "hal.science": "art:science_academique",
+    "arxiv.org": "art:science_academique",
+    "researchgate.net": "art:science_academique",
+    "scholar.google.com": "art:science_academique",
+    "pubmed.ncbi.nlm.nih.gov": "art:science_academique",
+    # Vie Civique & Associative
+    "journal-officiel.gouv.fr": "art:citoyen_associatif",
+    "helloasso.com": "art:citoyen_associatif",
+    "dna.fr": "art:citoyen_associatif",
+    "ouest-france.fr": "art:citoyen_associatif",
+    "lalsace.fr": "art:citoyen_associatif",
+    # Gaming & Communautés
+    "steamcommunity.com": "art:gaming_communaute",
+    "twitch.tv": "art:gaming_communaute",
+    "discord.com": "art:gaming_communaute",
+    "discord.gg": "art:gaming_communaute",
+    "reddit.com": "art:gaming_communaute",
+    "root-me.org": "art:gaming_communaute",
+}
+
+ART_KEYWORDS = {
+    "art:ingenierie_code": (
+        "developpeur", "developer", "devops", "python", "rust", "linux", "architecture",
+        "api", "sysadmin", "software", "fullstack", "frontend", "backend", "docker",
+        "kubernetes", "javascript", "typescript", "java", "php", "code", "git", "cybersecurite",
+    ),
+    "art:creation_son_image": (
+        "musique", "musicien", "compositeur", "photographe", "design", "graphiste",
+        "video", "studio", "mix", "beatmaker", "illustrateur", "cinema", "album", "soundcloud",
+    ),
+    "art:business_juridique": (
+        "gerant", "associe", "comptable", "avocat", "consultant", "sas", "sarl",
+        "directeur", "dirigeant", "siren", "siret", "rcs", "entreprise", "finance", "juriste",
+    ),
+    "art:science_academique": (
+        "these", "doctorant", "laboratoire", "publication", "universite", "chercheur",
+        "cnrs", "orcid", "arxiv", "scientifique", "phd", "professeur", "academique",
+    ),
+    "art:citoyen_associatif": (
+        "association", "president", "benevole", "mairie", "election", "club",
+        "federation", "conseil municipal", "syndicat", "journal officiel",
+    ),
+    "art:gaming_communaute": (
+        "joueur", "guilde", "ctf", "stream", "streamer", "esport", "forum",
+        "moderateur", "gaming", "steam", "twitch", "discord",
+    ),
+}
+
+ERA_LABELS = {
+    "era:courant": "⚡ Courant (< 12 mois)",
+    "era:recent_1_3_ans": "🕒 Récent (1–3 ans)",
+    "era:historique_3_7_ans": "📜 Historique (3–7 ans)",
+    "era:archive_ancienne": "🏛️ Archive ancienne (> 7 ans)",
+    "era:date_inconnue": "❓ Date inconnue",
+}
+
+VITALITY_LABELS = {
+    "vitality:actif_recent": "🟢 Actif récent (< 90 j)",
+    "vitality:dormant": "🟡 Dormant (> 365 j)",
+    "vitality:clos_archive": "🔴 Clos / Archivé",
+    "vitality:date_inconnue": "⚪ Vitalité inconnue",
+}
+
+CHAR_LABELS = {
+    "char:auto_declare": "🗣️ Auto-déclaré",
+    "char:tiers_officiel": "🏛️ Tiers officiel",
+    "char:exposition_fuite": "⚠️ Exposition / Fuite",
+    "char:inference_technique": "🔬 Inférence technique",
+    "char:immuable": "🔒 Immuable",
+    "char:archive_scellee": "🛡️ Archive scellée HMAC",
+    "char:volatil": "💨 Volatil",
+    "char:geo_exacte": "📍 Géo exacte (GPS/Adresse)",
+    "char:geo_regionale": "🗺️ Géo régionale (Ville/CP)",
+    "char:geo_inferee": "🧭 Géo inférée (E.164/UTC)",
+    "char:contient_cle_unique": "🔑 Contient clé unique",
+}
+
+_STOPWORDS_FR_EN = {
+    "le", "la", "les", "un", "une", "des", "du", "de", "d", "et", "ou", "en", "au", "aux",
+    "pour", "par", "sur", "dans", "avec", "sans", "sous", "chez", "vers", "est", "sont",
+    "qui", "que", "quoi", "dont", "ce", "cet", "cette", "ces", "son", "sa", "ses", "mon",
+    "ma", "mes", "ton", "ta", "tes", "il", "elle", "ils", "elles", "nous", "vous", "je", "tu",
+    "ne", "pas", "plus", "très", "tres", "aussi", "mais", "car", "donc", "ni", "si", "depuis",
+    "avant", "apres", "pendant", "entre", "tout", "tous", "toute", "toutes", "comme", "etre",
+    "avoir", "fait", "faire", "travaille", "habite", "vivant", "base", "basé", "actuellement",
+    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "has", "have",
+    "had", "not", "but", "about", "into", "over", "after", "before", "under", "between",
+    "working", "based", "living", "located", "currently", "profile", "profil", "contact",
 }
 
 # Suffixes publics multi-niveaux courants pour l'extraction du domaine enregistrable
@@ -423,27 +569,59 @@ def normalize_phone_e164(raw_phone, default_country="FR"):
 
 def parse_target_spec(target):
     """
-    Analyse automatiquement tous les termes d'une cible simple ou composée
-    (ex: "guillaume anguenot 1998 developpeur web colmar", "jean@acme.fr paris", "exemple.fr").
-    Extrait :
-      - l'identité noyau (`core_entity`, `sf_target`)
-      - les entités techniques (`emails`, `domains`, `ips`, `usernames`)
-      - les qualificateurs structurés (`years`, `postal_codes`, `roles`, `locations`, `context_keywords`)
-      - la liste pondérée `qualifiers` pour le scoring probabiliste & la génération de dorks ciblés.
+    Compilateur d'Entropie (Spec 06) — Analyse automatiquement une saisie compacte ou un
+    paragraphe brut multi-lignes (*Raw Dump Parser*), stratifie chaque fragment selon sa rareté
+    (`tier:unique`, `tier:rare`, `tier:common`, `tier:characteristic`), calcule l'indice de
+    résolvabilité `R_Q` (`chirurgical` / `cible` / `exploration`) et produit le plan d'exécution.
+    100 % rétrocompatible avec les champs historiques (`kind`, `core_entity`, `sf_target`, `qualifiers`).
     """
     raw = (target or "").strip()
     unquoted = raw.strip('"\' ')
+    is_raw_dump = ("\n" in raw) or (len(re.findall(r"\S+", unquoted)) > 12)
     norm = normalize_text(unquoted)
 
-    # 1. Extraction des entités techniques intégrées dans la chaîne
-    emails = sorted({m.lower() for m in EMAIL_RE.findall(unquoted)})
-    ips = sorted({m for m in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", unquoted)})
-    handles = sorted({h.lstrip("@").lower() for h in HANDLE_RE.findall(" " + unquoted + " ")})
+    # 0. Extraction des caractéristiques directives (`tier:characteristic`) :
+    #    - exclusions négatives (`-homonyme`), opérateurs (`site:github.com`, `filetype:pdf`),
+    #      contraintes temporelles (`2020..2026`, `avant 2021`, `depuis 2023`).
+    exclusions = []
+    operators = []
+    temporal_constraints = []
+    working = unquoted
+
+    for m in re.finditer(r"(?:^|\s)((?:site|filetype|ext|inurl|intitle):[^\s\"']+)", working, flags=re.IGNORECASE):
+        operators.append(m.group(1).strip())
+    working = re.sub(r"(?:^|\s)(?:site|filetype|ext|inurl|intitle):[^\s\"']+", " ", working, flags=re.IGNORECASE)
+
+    for m in re.finditer(r"(?:^|\s)-([a-zA-ZÀ-ÿ0-9._-]{2,40})(?=$|\s)", working):
+        ex = normalize_text(m.group(1))
+        if ex and ex not in exclusions:
+            exclusions.append(ex)
+    working = re.sub(r"(?:^|\s)-[a-zA-ZÀ-ÿ0-9._-]{2,40}(?=$|\s)", " ", working)
+
+    for m in re.finditer(r"\b((?:19|20)\d{2})\.\.((?:19|20)\d{2})\b", working):
+        temporal_constraints.append(f"{m.group(1)}..{m.group(2)}")
+    working = re.sub(r"\b(?:19|20)\d{2}\.\.(?:19|20)\d{2}\b", " ", working)
+
+    for m in re.finditer(r"\b(avant|depuis|apres|après)\s+((?:19|20)\d{2})\b", working, flags=re.IGNORECASE):
+        temporal_constraints.append(f"{normalize_text(m.group(1))} {m.group(2)}")
+    working = re.sub(r"\b(?:avant|depuis|apres|après)\s+(?:19|20)\d{2}\b", " ", working, flags=re.IGNORECASE)
+
+    # 1. Extraction des Infos Uniques (`tier:unique`) : e-mails, URLs, IP, @handles, téléphones E.164, domaines, ORCID/SIREN
+    urls_found = sorted({m.strip('.,;()[]"\'') for m in re.findall(r"https?://[^\s\"'<>]+", working, flags=re.IGNORECASE)})
+    for u in urls_found:
+        working = working.replace(u, " ")
+
+    emails = sorted({m.lower() for m in EMAIL_RE.findall(working)})
+    ips = sorted({m for m in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", working)})
+    handles = sorted({h.lstrip("@").rstrip(".,;:!?)]").lower() for h in HANDLE_RE.findall(" " + working + " ") if len(h.lstrip("@").rstrip(".,;:!?)]")) >= 2})
+    orcids = sorted(set(re.findall(r"\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b", working)))
+    sirens = sorted(set(re.findall(r"\b(?:siren|siret)\s*[:#]?\s*(\d{9}(?:\d{5})?)\b", working, flags=re.IGNORECASE)))
+
     # Extraction des numéros de téléphone (normalisation E.164)
     phones_raw = []
     phones = []
     seen_e164 = set()
-    for pm in _PHONE_CANDIDATE_RE.findall(unquoted):
+    for pm in _PHONE_CANDIDATE_RE.findall(working):
         pm_s = pm.strip()
         if IPV4_RE.fullmatch(pm_s) or pm_s in ips:
             continue
@@ -455,17 +633,22 @@ def parse_target_spec(target):
             seen_e164.add(norm_p["e164"])
             phones_raw.append(pm_s)
             phones.append(norm_p)
+
     domains = []
-    for tok in re.split(r"\s+", unquoted):
+    for tok in re.split(r"\s+", working):
         t_clean = tok.strip('"\',;()[]')
         if "@" in t_clean or IPV4_RE.fullmatch(t_clean):
             continue
         if DOMAIN_RE.fullmatch(t_clean) and "." in t_clean and not t_clean.startswith("@"):
             domains.append(t_clean.lower())
+    for u in urls_found:
+        uh = extract_host(u)
+        if uh and uh not in domains:
+            domains.append(uh)
     domains = sorted(set(domains))
 
     # Retirer les entités techniques déjà capturées pour analyser le texte résiduel
-    residual = unquoted
+    residual = working
     for em in emails:
         residual = re.sub(re.escape(em), " ", residual, flags=re.IGNORECASE)
     for ip in ips:
@@ -476,10 +659,23 @@ def parse_target_spec(target):
         residual = re.sub(r"@" + re.escape(h), " ", residual, flags=re.IGNORECASE)
     for d in domains:
         residual = re.sub(re.escape(d), " ", residual, flags=re.IGNORECASE)
+    for oid in orcids:
+        residual = residual.replace(oid, " ")
+
+    # En mode paragraphe brut, repérer les noms propres capitalisés (Prénom Nom) avant normalisation
+    capitalized_names = []
+    if is_raw_dump:
+        for m in re.finditer(r"\b([A-ZÀ-Ý][a-zà-ÿ]{2,20})\s+([A-ZÀ-Ý][a-zà-ÿ]{2,24})\b", residual):
+            pair_norm = normalize_text(f"{m.group(1)} {m.group(2)}")
+            p1, p2 = pair_norm.split(" ", 1)
+            if p1 not in _STOPWORDS_FR_EN and p2 not in _STOPWORDS_FR_EN and p1 not in KNOWN_LOCATIONS and p2 not in KNOWN_LOCATIONS:
+                if p1 not in SINGLE_ROLES and p2 not in SINGLE_ROLES and pair_norm not in capitalized_names:
+                    capitalized_names.append(pair_norm)
 
     res_norm = normalize_text(residual)
 
-    # 2. Extraction des qualificateurs temporels & codes postaux
+    # 2. Extraction des dates complètes, années & codes postaux (`tier:rare`)
+    birth_dates = sorted(set(re.findall(r"\b\d{1,2}/\d{1,2}/(?:19|20)\d{2}\b", residual)))
     years = sorted(set(YEAR_RE.findall(res_norm)))
     for y in years:
         res_norm = re.sub(r"\b" + re.escape(y) + r"\b", " ", res_norm)
@@ -488,7 +684,7 @@ def parse_target_spec(target):
     for pc in postal_codes:
         res_norm = re.sub(r"\b" + re.escape(pc) + r"\b", " ", res_norm)
 
-    # 3. Extraction des métiers / rôles (expressions multi-mots d'abord, puis mots simples)
+    # 3. Extraction des métiers / rôles, lieux & mots-clés d'art (`tier:common`)
     roles = []
     for phrase in sorted(MULTIWORD_ROLES, key=len, reverse=True):
         if re.search(r"\b" + re.escape(phrase) + r"\b", res_norm):
@@ -498,6 +694,10 @@ def parse_target_spec(target):
     res_tokens = [t for t in re.split(r"[^a-z0-9]+", res_norm) if len(t) >= 2]
     remaining_tokens = []
     locations = []
+    art_hints = []
+    all_art_kws = {kw: art_k for art_k, kws in ART_KEYWORDS.items() for kw in kws}
+    type_hints = []
+
     for tok in res_tokens:
         if tok in SINGLE_ROLES:
             if tok not in roles:
@@ -505,8 +705,22 @@ def parse_target_spec(target):
         elif tok in KNOWN_LOCATIONS:
             if tok not in locations:
                 locations.append(tok)
+        elif tok in ("profil", "fuite", "cv", "pdf", "leak", "breach"):
+            if tok not in type_hints:
+                type_hints.append(tok)
+        elif is_raw_dump and tok in _STOPWORDS_FR_EN:
+            continue
+        elif tok in all_art_kws and is_raw_dump:
+            if tok not in art_hints:
+                art_hints.append(tok)
         else:
             remaining_tokens.append(tok)
+
+    # En mode Raw Dump, privilégier le premier couple capitalisé `Prénom Nom` comme noyau nominatif
+    if is_raw_dump and capitalized_names:
+        cn_tokens = capitalized_names[0].split()
+        rem_other = [t for t in remaining_tokens if t not in cn_tokens]
+        remaining_tokens = cn_tokens + rem_other
 
     # 4. Détermination du type principal (`kind`) et de l'identité noyau (`core_entity`)
     kind = "keyword"
@@ -539,11 +753,11 @@ def parse_target_spec(target):
         unquoted = unquoted.lstrip("@")
         core_entity = unquoted
     else:
-        # Cible composée ou multi-termes
+        # Cible composée, multi-termes ou paragraphe brut
         if len(remaining_tokens) >= 2:
             kind = "person"
             core_entity = " ".join(remaining_tokens[:2])
-            context_keywords = remaining_tokens[2:]
+            context_keywords = remaining_tokens[2:8]
         elif emails:
             kind = "email"
             core_entity = emails[0]
@@ -565,14 +779,92 @@ def parse_target_spec(target):
             kind = "username"
             core_entity = handles[0]
             context_keywords = remaining_tokens
+        elif phones:
+            kind = "phone"
+            core_entity = phones[0]["e164"]
+            context_keywords = remaining_tokens
         elif len(remaining_tokens) == 1:
             core_entity = remaining_tokens[0]
             kind = "username" if (years or roles or locations) else "keyword"
         else:
             kind = "keyword"
-            core_entity = unquoted
+            core_entity = " ".join((roles[:2] + locations[:2])) or unquoted[:80]
 
-    # 5. Construction de la liste structurée des qualificateurs pondérés
+    # 5. Stratification d'Entropie (`tiered_tokens`) + Indice de Résolvabilité `R_Q` (Spec 06 §2.2–2.4)
+    unique_items = []
+    rare_items = []
+    common_items = []
+    char_items = []
+
+    for em in emails:
+        unique_items.append({"type": "email", "value": em, "tier": "tier:unique", "score": 1.0})
+    for ph in phones:
+        unique_items.append({"type": "phone", "value": ph["e164"], "tier": "tier:unique", "score": 0.98})
+    for ip in ips:
+        unique_items.append({"type": "ip", "value": ip, "tier": "tier:unique", "score": 0.98})
+    for d in domains:
+        unique_items.append({"type": "domain", "value": d, "tier": "tier:unique", "score": 0.96})
+    for h in handles:
+        unique_items.append({"type": "username", "value": f"@{h}", "tier": "tier:unique", "score": 0.95})
+    for oid in orcids:
+        unique_items.append({"type": "orcid", "value": oid, "tier": "tier:unique", "score": 1.0})
+    for sr in sirens:
+        unique_items.append({"type": "siren", "value": sr, "tier": "tier:unique", "score": 0.99})
+
+    if kind == "person" and core_entity:
+        rare_items.append({"type": "person", "value": core_entity, "tier": "tier:rare", "score": 0.80})
+    elif kind == "username" and core_entity and not handles:
+        rare_items.append({"type": "username", "value": core_entity, "tier": "tier:rare", "score": 0.78})
+    for bd in birth_dates:
+        rare_items.append({"type": "birth_date", "value": bd, "tier": "tier:rare", "score": 0.85})
+    for y in years:
+        rare_items.append({"type": "year", "value": y, "tier": "tier:rare", "score": 0.72})
+    for pc in postal_codes:
+        rare_items.append({"type": "postal_code", "value": pc, "tier": "tier:rare", "score": 0.75})
+
+    for role in roles:
+        common_items.append({"type": "role", "value": role, "tier": "tier:common", "score": 0.35})
+    for loc in locations:
+        common_items.append({"type": "location", "value": loc, "tier": "tier:common", "score": 0.30})
+    for ah in art_hints:
+        common_items.append({"type": "art_hint", "value": ah, "tier": "tier:common", "score": 0.25})
+
+    for ex in exclusions:
+        char_items.append({"type": "exclusion", "value": f"-{ex}", "tier": "tier:characteristic", "score": 0.50})
+    for op in operators:
+        char_items.append({"type": "operator", "value": op, "tier": "tier:characteristic", "score": 0.50})
+    for tc in temporal_constraints:
+        char_items.append({"type": "temporal", "value": tc, "tier": "tier:characteristic", "score": 0.50})
+    for th in type_hints:
+        char_items.append({"type": "type_hint", "value": th, "tier": "tier:characteristic", "score": 0.40})
+
+    # Plafonnement anti-explosion combinatoire (5 Unique, 4 Rare, 5 Commun)
+    unique_items = unique_items[:5]
+    rare_items = rare_items[:4]
+    common_items = common_items[:5]
+
+    n_u = len(unique_items)
+    n_r = len(rare_items)
+    n_c = len(common_items)
+    r_q = round(min(1.0, (1.0 if n_u >= 1 else 0.0) + 0.45 * n_r + 0.15 * min(n_c, 3)), 4)
+    if r_q >= 0.85:
+        exec_mode = "chirurgical"
+    elif r_q >= 0.55:
+        exec_mode = "cible"
+    else:
+        exec_mode = "exploration"
+
+    connectors_to_run = ["searxng"]
+    if n_u >= 1 or n_r >= 1:
+        connectors_to_run.append("spiderfoot")
+    if emails or handles or kind == "username":
+        connectors_to_run.append("socmint")
+    if domains or kind == "domain":
+        connectors_to_run.append("webcheck")
+    if emails or domains or handles or kind in ("person", "username"):
+        connectors_to_run.append("deep_sources")
+
+    # 6. Construction de la liste structurée des qualificateurs pondérés (rétrocompatibilité)
     qualifiers = []
     seen_q = set()
 
@@ -628,7 +920,6 @@ def parse_target_spec(target):
             if len(s) >= 3
         })
 
-    # Cible optimale pour SpiderFoot (entité noyau propre sans les mots-clés de contexte)
     sf_target = core_entity
     if kind == "person" and " " in core_entity:
         sf_target = f'"{core_entity}"'
@@ -638,6 +929,7 @@ def parse_target_spec(target):
         "clean": unquoted,
         "norm": norm,
         "kind": kind,
+        "is_raw_dump": is_raw_dump,
         "core_entity": core_entity,
         "core_norm": core_norm,
         "core_phrase": core_norm if (kind == "person" and len(core_tokens) >= 2) else "",
@@ -661,6 +953,23 @@ def parse_target_spec(target):
         "context_keywords": context_keywords,
         "context_tokens": [q["norm"] for q in qualifiers],
         "qualifiers": qualifiers,
+        "exclusions": exclusions,
+        "operators": operators,
+        "temporal_constraints": temporal_constraints,
+        "tiered_tokens": {
+            "unique": unique_items,
+            "rare": rare_items,
+            "common": common_items,
+            "characteristics": char_items,
+        },
+        "resolvability": {
+            "score": r_q,
+            "mode": exec_mode,
+        },
+        "execution_plan": {
+            "mode": exec_mode,
+            "connectors_to_run": connectors_to_run,
+        },
     }
 
 
@@ -1148,6 +1457,178 @@ def assign_family(anchor_score, graph_score=0.0):
     return "family:noise"
 
 
+# ==============================================================================
+# Spec 06 §4 — Détecteurs déterministes Art (`art:*`), Temps (`era:*`, `vitality:*`),
+# Caractéristiques (`char:*`) et Strate de Rareté (`tier:*`)
+# ==============================================================================
+def detect_art_domain(title="", value="", url="", snippet="", source=""):
+    """Classe une découverte selon sa sphère d'activité (`art:*`)."""
+    host = extract_host(url)
+    reg = extract_registrable_domain(host)
+    for plat, art_tag in PLATFORM_TO_ART.items():
+        if host == plat or host.endswith("." + plat) or reg == plat:
+            return art_tag
+
+    src_l = (source or "").lower()
+    if "orcid" in src_l:
+        return "art:science_academique"
+    if "opendata" in src_l or "entreprises" in src_l:
+        return "art:business_juridique"
+    if "github" in src_l or "gitlab" in src_l or "git_keys" in src_l:
+        return "art:ingenierie_code"
+
+    blob = normalize_text(f"{title} {value} {snippet}")
+    best_art = "art:general"
+    best_hits = 0
+    for art_tag, kws in ART_KEYWORDS.items():
+        hits = sum(1 for kw in kws if re.search(r"\b" + re.escape(kw) + r"\b", blob))
+        if hits > best_hits:
+            best_hits = hits
+            best_art = art_tag
+    return best_art
+
+
+def _parse_simple_utc(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{14}", s):
+        try:
+            return datetime.strptime(s, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+    if re.fullmatch(r"(?:19|20)\d{2}", s):
+        return datetime(int(s), 1, 1, tzinfo=timezone.utc)
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(iso)
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def detect_temporal_tags(created_at_ext="", updated_at_ext="", closed_at_ext="", source="", now_dt=None):
+    """Retourne `(era_tag, vitality_tag, ref_year)` à partir des horodatages de cycle de vie."""
+    now = now_dt or datetime.now(timezone.utc)
+    dt_c = _parse_simple_utc(created_at_ext)
+    dt_u = _parse_simple_utc(updated_at_ext)
+    dt_x = _parse_simple_utc(closed_at_ext)
+    src_l = (source or "").lower()
+
+    ref_dt = dt_u or dt_x or dt_c
+    ref_year = str(ref_dt.year) if ref_dt else ""
+
+    # Vitalité
+    if dt_x is not None or "wayback" in src_l:
+        vitality = "vitality:clos_archive"
+    elif dt_u is not None:
+        age_days = max(0.0, (now - dt_u).total_seconds() / 86400.0)
+        if age_days <= 90.0:
+            vitality = "vitality:actif_recent"
+        elif age_days > 365.0:
+            vitality = "vitality:dormant"
+        else:
+            vitality = "vitality:actif_recent"
+    elif dt_c is not None:
+        age_days = max(0.0, (now - dt_c).total_seconds() / 86400.0)
+        vitality = "vitality:actif_recent" if age_days <= 365.0 else "vitality:dormant"
+    else:
+        vitality = "vitality:date_inconnue"
+
+    # Ère temporelle
+    if ref_dt is None:
+        era = "era:archive_ancienne" if "wayback" in src_l else "era:date_inconnue"
+    else:
+        age_years = max(0.0, (now - ref_dt).total_seconds() / (86400.0 * 365.25))
+        if "wayback" in src_l and age_years > 5.0:
+            era = "era:archive_ancienne"
+        elif age_years <= 1.0:
+            era = "era:courant"
+        elif age_years <= 3.0:
+            era = "era:recent_1_3_ans"
+        elif age_years <= 7.0:
+            era = "era:historique_3_7_ans"
+        else:
+            era = "era:archive_ancienne"
+
+    return era, vitality, ref_year
+
+
+def detect_finding_specificity(data_type="", value="", url="", external_uid=""):
+    """Détermine `(specificity_tier, specificity_score)` pour une découverte stockée."""
+    dt = str(data_type or "")
+    val = str(value or "").strip()
+    if external_uid or dt in (
+        "type:email", "type:phone", "type:ip_v4", "type:ip_v6", "type:ssh_key",
+        "type:pgp_key", "type:analytics_id", "type:secret_token", "type:onion_service",
+    ):
+        return "tier:unique", 0.98
+    if dt in ("type:domain", "type:subdomain", "type:tls_cert"):
+        return "tier:unique", 0.95
+    if dt in ("type:username", "type:social_profile", "type:person_name", "type:document_pdf", "type:credential_leak"):
+        return "tier:rare", 0.78
+    if EMAIL_RE.search(val):
+        return "tier:unique", 0.96
+    return "tier:common", 0.40
+
+
+def detect_characteristics(
+    title="",
+    value="",
+    url="",
+    snippet="",
+    source="",
+    data_type="",
+    has_archive=False,
+    has_gps=False,
+    external_uid="",
+):
+    """Calcule les caractéristiques épistémiques (`char:*`) d'une découverte."""
+    chars = set()
+    src_l = (source or "").lower()
+    host = extract_host(url)
+    blob = normalize_text(f"{title} {value} {snippet}")
+
+    # 1. Origine épistémique
+    if data_type in ("type:credential_leak", "type:paste", "type:secret_token") or "paste" in src_l or "ahmia" in src_l:
+        chars.add("char:exposition_fuite")
+    elif (
+        any(h in host for h in LEGAL_CORPORATE_HOSTS)
+        or "crtsh" in src_l
+        or "opendata" in src_l
+        or "orcid" in src_l
+        or data_type == "type:tls_cert"
+    ):
+        chars.add("char:tiers_officiel")
+    elif "webcheck" in src_l or "forensics" in src_l or "gravatar" in src_l or "spiderfoot" in src_l:
+        chars.add("char:inference_technique")
+    else:
+        chars.add("char:auto_declare")
+
+    # 2. Persistance
+    if has_archive:
+        chars.add("char:archive_scellee")
+    if data_type in ("type:tls_cert", "type:ssh_key", "type:pgp_key") or any(k in src_l for k in ("crtsh", "pgp", "git_keys", "github-commits", "wayback")):
+        chars.add("char:immuable")
+    elif not has_archive:
+        chars.add("char:volatil")
+
+    # 3. Ancrage spatial
+    if has_gps or data_type == "type:postal_address":
+        chars.add("char:geo_exacte")
+    elif any(tok in KNOWN_LOCATIONS for tok in re.split(r"[^a-z0-9]+", blob)) or POSTAL_RE.search(blob):
+        chars.add("char:geo_regionale")
+    elif data_type == "type:phone" or (host and host.endswith((".fr", ".ch", ".be", ".de", ".uk", ".ca"))):
+        chars.add("char:geo_inferee")
+
+    # 4. Potentiel de pivot
+    tier, _ = detect_finding_specificity(data_type, value, url, external_uid)
+    if tier == "tier:unique" or EMAIL_RE.search(f"{title} {value} {snippet}"):
+        chars.add("char:contient_cle_unique")
+
+    return sorted(chars)
+
+
 def classify_and_tag(
     title="",
     value="",
@@ -1160,6 +1641,10 @@ def classify_and_tag(
     custom_category="",
     custom_tags=None,
     has_archive=False,
+    created_at_ext="",
+    updated_at_ext="",
+    closed_at_ext="",
+    external_uid="",
 ):
     """
     Pipeline complet déterministe d'ingestion :
@@ -1212,11 +1697,39 @@ def classify_and_tag(
 
     family = assign_family(anchor_score, 0.0)
 
+    # Spec 06 §4 : Art (`art:*`), Temps (`era:*`, `vitality:*`), Rareté (`tier:*`) & Preuve (`char:*`)
+    art_domain = detect_art_domain(title=title, value=value, url=url, snippet=snippet, source=source)
+    temporal_era, vitality_state, ref_year = detect_temporal_tags(
+        created_at_ext=created_at_ext,
+        updated_at_ext=updated_at_ext,
+        closed_at_ext=closed_at_ext,
+        source=source,
+    )
+    specificity_tier, specificity_score = detect_finding_specificity(
+        data_type=primary_type, value=value, url=url, external_uid=external_uid
+    )
+    characteristics = detect_characteristics(
+        title=title,
+        value=value,
+        url=url,
+        snippet=snippet,
+        source=source,
+        data_type=primary_type,
+        has_archive=has_archive,
+        has_gps=("qual:has_gps" in qual_tags),
+        external_uid=external_uid,
+    )
+
     all_tags = set()
     all_tags.add(primary_type)
     all_tags.update(extra_types)
     all_tags.add(primary_domain)
     all_tags.update(extra_domains)
+    all_tags.add(art_domain)
+    all_tags.add(temporal_era)
+    all_tags.add(vitality_state)
+    all_tags.add(specificity_tier)
+    all_tags.update(characteristics)
     all_tags.add(src_tag)
     all_tags.update(qual_tags)
     if sf_type:
@@ -1229,6 +1742,13 @@ def classify_and_tag(
         "category": cat,
         "data_type": primary_type,
         "data_domain": primary_domain,
+        "art_domain": art_domain,
+        "temporal_era": temporal_era,
+        "vitality_state": vitality_state,
+        "ref_year": ref_year,
+        "specificity_tier": specificity_tier,
+        "specificity_score": specificity_score,
+        "characteristics": characteristics,
         "anchor_score": round(float(anchor_score), 4),
         "family": family,
         "src_tag": src_tag,

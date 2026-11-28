@@ -218,11 +218,15 @@ def build_osint_queries(target, preset="general"):
         return queries
 
     # Preset "general" : requête précise noyau + qualificateurs en priorité, puis filet de sécurité noyau
+    ex_suffix = (" " + " ".join(f"-{ex}" for ex in (spec.get("exclusions") or [])[:4])) if spec.get("exclusions") else ""
+    op_suffix = (" " + " ".join((spec.get("operators") or [])[:3])) if spec.get("operators") else ""
+    tail = f"{op_suffix}{ex_suffix}"
+
     if ttype == "phone" and spec.get("phones"):
-        return [spec["phones"][0]["boolean_query"]]
+        return [spec["phones"][0]["boolean_query"] + tail]
     if q_clause and core.lower() != t.lower():
-        return [f"{core_q} {q_clause}", core_q]
-    return [t]
+        return [f"{core_q} {q_clause}{tail}", f"{core_q}{tail}"]
+    return [f"{core_q}{tail}" if (tail and core) else t]
 
 
 def extract_entities(results):
@@ -2046,6 +2050,33 @@ def dispatch_mcp(payload):
     def _tool_explain(args):
         return explain_investigation(inv_id=str(args.get("inv_id", "")))
 
+    def _tool_parse_entropy(args):
+        q = str(args.get("query", "")).strip()
+        preset = str(args.get("preset", "general")).strip() or "general"
+        spec = taxonomy.parse_target_spec(q)
+        queries = build_osint_queries(q, preset=preset) if q else []
+        plan = dict(spec.get("execution_plan") or {})
+        plan["queries"] = queries
+        return {
+            "ok": True,
+            "kind": spec["kind"],
+            "is_raw_dump": spec.get("is_raw_dump", False),
+            "core_entity": spec["core_entity"],
+            "sf_target": spec["sf_target"],
+            "resolvability": spec.get("resolvability", {}),
+            "tiered_tokens": spec.get("tiered_tokens", {}),
+            "execution_plan": plan,
+            "qualifiers": spec["qualifiers"],
+        }
+
+    def _tool_get_portrait(args):
+        inv_id = str(args.get("inv_id", "")).strip()
+        if not inv_id:
+            invs = load_investigations()
+            if invs:
+                inv_id = invs[0].get("id", "")
+        return vault.build_investigation_portrait(inv_id=inv_id)
+
     return mcp_server.handle_mcp_request(
         payload,
         {
@@ -2056,6 +2087,8 @@ def dispatch_mcp(payload):
             "osint_get_correlations": _tool_correlations,
             "osint_vpn_rotate": _tool_vpn_rotate,
             "osint_explain_investigation": _tool_explain,
+            "osint_parse_entropy": _tool_parse_entropy,
+            "osint_get_portrait": _tool_get_portrait,
         },
     )
 
@@ -2104,16 +2137,25 @@ class HubHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/parse-target":
             q = qs.get("q", [""])[0]
+            preset = qs.get("preset", ["general"])[0]
             spec = taxonomy.parse_target_spec(q)
+            queries_preview = build_osint_queries(q, preset=preset) if q.strip() else []
+            exec_plan = dict(spec.get("execution_plan") or {})
+            exec_plan["queries"] = queries_preview
             self._send_json({
                 "ok": True,
                 "parsed": {
                     "kind": spec["kind"],
+                    "is_raw_dump": spec.get("is_raw_dump", False),
                     "core_entity": spec["core_entity"],
                     "sf_target": spec["sf_target"],
                     "qualifiers": spec["qualifiers"],
+                    "exclusions": spec.get("exclusions", []),
+                    "resolvability": spec.get("resolvability", {}),
+                    "tiered_tokens": spec.get("tiered_tokens", {}),
+                    "execution_plan": exec_plan,
                     "variants": taxonomy.generate_identity_variants(spec, max_variants=8),
-                    "queries_preview": build_osint_queries(q, preset=qs.get("preset", ["general"])[0]) if q.strip() else [],
+                    "queries_preview": queries_preview,
                 },
             })
             return
@@ -2229,6 +2271,7 @@ class HubHandler(BaseHTTPRequestHandler):
             q = qs.get("q", [""])[0]
             tags = qs.get("tags", [""])[0]
             family = qs.get("family", [""])[0]
+            axis = qs.get("axis", ["profiles"])[0] or "profiles"
             try:
                 min_split = int(qs.get("min_split", ["6"])[0] or "6")
             except ValueError:
@@ -2244,9 +2287,15 @@ class HubHandler(BaseHTTPRequestHandler):
                 family=family,
                 min_split=min_split,
                 max_depth=max_depth,
+                root_axis=axis,
             )
             res["correlations"] = vault.get_critical_correlations(inv_id=inv_id)
             self._send_json(res)
+            return
+
+        if parsed.path == "/api/vault/profiles":
+            inv_id = qs.get("inv_id", [""])[0]
+            self._send_json(vault.get_vault_profiles(inv_id=inv_id))
             return
 
         if parsed.path == "/api/vault/tags":
@@ -2323,6 +2372,12 @@ class HubHandler(BaseHTTPRequestHandler):
         # --- Dossiers / Investigations sauvegardées ---
         if parsed.path == "/api/investigations":
             self._send_json({"ok": True, "items": load_investigations()})
+            return
+
+        if parsed.path.startswith("/api/investigations/") and parsed.path.endswith("/portrait"):
+            parts = parsed.path.strip("/").split("/")
+            inv_id = parts[2] if len(parts) >= 4 else ""
+            self._send_json(vault.build_investigation_portrait(inv_id=inv_id))
             return
 
         if parsed.path.startswith("/api/investigations/") and parsed.path.endswith("/export"):
@@ -2464,6 +2519,18 @@ class HubHandler(BaseHTTPRequestHandler):
             res = vault.resolve_conflict(inv_id, src_id, dst_id, action=action)
             if res.get("ok"):
                 log_activity("conflict", f"Arbitrage humain ({action}) sur {src_id} ↔ {dst_id}")
+            self._send_json(res, status=200 if res.get("ok") else 400)
+            return
+
+        # --- Spec 06 §7.2 : Validation / Rejet d'hypothèse de sous-profil probabiliste ---
+        if parsed.path == "/api/vault/profiles/confirm":
+            inv_id = str(body.get("inv_id", "")).strip()
+            finding_id = str(body.get("finding_id", "")).strip()
+            profile_path = str(body.get("profile_path", "")).strip()
+            action = str(body.get("action", "confirm")).strip()
+            res = vault.confirm_profile_hypothesis(inv_id, finding_id, profile_path, action=action)
+            if res.get("ok"):
+                log_activity("profiles", f"Hypothèse sous-profil ({action}) : {finding_id} -> {profile_path}")
             self._send_json(res, status=200 if res.get("ok") else 400)
             return
 

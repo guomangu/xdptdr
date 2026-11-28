@@ -45,7 +45,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `GET` | `/` | — | Sert `containers/hub/index.html` (SPA complète sans dépendance). |
 | `GET` | `/api/health` | — | État des 9 services, ports publics, stats coffre (`findings`, `archives`, `relations`, `by_category`) et tunnel VPN actif. |
 | `GET` | `/api/activity` | — | 40 derniers événements du journal temps réel unifié du Hub. |
-| `GET` | `/api/parse-target` | `q`, `preset?` | Analyse multi-termes déterministe (`taxonomy.parse_target_spec`) → `{ok, parsed: {kind, core_entity, sf_target, qualifiers, queries_preview}}`. |
+| `GET` | `/api/parse-target` | `q`, `preset?` | Compilateur d'Entropie (`taxonomy.parse_target_spec`) → `{ok, parsed: {kind, is_raw_dump, core_entity, sf_target, qualifiers, resolvability, tiered_tokens, execution_plan, queries_preview}}`. |
 | `POST` | `/api/investigate` | `{target, name?, run_searxng?, run_spiderfoot?, auto_archive?, auto_forensics?, dork_preset?, categories?, sf_usecase?, autopivot_depth?: 2}` | Parse la cible composée, lance SearXNG (dorks ciblés), classe & trie par pertinence probabiliste, stocke en SQLite/FTS5, lance SpiderFoot sur `sf_target`, Web-Check, SOCMINT, GitHub API, Auto-Archive Top 5, Auto-Forensics Top 3 PDF et **Auto-Pivot récursif multi-niveaux** si `autopivot_depth > 0`. Retourne `{ok, investigation, searxng, spiderfoot, correlations, tree, autopivot, auto_archiving}`. |
 | `POST` | `/api/investigate/autopivot` | `{inv_id, max_depth?: 2, max_pivots?: 5, min_confidence?: 0.55}` | Auto-pivot récursif multi-niveaux (1..5) classé du plus probable au moins probable, dédupliqué via `autopivot_history` et croisant SearXNG + SOCMINT + Web-Check + BFS entre chaque niveau. |
 | `POST` | `/api/investigate/autopivot/stop` | `{inv_id}` | Demande l'arrêt gracieux d'un auto-pivot récursif en cours. |
@@ -59,7 +59,10 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 ### B. Coffre OSINT, Arbre Récursif, Taxonomie, Graphe & Archives
 | Méthode | Endpoint | Paramètres / Corps | Réponse & comportement |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/vault/tree` | `inv_id?`, `q?`, `tags?` (CSV), `family?`, `min_split?` (`6`), `max_depth?` (`7`) | Retourne `{ok, inv_id, target, stats, tree, labels, correlations}` (arbre récursif multi-paliers + cache LRU). |
+| `GET` | `/api/vault/tree` | `inv_id?`, `q?`, `tags?` (CSV), `family?`, `axis?` (`profiles`\|`identity`\|`art`\|`time`\|`rarity`\|`evidence`), `min_split?` (`6`), `max_depth?` (`7`) | Retourne `{ok, inv_id, target, root_axis, stats, tree, profiles, labels, correlations}` (arbre récursif multi-paliers + pivot 6 axes + cache LRU). |
+| `GET` | `/api/vault/profiles` | `inv_id?` | Arbre hiérarchique des profils probabilistes (`Profil` → `Sous-Profil` → `Sous-Sous-Profil`, `chance_pct`, `dominant_profile`, `soft_candidates`). |
+| `POST` | `/api/vault/profiles/confirm` | `{inv_id?, finding_id, profile_path, action: "confirm"\|"reject"}` | Valide ou écarte une hypothèse de sous-profil ambiguë et invalide le cache LRU. |
+| `GET` | `/api/investigations/<id>/portrait` | — | Fiche Portrait Auto-Assemblée (`dominant_profile`, `unique_keys`, `art_distribution`, `temporal_bounds`, `locations`, `unresolved_conflicts`). |
 | `GET` | `/api/vault/tags` | `inv_id?`, `family?` | Retourne `{ok, inv_id, total, by_type, by_domain, by_family, labels}` pour la barre bi-axiale. |
 | `POST` | `/api/vault/reclassify` | `{inv_id?}` | Recalcule tags multi-axes, scores $S_{\text{anchor}} / S_{\text{graph}} / C$, familles $P_0$, clusters $P_1$ et réindexe `vault_fts`. |
 | `GET` | `/api/vault/search` | `q?`, `category?`, `inv_id?`, `tags?` (CSV) | Recherche FTS5 (fallback `LIKE`) filtrable par catégorie historique et/ou tags multi-axes (`type:*`, `domain:*`, `qual:*`, `family:*`). |
@@ -82,7 +85,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `GET` / `POST` | `/api/settings/apikeys` | Gestion masquée (`••••1234`) de `hub-data/api_keys.json` (`0600`) + synchro automatique SpiderFoot. |
 | `GET` / `POST` | `/api/cache/stats` / `/api/cache/clear` | Statistiques et purge optionnelle du cache persistant `external_call_cache` (SearXNG, SOCMINT, Web-Check, Forensics). |
 | `GET` / `POST` | `/api/spiderfoot/*` & `/api/sentinel/*` | Ponts transparents vers SpiderFoot (`:5001`) et Sentinel dVPN (`:3845`). |
-| `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **7 outils** : `osint_search_vault`, `osint_get_tree`, `osint_investigate`, `osint_archive_url`, `osint_get_correlations` (inclut `tree_stats`), `osint_vpn_rotate`, `osint_explain_investigation` (synthèse structurée preuves + Chrono-OSINT + conflits + pivots clés). |
+| `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **9 outils** : `osint_search_vault`, `osint_get_tree`, `osint_investigate`, `osint_archive_url`, `osint_get_correlations`, `osint_vpn_rotate`, `osint_explain_investigation`, `osint_parse_entropy`, `osint_get_portrait`. |
 
 ---
 
@@ -104,11 +107,19 @@ findings(
   created_at_ext TEXT DEFAULT '',   -- Date de création source (ISO-8601 UTC)
   updated_at_ext TEXT DEFAULT '',   -- Dernière activité / modification source
   closed_at_ext  TEXT DEFAULT '',   -- Date de fermeture / expiration / HTTP 410
-  external_uid   TEXT DEFAULT ''    -- Identifiant numérique immuable de plateforme
+  external_uid   TEXT DEFAULT '',   -- Identifiant numérique immuable de plateforme
+  specificity_tier     TEXT DEFAULT 'tier:common',
+  specificity_score    REAL DEFAULT 0.40,
+  art_domain           TEXT DEFAULT 'art:general',
+  temporal_era         TEXT DEFAULT 'era:date_inconnue',
+  vitality_state       TEXT DEFAULT 'vitality:date_inconnue',
+  characteristics      TEXT DEFAULT '[]',
+  primary_profile_path TEXT DEFAULT '',
+  profile_hypotheses   TEXT DEFAULT '[]'
 );
 -- Index : idx_findings_cat, idx_findings_inv, idx_findings_target,
---         idx_findings_inv_family(inv_id, family, confidence DESC),
---         idx_findings_inv_cluster(inv_id, cluster_id)
+--         idx_findings_inv_family, idx_findings_inv_cluster,
+--         idx_findings_inv_art, idx_findings_inv_tier, idx_findings_inv_profile
 
 -- Table archives
 archives(

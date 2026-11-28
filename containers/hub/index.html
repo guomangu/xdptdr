@@ -222,6 +222,48 @@
     font-family: monospace; font-size: 0.69rem; padding: 1px 6px; border-radius: 4px;
     background: rgba(129,140,248,0.14); color: #c7d2fe; border: 1px solid rgba(129,140,248,0.28);
   }
+  .tree-node.profile-root { border-left: 3px solid #a78bfa; }
+  .tree-node.sub-profile { border-left: 3px solid var(--accent); }
+  .tree-node.sub-sub-profile { border-left: 3px solid var(--ok); background: rgba(34,197,94,0.03); }
+
+  .axis-seg {
+    display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px;
+    background: #0b1220; border: 1px solid var(--border); border-radius: 10px;
+  }
+  .axis-seg button {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    border-radius: 7px; padding: 5px 10px; font-size: 0.78rem; font-weight: 600; cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .axis-seg button:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+  .axis-seg button.active {
+    background: rgba(56,189,248,0.18); color: var(--accent); border-color: rgba(56,189,248,0.45);
+  }
+
+  .chance-meter {
+    display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px;
+    border-radius: 999px; font-size: 0.74rem; font-weight: 700;
+    background: rgba(15,23,42,0.8); border: 1px solid var(--border);
+  }
+  .chance-track { width: 42px; height: 5px; border-radius: 999px; background: #1e293b; overflow: hidden; display: inline-block; }
+  .chance-fill { height: 100%; border-radius: 999px; display: block; }
+
+  .portrait-card {
+    background: linear-gradient(135deg, rgba(15,23,42,0.96), rgba(14,22,41,0.92));
+    border: 1px solid rgba(56,189,248,0.45); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
+  }
+  .portrait-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 10px; }
+  .portrait-box { background: rgba(11,18,32,0.75); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .art-bar-row { display: flex; align-items: center; gap: 8px; margin-top: 5px; font-size: 0.76rem; }
+  .art-bar-track { flex: 1; height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+  .art-bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #a78bfa); border-radius: 999px; }
+
+  .omni-hints { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; font-size: 0.75rem; align-items: center; }
+  .omni-hint-chip {
+    background: rgba(30,41,59,0.7); border: 1px solid var(--border); color: var(--muted);
+    padding: 2px 8px; border-radius: 999px; cursor: pointer; transition: 0.12s;
+  }
+  .omni-hint-chip:hover { border-color: var(--accent); color: var(--text); }
 </style>
 </head>
 <body>
@@ -258,10 +300,18 @@
         <span>Lancer une investigation unifiée (SearXNG + SpiderFoot)</span>
         <span class="muted" id="search-vpn-hint">Tunnel VPN en cours de vérification...</span>
       </h2>
-      <div class="row" style="margin-bottom: 10px;">
-        <input type="text" id="target-input" class="grow" placeholder="Cible OSINT simple ou composée : ex. guillaume anguenot 1998 developpeur web colmar · domaine, e-mail, IP, @pseudo..." oninput="scheduleTargetParsePreview()" onkeydown="if(event.key==='Enter') launchInvestigation()">
+      <div class="row" style="margin-bottom: 8px; align-items:flex-start;">
+        <textarea id="target-input" class="grow" rows="1" style="min-height:38px; max-height:140px; resize:vertical; font-family:inherit;" placeholder="Omni-Input OSINT : saisie simple, indices en vrac ou paragraphe brut collé (ex. guillaume anguenot 1998 developpeur web colmar -stage)..." oninput="autoResizeOmniInput(this);scheduleTargetParsePreview()" onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();launchInvestigation();}"></textarea>
         <input type="text" id="name-input" style="min-width: 200px;" placeholder="Nom du dossier (optionnel)">
         <button id="btn-launch" onclick="launchInvestigation()">🚀 Lancer l'investigation</button>
+      </div>
+      <div class="omni-hints">
+        <span class="muted">Exemples rapides :</span>
+        <span class="omni-hint-chip" onclick="fillOmniExample('guillaume anguenot 1998 developpeur web colmar')">👤 Identité composée</span>
+        <span class="omni-hint-chip" onclick="fillOmniExample('contact@exemple.fr')">✉️ E-mail</span>
+        <span class="omni-hint-chip" onclick="fillOmniExample('06 12 34 56 78')">📞 Téléphone E.164</span>
+        <span class="omni-hint-chip" onclick="fillOmniExample('exemple.fr')">🌐 Domaine</span>
+        <span class="omni-hint-chip" onclick="fillOmniExample('Jean Dupont travaille comme ingenieur devops a Lyon depuis 2021. Contact: jean.dupont@acme.fr @jdupont69')">📝 Paragraphe brut</span>
       </div>
       <div id="target-parse-preview" style="display:none; margin-bottom:12px; padding:8px 12px; background:#0b1220; border:1px solid var(--border); border-radius:8px; font-size:0.8rem;"></div>
       <div class="row" style="gap: 14px;">
@@ -316,6 +366,7 @@
     <div id="active-investigation-area" style="display:none;">
       <div id="autopivot-live-bar" style="display:none; margin-bottom:12px; padding:10px 14px; background:rgba(56,189,248,0.09); border:1px solid var(--accent); border-radius:10px; font-size:0.84rem;"></div>
       <div id="search-correlations-banner"></div>
+      <div id="search-portrait-card" class="portrait-card" style="display:none;"></div>
       <div class="grid-2">
         <div>
           <div class="card">
@@ -334,6 +385,17 @@
                 <span id="res-queries" class="muted"></span>
               </div>
             </h2>
+            <div class="row" style="margin-bottom:10px; gap:8px; align-items:center;">
+              <span class="muted" style="font-size:0.78rem;">Organiser par :</span>
+              <div class="axis-seg" id="search-axis-bar">
+                <button type="button" class="active" data-axis="profiles" onclick="setSearchTreeAxis('profiles')">🧬 Profils</button>
+                <button type="button" data-axis="identity" onclick="setSearchTreeAxis('identity')">🎯 Identité</button>
+                <button type="button" data-axis="art" onclick="setSearchTreeAxis('art')">🎨 Art</button>
+                <button type="button" data-axis="time" onclick="setSearchTreeAxis('time')">🕒 Temps</button>
+                <button type="button" data-axis="rarity" onclick="setSearchTreeAxis('rarity')">💎 Rareté</button>
+                <button type="button" data-axis="evidence" onclick="setSearchTreeAxis('evidence')">⚖️ Preuve</button>
+              </div>
+            </div>
             <div id="search-tax-bar" class="tax-bar" style="display:none;"></div>
             <div id="search-signal-bar"></div>
             <div id="res-cat-filters" class="chips" style="margin-bottom:12px;"></div>
@@ -393,7 +455,20 @@
       </div>
       <div id="vault-tax-bar" class="tax-bar" style="display:none;"></div>
       <div id="vault-cat-bar" class="chips"></div>
+      <div class="row" style="margin-top:10px; gap:8px; flex-wrap:wrap; align-items:center;">
+        <span class="muted" style="font-size:0.78rem;">Organiser par :</span>
+        <div id="vault-axis-bar" class="axis-seg">
+          <button type="button" class="active axis-btn" data-axis="profiles" onclick="setTreeAxis('profiles')">🧬 Profils</button>
+          <button type="button" class="axis-btn" data-axis="identity" onclick="setTreeAxis('identity')">🎯 Identité</button>
+          <button type="button" class="axis-btn" data-axis="art" onclick="setTreeAxis('art')">🎨 Art</button>
+          <button type="button" class="axis-btn" data-axis="time" onclick="setTreeAxis('time')">🕒 Temps</button>
+          <button type="button" class="axis-btn" data-axis="rarity" onclick="setTreeAxis('rarity')">💎 Rareté</button>
+          <button type="button" class="axis-btn" data-axis="evidence" onclick="setTreeAxis('evidence')">⚖️ Preuve</button>
+        </div>
+      </div>
     </div>
+
+    <div id="vault-portrait-card" class="portrait-card" style="display:none;"></div>
 
     <div class="grid-2">
       <div class="card">
@@ -641,12 +716,36 @@
             <button class="sm" onclick="runQuickVisualCapture(this)">Capturer PNG</button>
           </div>
         </div>
+        <div class="result-item" style="margin-bottom:0;">
+          <div class="title" style="margin-bottom:6px;">🌊 Deep Web Gratuit (Git .keys / PGP / crt.sh / Wayback / Telegram / Pastes)</div>
+          <div class="row">
+            <select id="tool-deep-src" style="max-width:155px;">
+              <option value="all">Pack complet</option>
+              <option value="git">Git Commits &amp; .keys</option>
+              <option value="pgp">PGP HKP</option>
+              <option value="crtsh">crt.sh TLS</option>
+              <option value="wayback">Wayback CDX</option>
+              <option value="telegram">Telegram t.me/s/</option>
+              <option value="pastes">Pastes / Gists</option>
+            </select>
+            <input type="text" id="tool-deep-input" class="grow" placeholder="pseudo, email, domaine ou URL">
+            <button class="sm" onclick="runQuickDeepEnrich(this)">Enrichir</button>
+          </div>
+        </div>
+        <div class="result-item" style="margin-bottom:0;">
+          <div class="title" style="margin-bottom:6px;">🧅 Dark Web (Ahmia passif &amp; Tor-over-VPN .onion v3)</div>
+          <div class="row" style="margin-bottom:6px;">
+            <input type="text" id="tool-dw-input" class="grow" placeholder="Mot-clé (Ahmia) ou http://...56chars.onion">
+            <button class="sm" onclick="runQuickDarkweb(this)">Explorer</button>
+          </div>
+          <label class="chk" style="font-size:0.74rem;"><input type="checkbox" id="tool-dw-optin"> Mode actif opt-in : résoudre URL <code>.onion</code> v3 via <code>osint-tor:9050</code> (scellé HMAC)</label>
+        </div>
       </div>
     </div>
 
     <div class="card">
       <h2>
-        <span>⚙️ Automatisation, Passerelle MCP &amp; Activité unifiée</span>
+        <span>⚙️ Automatisation, Passerelle MCP (9 outils) &amp; Activité unifiée</span>
         <div class="row">
           <button class="sm" onclick="autoConfigSpiderfoot()">⚡ Auto-configurer SearXNG dans SpiderFoot</button>
           <button class="sec sm" onclick="testMcpGateway()">🤖 Tester Passerelle MCP (/api/mcp)</button>
@@ -655,7 +754,7 @@
         </div>
       </h2>
       <p id="autoconfig-msg" class="muted" style="margin-top:0;">
-        Le Hub central (8090) orchestre les 9 conteneurs dans le namespace réseau isolé de Sentinel dVPN.
+        Le Hub central (8090) orchestre les 10 conteneurs (dont <code>osint-tor</code> en Tor-over-VPN) dans le namespace réseau isolé de Sentinel dVPN.
       </p>
       <pre id="hub-activity-feed" style="max-height:180px; color:#93c5fd; font-family:monospace;">Chargement du journal d'activité unifié...</pre>
     </div>
@@ -779,6 +878,35 @@ const _KIND_LABELS = {
   ip: '🖥️ IP', username: '🏷️ Pseudo', keyword: '🔎 Mot-clé',
 };
 
+function fillOmniExample(text) {
+  const inp = document.getElementById('target-input');
+  if (!inp) return;
+  inp.value = text;
+  autoResizeOmniInput(inp);
+  scheduleTargetParsePreview();
+  inp.focus();
+}
+
+function autoResizeOmniInput(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = Math.min(140, Math.max(38, el.scrollHeight)) + 'px';
+}
+
+function toggleExcludeToken(val) {
+  const inp = document.getElementById('target-input');
+  if (!inp || !val) return;
+  const clean = String(val).replace(/^-/, '').trim();
+  if (!clean) return;
+  const cur = inp.value;
+  if (cur.includes('-' + clean)) {
+    inp.value = cur.replace(new RegExp('\\s*-' + clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '').trim();
+  } else {
+    inp.value = (cur.trim() + ' -' + clean).trim();
+  }
+  scheduleTargetParsePreview();
+}
+
 function scheduleTargetParsePreview() {
   clearTimeout(_parsePreviewTimer);
   const q = (document.getElementById('target-input') ? document.getElementById('target-input').value.trim() : '');
@@ -795,18 +923,29 @@ function scheduleTargetParsePreview() {
       const data = await api('/api/parse-target?q=' + encodeURIComponent(q) + '&preset=' + encodeURIComponent(preset));
       if (!data.ok || !data.parsed) return;
       const p = data.parsed;
-      const quals = p.qualifiers || [];
-      const pills = [
-        `<span class="badge b-ok">${_KIND_LABELS[p.kind] || p.kind} : <strong>${esc(p.core_entity)}</strong></span>`,
-        ...quals.map(x => `<span class="badge b-info">${_QUAL_ICONS[x.type] || '•'} ${esc(x.type)}: ${esc(x.value)}</span>`),
+      const resv = p.resolvability || {score: 0.5, mode: 'cible'};
+      const modeMap = {
+        chirurgical: ['b-ok', '🎯 Chirurgical'],
+        cible: ['b-info', '🔎 Ciblé'],
+        exploration: ['b-warn', '🧭 Exploration'],
+      };
+      const [mCls, mLbl] = modeMap[resv.mode] || ['b-info', resv.mode];
+      const tt = p.tiered_tokens || {unique: [], rare: [], common: [], characteristics: []};
+      const pillHtml = [
+        `<span class="badge ${mCls}" title="Indice de résolvabilité R_Q = ${Math.round((resv.score || 0) * 100)}%">${mLbl} (${Math.round((resv.score || 0) * 100)}%)</span>`,
+        ...(tt.unique || []).map(x => `<span class="badge" style="background:rgba(245,158,11,0.18); color:#fbbf24; border:1px solid #f59e0b;">🔑 ${esc(x.value)}</span>`),
+        ...(tt.rare || []).map(x => `<span class="badge" style="background:rgba(167,139,250,0.18); color:#c4b5fd; border:1px solid #8b5cf6;">💎 ${esc(x.value)}</span>`),
+        ...(tt.common || []).map(x => `<span class="badge" style="background:rgba(100,116,139,0.22); color:#cbd5e1; border:1px solid #475569; cursor:pointer;" title="Cliquer pour exclure (-${esc(x.value)})" onclick="toggleExcludeToken('${esc(x.value)}')">🏷️ ${esc(x.value)}</span>`),
+        ...(tt.characteristics || []).map(x => `<span class="badge" style="background:transparent; color:#94a3b8; border:1px dashed #64748b;">🧭 ${esc(x.value)}</span>`),
       ].join(' ');
       const qPreview = (p.queries_preview || []).slice(0, 2).map(s => `<code>${esc(s)}</code>`).join(' · ');
+      const conns = ((p.execution_plan || {}).connectors_to_run || []).join(', ');
       box.style.display = 'block';
       box.innerHTML = `
-        <div class="row" style="gap:6px; margin-bottom:${qPreview ? '5px' : '0'};">
-          <span class="muted">Détection auto :</span> ${pills}
+        <div class="row" style="gap:6px; margin-bottom:${qPreview ? '5px' : '0'}; flex-wrap:wrap;">
+          <span class="muted">Entropie :</span> ${pillHtml}
         </div>
-        ${qPreview ? `<div class="muted" style="font-size:0.74rem;">Requêtes ciblées : ${qPreview} · SpiderFoot : <code>${esc(p.sf_target)}</code></div>` : ''}
+        ${qPreview ? `<div class="muted" style="font-size:0.74rem;">Plan : ${qPreview} · Connecteurs : <code>${esc(conns || 'searxng')}</code></div>` : ''}
       `;
     } catch (e) {}
   }, 180);
@@ -832,7 +971,7 @@ async function refreshHealth() {
       <span class="pill"><span class="dot ${s.spiderfoot.up ? 'ok' : 'err'}"></span> SpiderFoot</span>
       <span class="pill"><span class="dot ${s.searxng.up ? 'ok' : 'err'}"></span> SearXNG</span>
       <span class="pill"><span class="dot ${s.archivebox && s.archivebox.up ? 'ok' : 'warn'}"></span> ArchiveBox</span>
-      <span class="pill" title="${microTitle}"><span class="dot ${microUp === 3 ? 'ok' : (microUp > 0 ? 'warn' : 'err')}"></span> Micro-services ${microUp}/3</span>
+      <span class="pill" title="${microTitle}"><span class="dot ${microUp === 4 ? 'ok' : (microUp > 0 ? 'warn' : 'err')}"></span> Micro-services ${microUp}/4</span>
       <span class="pill" title="Coffre OSINT local & Cache d'appels externes">📚 ${v.findings} · 🕸️ ${v.relations || 0} · 📦 ${v.archives} · ⚡ ${v.cached_calls || 0} (${v.cache_hits || 0} hits)</span>
     `;
 
@@ -1524,13 +1663,26 @@ function setVaultViewMode(mode) {
   if (sigEl) sigEl.style.display = _vaultViewMode === 'tree' ? 'block' : 'none';
 }
 
+let _searchTreeAxis = 'profiles';
+
+function setSearchTreeAxis(axis) {
+  _searchTreeAxis = axis || 'profiles';
+  const bar = document.getElementById('search-axis-bar');
+  if (bar) {
+    bar.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.getAttribute('data-axis') === _searchTreeAxis));
+  }
+  loadSearchTree();
+}
+
 async function loadSearchTree() {
   if (!_activeInv || !_activeInv.id) return;
   const tagsParam = Array.from(_searchSelectedTags).join(',');
-  const [treeData, tagsData] = await Promise.all([
-    api('/api/vault/tree?inv_id=' + encodeURIComponent(_activeInv.id) + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '')),
+  const [treeData, tagsData, portraitData] = await Promise.all([
+    api('/api/vault/tree?inv_id=' + encodeURIComponent(_activeInv.id) + '&axis=' + encodeURIComponent(_searchTreeAxis) + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '')),
     api('/api/vault/tags?inv_id=' + encodeURIComponent(_activeInv.id)),
+    api('/api/investigations/' + encodeURIComponent(_activeInv.id) + '/portrait'),
   ]);
+  renderPortraitCard('search-portrait-card', portraitData);
   _renderSearchTreePayload(treeData, tagsData);
 }
 
@@ -1694,7 +1846,7 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
     const pk = regData(lf.value || lf.target || '');
     const confPct = Math.round((lf.confidence ?? 0.5) * 100);
     const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
-    const visTags = (lf.tags || []).filter(t => t.startsWith('type:') || t.startsWith('qual:')).slice(0, 4);
+    const visTags = (lf.tags || []).filter(t => t.startsWith('type:') || t.startsWith('art:') || t.startsWith('vitality:') || t.startsWith('qual:')).filter(t => t !== 'art:general' && t !== 'vitality:date_inconnue').slice(0, 5);
     const mqHtml = (lf.matched_qualifiers || []).map(m => `<span class="badge b-ok">✓ ${esc(m)}</span>`).join('');
     return `
       <div class="result-item" style="margin-bottom:8px;">
@@ -1723,7 +1875,9 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
 
   function renderNode(node) {
     const isOpen = !!node.default_expanded;
-    const famCls = node.node_type === 'family' ? (' ' + String(node.key || '').replace(':', '-')) : '';
+    const profCls = node.node_type === 'profile_root' ? ' profile-root' : (node.node_type === 'sub_profile' ? ' sub-profile' : (node.node_type === 'sub_sub_profile' ? ' sub-sub-profile' : ''));
+    const famCls = (node.node_type === 'family' ? (' ' + String(node.key || '').replace(':', '-')) : '') + profCls;
+    const lvlText = node.node_type === 'profile_root' ? 'PROFIL' : (node.node_type === 'sub_profile' ? 'SOUS-PROFIL' : (node.node_type === 'sub_sub_profile' ? 'SOUS-SOUS-PROFIL' : (node.level_label || ('P' + node.depth))));
     const confPct = Math.round((node.max_confidence ?? 0) * 100);
     const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
     const isQuietFamily = node.node_type === 'family' && (node.key === 'family:homonym' || node.key === 'family:noise');
@@ -1759,15 +1913,37 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
     const childrenHtml = (node.children || []).map(renderNode).join('');
     const leavesHtml = (node.leaves || []).map(renderLeaf).join('');
 
+    const chanceColor = (node.chance_pct || 0) >= 80 ? '#22c55e' : ((node.chance_pct || 0) >= 50 ? '#38bdf8' : '#f59e0b');
+    const chanceBadge = (node.chance_pct !== undefined && node.chance_pct !== null)
+      ? `<span class="chance-meter" title="Chance cible estimée (modèle bayésien)"><span class="chance-track"><span class="chance-fill" style="width:${Math.min(100, Math.max(5, node.chance_pct))}%; background:${chanceColor};"></span></span><span style="color:${chanceColor};">${node.chance_pct}%</span></span>`
+      : `<span class="badge ${confCls}">${confPct}%</span>`;
+
+    const softHtml = (node.soft_candidates && node.soft_candidates.length)
+      ? node.soft_candidates.map(sc => `
+          <div class="result-item" style="margin-bottom:6px; border:1px dashed #64748b; background:rgba(15,23,42,0.55);">
+            <div class="row" style="justify-content:space-between; gap:8px;">
+              <div style="font-size:0.82rem;">
+                <span class="badge b-warn">🔀 Hypothèse ${sc.chance_pct}%</span>
+                <strong>${esc(sc.title)}</strong>
+              </div>
+              <div class="row" style="gap:4px;">
+                <button class="sm" onclick="confirmProfileHyp('${esc(invId)}','${esc(sc.id)}','${esc(node.profile_path || node.label)}','confirm')">✓ Confirmer ici</button>
+                <button class="sec sm" onclick="confirmProfileHyp('${esc(invId)}','${esc(sc.id)}','${esc(node.profile_path || node.label)}','reject')">✕ Écarter</button>
+              </div>
+            </div>
+          </div>
+        `).join('')
+      : '';
+
     return `
       <div class="tree-node${famCls}${isOpen ? ' open' : ''}">
         <div class="tree-hdr" onclick="toggleTreeNode(this)">
           <div class="tree-hdr-left">
             <span class="tree-caret">▸</span>
-            <span class="tree-lvl">${esc(node.level_label || ('P' + node.depth))}</span>
+            <span class="tree-lvl">${esc(lvlText)}</span>
             <span class="tree-label">${esc(node.label)}</span>
             <span class="badge b-info">${node.total_leaves}</span>
-            <span class="badge ${confCls}">${confPct}%</span>
+            ${chanceBadge}
             ${domBadges}
             ${compactHint}
           </div>
@@ -1776,6 +1952,7 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
         <div class="tree-body">
           ${childrenHtml}
           ${leavesHtml}
+          ${softHtml}
         </div>
       </div>
     `;
@@ -1841,10 +2018,99 @@ async function reclassifyInv(invId, context = 'vault') {
 
 // --- Coffre Classé & Archives Hors-Ligne ---
 let _vaultCat = 'all';
+let _activeTreeAxis = 'profiles';
 
 function setVaultCategory(cat) {
   _vaultCat = cat;
   loadVault();
+}
+
+function setTreeAxis(axis) {
+  _activeTreeAxis = axis || 'profiles';
+  const bar = document.getElementById('vault-axis-bar');
+  if (bar) {
+    bar.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.getAttribute('data-axis') === _activeTreeAxis));
+  }
+  loadVault();
+}
+
+async function confirmProfileHyp(invId, findingId, profilePath, action) {
+  const res = await api('/api/vault/profiles/confirm', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({inv_id: invId, finding_id: findingId, profile_path: profilePath, action}),
+  });
+  if (res.ok) {
+    toast(action === 'confirm' ? '✓ Hypothèse confirmée dans ce sous-profil' : '✕ Hypothèse écartée');
+    if (document.getElementById('tab-vault').classList.contains('active')) loadVault();
+    if (document.getElementById('tab-search').classList.contains('active') && _activeInv && _activeInv.id) loadSearchTree();
+  } else {
+    toast('❌ ' + (res.error || 'Erreur confirmation'));
+  }
+}
+
+function renderPortraitCard(containerId, portrait) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!portrait || !portrait.ok || !portrait.total_findings) {
+    el.style.display = 'none';
+    return;
+  }
+  const dom = portrait.dominant_profile || {};
+  const uk = portrait.unique_keys || {};
+  const keyItems = [
+    ...(uk.emails || []).slice(0, 4).map(v => ({icon: '✉️', val: v, label: v})),
+    ...(uk.phones || []).slice(0, 2).map(v => ({icon: '📞', val: v, label: v})),
+    ...(uk.domains || []).slice(0, 3).map(v => ({icon: '🌐', val: v, label: v})),
+    ...(uk.ssh_keys || []).slice(0, 2).map(v => ({icon: '🔐', val: v, label: v.slice(0, 22) + '…'})),
+    ...(uk.pgp_keys || []).slice(0, 2).map(v => ({icon: '🗝️', val: v, label: v.slice(0, 16) + '…'})),
+  ];
+  const arts = (portrait.art_distribution || []).slice(0, 4);
+  const tb = portrait.temporal_bounds || {};
+  const locs = (portrait.locations || []).slice(0, 4);
+  const domPct = dom.chance_pct || 0;
+  const domCol = domPct >= 80 ? '#22c55e' : (domPct >= 50 ? '#38bdf8' : '#f59e0b');
+
+  el.style.display = 'block';
+  el.innerHTML = `
+    <div class="row" style="justify-content:space-between; gap:10px; align-items:center;">
+      <div>
+        <div class="muted" style="font-size:0.74rem; text-transform:uppercase; letter-spacing:0.05em;">🧬 Fiche Portrait Auto-Assemblée · Sous-Profil Dominant</div>
+        <div style="font-size:1.02rem; font-weight:700; color:var(--text); margin-top:2px;">${esc(dom.label || portrait.target || 'Profil Principal')}</div>
+      </div>
+      <div class="row" style="gap:8px;">
+        <span class="chance-meter"><span class="chance-track"><span class="chance-fill" style="width:${Math.min(100, Math.max(5, domPct))}%; background:${domCol};"></span></span><span style="color:${domCol};">${domPct}% chance</span></span>
+        <span class="badge b-info">${portrait.total_findings} traces</span>
+        ${portrait.unresolved_conflicts ? `<span class="badge b-warn" style="cursor:pointer;" onclick="openGraphForInv('${esc(portrait.inv_id || '')}')">⚖️ ${portrait.unresolved_conflicts} conflit(s)</span>` : ''}
+      </div>
+    </div>
+    <div class="portrait-grid">
+      <div class="portrait-box">
+        <div class="muted" style="font-size:0.74rem; font-weight:600; margin-bottom:6px;">🔑 Clés Uniques (Pivot en 1 clic)</div>
+        ${keyItems.length ? `<div class="row" style="gap:5px; flex-wrap:wrap;">${keyItems.map(k => {
+          const pk = regData(k.val);
+          return `<span class="badge" style="background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.35); cursor:pointer;" title="Cliquer pour pivoter sur ${esc(k.val)}" onclick="pivotTarget(_actionStore.get('${pk}'))">${k.icon} ${esc(k.label)}</span>`;
+        }).join('')}</div>` : '<span class="muted" style="font-size:0.76rem;">Aucune clé unique extraite pour le moment.</span>'}
+      </div>
+      <div class="portrait-box">
+        <div class="muted" style="font-size:0.74rem; font-weight:600; margin-bottom:4px;">🎨 Radar des Arts &amp; Compétences</div>
+        ${arts.length ? arts.map(a => `
+          <div class="art-bar-row">
+            <span style="min-width:125px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(a.label)}</span>
+            <div class="art-bar-track"><div class="art-bar-fill" style="width:${a.pct}%;"></div></div>
+            <strong style="min-width:34px; text-align:right;">${a.pct}%</strong>
+          </div>
+        `).join('') : '<span class="muted" style="font-size:0.76rem;">En attente de signaux métiers/plateformes.</span>'}
+      </div>
+      <div class="portrait-box">
+        <div class="muted" style="font-size:0.74rem; font-weight:600; margin-bottom:6px;">🕒 Chronologie &amp; Ancrage</div>
+        <div style="font-size:0.78rem; margin-bottom:5px;">
+          ${tb.first_seen ? `Période : <strong>${esc(tb.first_seen.slice(0, 10))}</strong> → <strong>${esc((tb.last_seen || '').slice(0, 10))}</strong>` : '<span class="muted">Dates externes non encore extraites</span>'}
+        </div>
+        ${locs.length ? `<div class="row" style="gap:4px; flex-wrap:wrap;">${locs.map(l => `<span class="tree-tag-mini">📍 ${esc(l.location)} (${l.count})</span>`).join('')}</div>` : ''}
+      </div>
+    </div>
+  `;
 }
 
 async function loadVault() {
@@ -1865,11 +2131,13 @@ async function loadVault() {
   const tagsParam = Array.from(_vaultSelectedTags).join(',');
 
   const qsBase = (invId ? '&inv_id=' + encodeURIComponent(invId) : '') + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '');
-  const [data, treeData, tagsData] = await Promise.all([
+  const [data, treeData, tagsData, portraitData] = await Promise.all([
     api('/api/vault/search?q=' + encodeURIComponent(q) + '&category=' + encodeURIComponent(_vaultCat) + qsBase),
-    api('/api/vault/tree?q=' + encodeURIComponent(q) + '&min_split=' + encodeURIComponent(minSplit) + qsBase),
+    api('/api/vault/tree?q=' + encodeURIComponent(q) + '&min_split=' + encodeURIComponent(minSplit) + '&axis=' + encodeURIComponent(_activeTreeAxis) + qsBase),
     api('/api/vault/tags' + (invId ? '?inv_id=' + encodeURIComponent(invId) : '')),
+    invId ? api('/api/investigations/' + encodeURIComponent(invId) + '/portrait') : Promise.resolve(null),
   ]);
+  renderPortraitCard('vault-portrait-card', portraitData);
 
   const stats = data.stats || {findings: 0, archives: 0, by_category: {}};
   const byCat = stats.by_category || {};
@@ -2489,8 +2757,13 @@ async function onGraphNodeClick(node) {
     <div class="chips" style="margin-bottom:10px;">
       ${node.data_type ? `<span class="tree-tag-mini">${esc(node.data_type)}</span>` : ''}
       ${node.data_domain ? `<span class="tree-tag-mini">${esc(node.data_domain)}</span>` : ''}
+      ${node.art_domain && node.art_domain !== 'art:general' ? `<span class="tree-tag-mini">${esc(node.art_domain)}</span>` : ''}
+      ${node.specificity_tier ? `<span class="tree-tag-mini">${esc(node.specificity_tier)}</span>` : ''}
+      ${node.external_uid ? `<span class="tree-tag-mini">UID: ${esc(node.external_uid)}</span>` : ''}
       ${node.anchor_score != null ? `<span class="tree-tag-mini">ancrage: ${Math.round(node.anchor_score * 100)}%</span>` : ''}
     </div>
+    ${node.primary_profile_path ? `<div style="font-size:0.78rem; margin-bottom:6px;">🧬 Profil : <strong>${esc(node.primary_profile_path)}</strong></div>` : ''}
+    ${(node.created_at_ext || node.updated_at_ext || node.closed_at_ext) ? `<div class="muted" style="font-size:0.76rem; margin-bottom:6px;">🕒 Cycle de vie : ${node.created_at_ext ? 'Créé ' + esc(node.created_at_ext.slice(0, 10)) : ''} ${node.updated_at_ext ? '· MAJ ' + esc(node.updated_at_ext.slice(0, 10)) : ''} ${node.closed_at_ext ? '· Clos ' + esc(node.closed_at_ext.slice(0, 10)) : ''}</div>` : ''}
     <div class="muted" style="font-size:0.78rem; margin-bottom:10px;">Observé : ${esc(node.observed_at || node.created_at)} · Relations : ${rels.length}</div>
     <div class="row">
       <button class="sm" onclick="pivotTarget(_actionStore.get('${pk}'))">🎯 Pivoter</button>
@@ -2591,6 +2864,60 @@ function focusGraphNode(id) {
 // ==============================================================================
 // Symbiose inter-onglets, Boîte à outils directe, Audit HMAC en lot & MCP
 // ==============================================================================
+async function runQuickDeepEnrich(btn) {
+  const query = (document.getElementById('tool-deep-input').value || '').trim();
+  const source = document.getElementById('tool-deep-src') ? document.getElementById('tool-deep-src').value : 'all';
+  if (!query) { toast('Saisissez un pseudo, e-mail, domaine ou URL.'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Enrichissement...'; }
+  try {
+    const invId = (_activeInv && _activeInv.id) ? _activeInv.id : 'manual';
+    const res = await api('/api/deep/enrich', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({source, query, inv_id: invId, target: query}),
+    });
+    if (res.ok) {
+      toast(res.async ? `🌊 ${res.message}` : `🌊 Deep Web (${source}) : +${res.findings_added || 0} artefact(s) injecté(s)`);
+      refreshActiveViews();
+    } else {
+      toast('❌ ' + (res.error || 'Échec Deep Web'));
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Enrichir'; }
+  }
+}
+
+async function runQuickDarkweb(btn) {
+  const val = (document.getElementById('tool-dw-input').value || '').trim();
+  const optIn = !!(document.getElementById('tool-dw-optin') && document.getElementById('tool-dw-optin').checked);
+  if (!val) { toast('Saisissez un mot-clé (Ahmia) ou une URL .onion v3.'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Tor/Ahmia...'; }
+  try {
+    const invId = (_activeInv && _activeInv.id) ? _activeInv.id : 'darkweb';
+    const isOnion = /\.onion(\/|$)/i.test(val);
+    const payload = isOnion
+      ? {onion_url: val, allow_onion_fetch: optIn, inv_id: invId, target: val}
+      : {query: val, inv_id: invId, target: val};
+    const res = await api('/api/darkweb/search', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      if (res.mode === 'active_tor') {
+        toast(`🧅 Page .onion scellée HMAC (+${res.findings_added || 0} découverte)`);
+      } else {
+        toast(`🧅 Ahmia passif : ${(res.results || []).length} mention(s) .onion v3 (+${res.findings_added || 0} en coffre)`);
+      }
+      refreshActiveViews();
+    } else {
+      toast('⚠️ ' + (res.error || 'Recherche Dark Web bloquée'));
+    }
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Explorer'; }
+  }
+}
+
 function refreshActiveViews() {
   refreshHealth();
   if (document.getElementById('tab-vault').classList.contains('active')) loadVault();

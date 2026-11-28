@@ -133,6 +133,28 @@ MCP_TOOLS = [
             },
         },
     },
+    {
+        "name": "osint_parse_entropy",
+        "description": "Compile une saisie libre (compacte ou paragraphe multi-lignes) via le Compilateur d'Entropie : stratifie les indices (Unique, Rare, Commun, Caractéristique), calcule la résolvabilité R_Q et retourne le plan d'exécution asymétrique.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Requête brute ou paragraphe multi-lignes à analyser."},
+                "preset": {"type": "string", "description": "Preset de dorks optionnel (general, social, docs, leaks, all_dorks).", "default": "general"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "osint_get_portrait",
+        "description": "Retourne la Fiche Portrait Auto-Assemblée d'une investigation (sous-profil dominant et % de chance, clés uniques validées, répartition % par sphère d'art, bornes temporelles, lieux et conflits).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "inv_id": {"type": "string", "description": "Identifiant d'investigation (vide = dernière investigation).", "default": ""},
+            },
+        },
+    },
 ]
 
 
