@@ -413,6 +413,50 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     }
 
 
+def run_delta_searxng(base_target, append_tokens, full_target, preset="general", categories="general"):
+    """
+    Spec 06 (cahier UX §6.1) — Mode incrémental « Compléter la recherche » :
+    ne génère que les requêtes booléennes impliquant les nouveaux `append_tokens`
+    combinés au noyau (`core_entity`), en s'appuyant sur le cache persistant
+    `external_call_cache` (via `searxng_search`) pour un zéro doublon réseau.
+    """
+    append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
+    all_queries = build_osint_queries(full_target, preset=preset)
+    norm_tokens = [taxonomy.normalize_text(t) for t in append_tokens]
+    norm_tokens = [t for t in norm_tokens if t]
+    delta_queries = [q for q in all_queries if any(tok in taxonomy.normalize_text(q) for tok in norm_tokens)]
+    if not delta_queries and append_tokens:
+        # Filet de sécurité : requêter explicitement le noyau + le premier nouveau tag
+        spec = taxonomy.parse_target_spec(full_target)
+        core = spec["core_entity"] or base_target
+        core_q = f'"{core}"' if " " in core else core
+        delta_queries = [f"{core_q} {append_tokens[0]}"]
+    seen_urls = set()
+    merged = []
+    errors = []
+    for q in delta_queries:
+        sr = searxng_search(q, categories=categories)
+        if not sr["ok"]:
+            errors.append(f"{q}: {sr.get('error')}")
+            continue
+        for item in sr["results"]:
+            u = item.get("url", "")
+            if u and u in seen_urls:
+                continue
+            if u:
+                seen_urls.add(u)
+            merged.append(item)
+    return {
+        "ok": len(errors) < max(1, len(delta_queries)),
+        "queries": delta_queries,
+        "delta": True,
+        "count": len(merged),
+        "results": merged,
+        "entities": extract_entities(merged),
+        "errors": errors,
+    }
+
+
 def _clean_sf_error(raw_text):
     if not raw_text:
         return "Erreur SpiderFoot inconnue."
@@ -1399,6 +1443,14 @@ def extract_pivot_candidates(nodes, inv_target, already_pivoted, min_confidence=
         ent_norm = taxonomy.normalize_text(f"{dedup_prefix}{ent}")
         if not ent_norm or ent_norm in skip_norms or taxonomy.normalize_text(ent) in skip_norms:
             return
+        # Anti-faux-positifs (enquête d'identité à noyau multi-mots) : jamais de pivot sur un
+        # seul token du nom (« guillaume » ou « anguenot » seuls) — il faut le nom complet
+        # (tous les tokens du noyau) ou une entité technique unique (e-mail, @handle, domaine perso).
+        if is_identity_inv and len(core_tokens) >= 2:
+            if ent_norm in core_tokens:
+                return
+            if ptype == "person" and not all(tok in ent_norm for tok in core_tokens):
+                return
         fam = str(node.get("family") or "family:ecosystem")
         if fam == "family:noise":
             return
@@ -1694,31 +1746,73 @@ def perform_investigation(
     categories="general",
     sf_usecase="passive",
     autopivot_depth=2,
+    inv_id=None,
+    append_tokens=None,
 ):
-    """Orchestre une investigation complète (SearXNG + Web-Check + SOCMINT + GitHub API + Forensics + SpiderFoot + Archives)."""
+    """Orchestre une investigation complète (SearXNG + Web-Check + SOCMINT + GitHub API + Forensics + SpiderFoot + Archives).
+
+    Spec 06 (cahier UX §6.1) — Mode incrémental : si `inv_id` désigne un dossier existant de
+    `investigations.json` et `append_tokens` une liste de nouveaux tags, le dossier est
+    réutilisé (aucun nouveau dossier créé), seules les requêtes delta inédites sont lancées
+    (cache `external_call_cache` anti-doublon), les nouvelles entrées sont marquées
+    `qual:delta_new` et la reclassification met à jour S_graph / S_corr (corroboration).
+    """
     target = str(target or "").strip()
     if not target:
         return {"ok": False, "error": "Veuillez saisir une cible."}
+    append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
+    existing_inv = None
+    incremental = False
+    if inv_id:
+        for it in load_investigations():
+            if isinstance(it, dict) and it.get("id") == str(inv_id):
+                existing_inv = it
+                break
+    if existing_inv:
+        incremental = True
+        inv_id = existing_inv["id"]
+        base_target = str(existing_inv.get("target") or target).strip() or target
+        if append_tokens:
+            target = f"{base_target} {' '.join(append_tokens)}".strip()
+        name = str(name or "").strip() or str(existing_inv.get("name") or f"OSINT - {base_target}")
     name = str(name or "").strip() or f"OSINT - {target}"
     target_spec = taxonomy.parse_target_spec(target)
     ttype = target_spec["kind"]
     sf_target = target_spec["sf_target"] or target
     q_summary = ", ".join(f"{q['type']}:{q['value']}" for q in target_spec["qualifiers"][:5])
-    log_activity(
-        "investigate",
-        f"Nouvelle investigation '{target_spec['core_entity']}' ({ttype}"
-        + (f" · précisions: {q_summary}" if q_summary else "")
-        + f", dork={preset}, sf={sf_usecase})",
-    )
+    if incremental:
+        log_activity(
+            "investigate",
+            f"Complément incrémental du dossier '{existing_inv.get('target')}' (inv {inv_id}) : +{len(append_tokens)} tag(s)"
+            + (f" ({', '.join(append_tokens[:5])})" if append_tokens else ""),
+        )
+    else:
+        log_activity(
+            "investigate",
+            f"Nouvelle investigation '{target_spec['core_entity']}' ({ttype}"
+            + (f" · précisions: {q_summary}" if q_summary else "")
+            + f", dork={preset}, sf={sf_usecase})",
+        )
 
     health = get_global_health()
     vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
 
-    searx_res = run_unified_searxng(target, preset=preset, categories=categories) if run_searx else None
+    if run_searx:
+        if incremental and append_tokens:
+            searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories)
+        else:
+            searx_res = run_unified_searxng(target, preset=preset, categories=categories)
+    else:
+        searx_res = None
     sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
 
-    inv_id = uuid.uuid4().hex[:12]
+    if not incremental:
+        inv_id = uuid.uuid4().hex[:12]
+    elif append_tokens:
+        # Faire évoluer la cible racine du dossier pour intégrer les nouveaux tags comme qualificateurs
+        vault.extend_investigation_root_target(inv_id, target)
     classified_results = []
+    stored_new = 0
     if searx_res and searx_res.get("results"):
         to_store = []
         for r in searx_res["results"][:150]:
@@ -1738,8 +1832,10 @@ def perform_investigation(
             r_copy["anchor_score"] = cl["anchor_score"]
             r_copy["confidence"] = cl["anchor_score"]
             r_copy["matched_qualifiers"] = cl["matched_qualifiers"]
+            if incremental:
+                r_copy["delta_new"] = True
             classified_results.append(r_copy)
-            to_store.append({
+            item_to_store = {
                 "source": "searxng",
                 "title": r.get("title", ""),
                 "value": r.get("url", ""),
@@ -1747,16 +1843,22 @@ def perform_investigation(
                 "snippet": r.get("content", ""),
                 "engine": r.get("engine") or ", ".join(r.get("engines") or []),
                 "observed_at": r.get("publishedDate") or "",
-            })
+            }
+            if incremental:
+                item_to_store["tags"] = ["qual:delta_new"]
+            to_store.append(item_to_store)
         # Classement immédiat du plus probablement pertinent au moins pertinent
         classified_results.sort(
             key=lambda x: (-float(x.get("anchor_score") or 0.0), -len(x.get("matched_qualifiers") or ()))
         )
-        vault.store_findings(inv_id, target, to_store)
+        stored_new = vault.store_findings(inv_id, target, to_store)
         if auto_archive:
-            vault.archive_batch_async(classified_results[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+            # Anti-gaspillage d'archives scellées : seules les cibles directes (S_anchor >= 0.85) sont archivées
+            high_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.85]
+            vault.archive_batch_async(high_signal[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
         if auto_forensics:
-            run_auto_forensics_async(classified_results, inv_id=inv_id, target=target)
+            docs_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.70]
+            run_auto_forensics_async(docs_signal or classified_results, inv_id=inv_id, target=target)
 
     # Audit Web-Check passif automatique si la cible (ou un domaine extrait) est un domaine
     if ttype == "domain":
@@ -1786,34 +1888,70 @@ def perform_investigation(
     run_github_enrichment_async(target_spec["core_entity"], inv_id)
     run_deep_sources_async(target_spec, inv_id, classified_results)
 
-    inv = {
-        "id": inv_id,
-        "name": name,
-        "target": target,
-        "target_type": ttype,
-        "target_parsed": {
+    if incremental and existing_inv is not None:
+        # Mode incrémental : on réutilise le dossier existant (fusion, pas de nouveau dossier)
+        inv = existing_inv
+        inv["name"] = name
+        inv["target"] = target
+        inv["target_parsed"] = {
             "core_entity": target_spec["core_entity"],
             "sf_target": sf_target,
             "kind": ttype,
             "qualifiers": target_spec["qualifiers"],
-        },
-        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "vpn_ip": vpn_ip,
-        "dork_preset": preset,
-        "sf_usecase": sf_usecase if run_sf else None,
-        "spiderfoot_scan_id": sf_res.get("scan_id") if (sf_res and sf_res.get("ok")) else None,
-        "searxng_queries": searx_res.get("queries", []) if searx_res else [],
-        "searxng_count": searx_res.get("count", 0) if searx_res else 0,
-        "searxng_results": classified_results,
-        "entities": searx_res.get("entities", {}) if searx_res else {},
-        "notes": "",
-    }
+        }
+        inv["searxng_queries"] = sorted(set((inv.get("searxng_queries") or []) + (searx_res.get("queries", []) if searx_res else [])))
+        inv["searxng_count"] = (inv.get("searxng_count") or 0) + (searx_res.get("count", 0) if searx_res else 0)
+        inv["searxng_results"] = (inv.get("searxng_results") or []) + classified_results
+        inv["entities"] = searx_res.get("entities", inv.get("entities") or {}) if searx_res else inv.get("entities", {})
+        inv.setdefault("appended_tokens", [])
+        for tok in append_tokens:
+            if tok not in inv["appended_tokens"]:
+                inv["appended_tokens"].append(tok)
+        items = load_investigations()
+        items = [inv if (isinstance(it, dict) and it.get("id") == inv_id) else it for it in items]
+        save_investigations(items[:100])
+    else:
+        inv = {
+            "id": inv_id,
+            "name": name,
+            "target": target,
+            "target_type": ttype,
+            "target_parsed": {
+                "core_entity": target_spec["core_entity"],
+                "sf_target": sf_target,
+                "kind": ttype,
+                "qualifiers": target_spec["qualifiers"],
+            },
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "vpn_ip": vpn_ip,
+            "dork_preset": preset,
+            "sf_usecase": sf_usecase if run_sf else None,
+            "spiderfoot_scan_id": sf_res.get("scan_id") if (sf_res and sf_res.get("ok")) else None,
+            "searxng_queries": searx_res.get("queries", []) if searx_res else [],
+            "searxng_count": searx_res.get("count", 0) if searx_res else 0,
+            "searxng_results": classified_results,
+            "entities": searx_res.get("entities", {}) if searx_res else {},
+            "notes": "",
+        }
 
-    items = load_investigations()
-    items.insert(0, inv)
-    save_investigations(items[:100])
+        items = load_investigations()
+        items.insert(0, inv)
+        save_investigations(items[:100])
 
-    tree_res = vault.get_vault_tree(inv_id=inv_id) if classified_results else {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
+    delta_info = None
+    if incremental:
+        # Re-scoring complet du dossier existant (S_graph, S_corr, familles, clusters) avec les nouveaux tags
+        reclass = vault.reclassify_investigation(inv_id=inv_id)
+        delta_info = {
+            "inv_id": inv_id,
+            "append_tokens": append_tokens,
+            "new_findings": stored_new,
+            "queries": searx_res.get("queries", []) if searx_res else [],
+            "reclassified": reclass.get("reclassified", 0),
+        }
+        log_activity("taxonomy", f"Reclassification post-delta ({reclass.get('reclassified', 0)} découvertes) sur inv {inv_id}")
+
+    tree_res = vault.get_vault_tree(inv_id=inv_id) if (classified_results or incremental) else {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
 
     # Lancement automatique de l'Auto-Pivot récursif multi-niveaux si configuré (> 0)
     ap_depth = max(0, min(5, int(autopivot_depth or 0)))
@@ -1831,6 +1969,8 @@ def perform_investigation(
         "tree": tree_res,
         "autopivot": ap_res,
         "auto_archiving": bool(auto_archive and classified_results),
+        "delta": delta_info,
+        "incremental": incremental,
     }
 
 
@@ -2440,17 +2580,23 @@ class HubHandler(BaseHTTPRequestHandler):
             if not target:
                 self._send_json({"ok": False, "error": "Veuillez saisir une cible."}, status=400)
                 return
+            inv_id_req = str(body.get("inv_id", "")).strip()
+            append_tokens = body.get("append_tokens")
+            if not isinstance(append_tokens, list):
+                append_tokens = [str(append_tokens)] if append_tokens else []
             res = perform_investigation(
                 target=target,
                 name=str(body.get("name", "")).strip(),
                 run_searx=bool(body.get("run_searxng", True)),
-                run_sf=bool(body.get("run_spiderfoot", True)),
+                run_sf=bool(body.get("run_spiderfoot", not bool(inv_id_req and append_tokens))),
                 auto_archive=bool(body.get("auto_archive", True)),
                 auto_forensics=bool(body.get("auto_forensics", True)),
                 preset=str(body.get("dork_preset", "general")),
                 categories=str(body.get("categories", "general")),
                 sf_usecase=str(body.get("sf_usecase", "passive")),
-                autopivot_depth=int(body.get("autopivot_depth", 2) if body.get("autopivot_depth") is not None else 2),
+                autopivot_depth=int(body.get("autopivot_depth", 0) if body.get("autopivot_depth") is not None else (2 if not inv_id_req else 0)),
+                inv_id=inv_id_req or None,
+                append_tokens=append_tokens,
             )
             self._send_json(res)
             return

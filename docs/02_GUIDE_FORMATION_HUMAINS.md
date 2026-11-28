@@ -44,6 +44,17 @@ Dans l'onglet **🎯 Recherche & Investigation**, le champ **Omni-Input** auto-e
 
 ---
 
+## 2bis. Flux central « Twitter-like » (vue par défaut, boucle Tag-Driven)
+
+La page d'accueil est désormais un **flux à 3 colonnes** (rail de navigation + fil central + panneau Portrait/OpSec), inspiré de Twitter/X :
+
+- **Barre `Token-Chip` sticky** : chaque fragment saisi est converti en pilule colorée par entropie (🔑 unique, 💎 rare, 🏷️ commun, 🧩 caractéristique). Un clic sur une pilule cycle son opérateur (**🔒 noyau (+) → ~ contexte (OR) → − exclu**), `×` la retire. Boutons : **➕ Compléter la recherche** (mode incrémental : conserve le dossier `inv_id`, n'envoie que les requêtes delta des nouveaux tags, marque `qual:delta_new` et re-score la corroboration), **🔀 Pivoter**, **🆕 Nouveau dossier**. Sous la barre, les connecteurs recommandés par `execution_plan` sont des mini-toggles 1 clic (+ sélecteur Auto-Pivot).
+- **Cartes « tweet-like »** : chaque source affiche titre/lien, extrait, jauge de confiance 🎯, et des **micro-tags cliquables** (`display_chips` générés côté serveur : 📅 dates, 📍 lieux, 💼 métiers, @pseudos, 🆔 UID, 🌐 domaines, 🎨 art, 🛡️ scellé HMAC). Cliquer sur un tag l'ajoute à la barre (avec option *auto-complétion au clic*) ; le bouton *Compléter* pulse alors pour lancer la vague en une fois.
+- **Bannière « ↑ N nouvelles sources »** lors des enrichissements arrière-plan (Auto-Pivot, archives) : le flux ne saute jamais, cliquez pour intégrer avec un liseré temporaire. Badges **✨ Nouveau** et **✓ Corroboré (+N %)** sur les cartes delta.
+- **Tiroir d'inspection** (Entrée) : lecture hors-ligne, Web-Check, Forensics, graphe sans quitter le flux. **Raccourcis** : `/` focus barre, `J`/`K` navigation carte, `Entrée` inspecter, `A` archiver, `Échap` fermer.
+- **Responsive** : 3 colonnes ≥ 1280 px, rail icônes 72 px en 768–1279 px, bottom bar 56 px + header auto-rétractable en < 768 px. **3 thèmes** : 🌑 Lights Out, 🌗 Dim (défaut), ☀️ Clair (persistés en `localStorage`).
+- **Anti-faux-positifs nominatifs** : variantes d'ordre du nom (Nom Prénom ↔ Prénom Nom), un match en *snippet seul* reste sous le seuil `family:direct` (0.85), aucun pivot automatique sur un seul token du nom, et l'auto-archivage ne scelle que les cibles directes (`S_anchor ≥ 0.85`).
+
 ## 3. Explorer les résultats : Fiche Portrait, Profils Probabilistes & Pivot 6 Axes
 
 Disponible à la fois dans **🎯 Recherche & Investigation** et dans **📚 Coffre Classé & Archives Hors-Ligne** :

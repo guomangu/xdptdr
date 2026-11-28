@@ -5,14 +5,34 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OSINT Command Center — Hub Central (8090)</title>
 <style>
-  :root {
-    --bg: #0b1120; --surface: #111a2e; --card: #16213a; --border: #263554;
-    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --accent2: #818cf8;
-    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  /* Thèmes natifs (Spec 06 §5) : Dim par défaut, Lights Out OLED, Clair */
+  :root, html[data-theme="dim"] {
+    --bg: #15202b; --surface: #1e2732; --card: #1e2732; --deep: #0e1419;
+    --border: #2f3336; --text: #e7e9ea; --muted: #71767b;
+    --accent: #1d9bf0; --accent2: #1d9bf0; --ok: #00ba7c; --warn: #ffad1f; --err: #f4212e;
+    --on-accent: #ffffff; --topbar-bg: rgba(21, 32, 43, 0.82);
   }
+  html[data-theme="lights-out"] {
+    --bg: #000000; --surface: #000000; --card: #000000; --deep: #000000;
+    --border: #2f3336; --text: #e7e9ea; --muted: #71767b;
+    --accent: #1d9bf0; --accent2: #1d9bf0; --ok: #00ba7c; --warn: #ffad1f; --err: #f4212e;
+    --on-accent: #ffffff; --topbar-bg: rgba(0, 0, 0, 0.82);
+  }
+  html[data-theme="light"] {
+    --bg: #ffffff; --surface: #f7f9fa; --card: #ffffff; --deep: #f7f9fa;
+    --border: #eff3f4; --text: #0f1419; --muted: #536471;
+    --accent: #1d9bf0; --accent2: #1d9bf0; --ok: #00ba7c; --warn: #b07d02; --err: #f4212e;
+    --on-accent: #ffffff; --topbar-bg: rgba(255, 255, 255, 0.85);
+  }
+  html[data-theme="light"] .tree-tag-mini { background: rgba(129,140,248,0.14); color: #4338ca; border-color: rgba(99,102,241,0.4); }
+  html[data-theme="light"] .tax-pill.active { background: rgba(29,155,240,0.14); }
+  html[data-theme="light"] .axis-seg button.active { background: rgba(29,155,240,0.12); }
+  html[data-theme="light"] .view-toggle button.active { color: #ffffff; }
+  html[data-theme="light"] .tree-node.family-homonym { background: rgba(255,173,31,0.07); }
+  html[data-theme="light"] .tree-node.family-noise { background: rgba(83,100,113,0.06); }
   * { box-sizing: border-box; }
   body {
-    margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif;
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     background: var(--bg); color: var(--text); line-height: 1.45;
   }
   a { color: var(--accent); text-decoration: none; }
@@ -21,7 +41,7 @@
   /* Topbar */
   .topbar {
     position: sticky; top: 0; z-index: 20;
-    background: rgba(11, 17, 32, 0.94); backdrop-filter: blur(8px);
+    background: var(--topbar-bg); backdrop-filter: blur(8px);
     border-bottom: 1px solid var(--border);
     padding: 12px 22px; display: flex; flex-wrap: wrap;
     align-items: center; justify-content: space-between; gap: 12px;
@@ -71,7 +91,7 @@
   /* Forms & Buttons */
   .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
   input[type=text], select, textarea {
-    background: #0b1220; border: 1px solid var(--border); color: var(--text);
+    background: var(--deep); border: 1px solid var(--border); color: var(--text);
     padding: 9px 12px; border-radius: 8px; font-size: 0.9rem; font-family: inherit;
   }
   input[type=text]:focus, select:focus, textarea:focus {
@@ -81,7 +101,7 @@
   label.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 0.86rem; color: var(--text); cursor: pointer; }
   button {
     background: linear-gradient(135deg, var(--accent), var(--accent2));
-    color: #0b1120; border: none; padding: 9px 15px; border-radius: 8px;
+    color: var(--on-accent); border: none; padding: 9px 15px; border-radius: 8px;
     font-weight: 700; font-size: 0.86rem; cursor: pointer; transition: opacity 0.15s;
   }
   button:hover { opacity: 0.9; }
@@ -103,14 +123,14 @@
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .chip {
     display: inline-flex; align-items: center; gap: 6px;
-    background: #0b1220; border: 1px solid var(--border); border-radius: 6px;
+    background: var(--deep); border: 1px solid var(--border); border-radius: 6px;
     padding: 4px 8px; font-size: 0.79rem; font-family: monospace;
   }
   .chip button { padding: 2px 6px; font-size: 0.72rem; }
 
   .result-item {
     padding: 12px; border: 1px solid var(--border); border-radius: 8px;
-    background: #0e1629; margin-bottom: 10px;
+    background: var(--deep); margin-bottom: 10px;
   }
   .result-item .title { font-weight: 600; font-size: 0.94rem; }
   .result-item .url { font-size: 0.78rem; color: var(--ok); word-break: break-all; margin: 2px 0 6px; }
@@ -121,7 +141,7 @@
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
   th { color: var(--muted); font-weight: 600; font-size: 0.78rem; text-transform: uppercase; }
   pre {
-    background: #0b1220; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--deep); border: 1px solid var(--border); border-radius: 8px;
     padding: 12px; overflow-x: auto; font-size: 0.8rem; max-height: 340px;
     white-space: pre-wrap; word-break: break-word;
   }
@@ -141,7 +161,7 @@
   }
   .corr-item:first-child { border-top: none; }
   .graph-wrap {
-    position: relative; background: #070d1a; border: 1px solid var(--border);
+    position: relative; background: var(--deep); border: 1px solid var(--border);
     border-radius: 10px; overflow: hidden; height: 500px;
   }
   #graph-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
@@ -151,7 +171,7 @@
     border-top: 1px solid var(--border); margin-top: 12px;
   }
   .tl-item {
-    min-width: 190px; max-width: 230px; background: #0e1629; border: 1px solid var(--border);
+    min-width: 190px; max-width: 230px; background: var(--deep); border: 1px solid var(--border);
     border-radius: 8px; padding: 8px 10px; font-size: 0.78rem; cursor: pointer; flex-shrink: 0;
   }
   .tl-item:hover { border-color: var(--accent); }
@@ -165,16 +185,16 @@
     padding: 20px; width: 100%; max-width: 640px; max-height: 86vh; overflow-y: auto;
   }
   .modal-box input[type=password], .modal-box input[type=text] {
-    width: 100%; background: #0b1220; border: 1px solid var(--border); color: var(--text);
+    width: 100%; background: var(--deep); border: 1px solid var(--border); color: var(--text);
     padding: 8px 10px; border-radius: 8px; font-size: 0.86rem; margin-top: 4px;
   }
 
   /* Arbre Récursif Multi-Paliers & Taxonomie Bi-Axiale */
-  .view-toggle { display: inline-flex; background: #0b1220; border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .view-toggle { display: inline-flex; background: var(--deep); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
   .view-toggle button { background: transparent; color: var(--muted); padding: 4px 10px; font-size: 0.78rem; border-radius: 6px; font-weight: 600; }
-  .view-toggle button.active { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #0b1120; font-weight: 700; }
+  .view-toggle button.active { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: var(--on-accent); font-weight: 700; }
 
-  .tax-bar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; padding: 10px 12px; background: #0b1220; border: 1px solid var(--border); border-radius: 10px; }
+  .tax-bar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; padding: 10px 12px; background: var(--deep); border: 1px solid var(--border); border-radius: 10px; }
   .tax-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .tax-row-label { font-size: 0.74rem; color: var(--muted); font-weight: 700; text-transform: uppercase; min-width: 72px; }
   .tax-pill {
@@ -187,14 +207,14 @@
   .tax-pill .cnt { opacity: 0.75; font-family: monospace; font-size: 0.72rem; }
 
   .signal-bar-wrap { margin-bottom: 12px; }
-  .signal-bar { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: #0b1220; border: 1px solid var(--border); }
+  .signal-bar { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: var(--deep); border: 1px solid var(--border); }
   .signal-seg-direct { background: #22c55e; }
   .signal-seg-eco { background: #38bdf8; }
   .signal-seg-hom { background: #f59e0b; }
   .signal-seg-noise { background: #64748b; }
   .signal-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 0.76rem; color: var(--muted); align-items: center; justify-content: space-between; }
 
-  .tree-node { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px; background: #0d1527; overflow: hidden; }
+  .tree-node { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--deep); overflow: hidden; }
   .tree-node.family-direct { border-left: 3px solid var(--ok); }
   .tree-node.family-ecosystem { border-left: 3px solid var(--accent); }
   .tree-node.family-homonym { border-left: 3px solid var(--warn); background: rgba(245, 158, 11, 0.04); }
@@ -211,7 +231,7 @@
   .tree-node.open > .tree-hdr .tree-caret { transform: rotate(90deg); }
   .tree-lvl {
     font-family: monospace; font-size: 0.7rem; font-weight: 700; padding: 1px 6px;
-    border-radius: 5px; background: #1e293b; color: var(--accent); border: 1px solid var(--border);
+    border-radius: 5px; background: var(--deep); color: var(--accent); border: 1px solid var(--border);
   }
   .tree-label { font-weight: 600; font-size: 0.89rem; color: var(--text); word-break: break-word; }
   .tree-compact-hint { font-size: 0.79rem; color: var(--muted); font-style: italic; }
@@ -228,7 +248,7 @@
 
   .axis-seg {
     display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px;
-    background: #0b1220; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--deep); border: 1px solid var(--border); border-radius: 10px;
   }
   .axis-seg button {
     background: transparent; color: var(--muted); border: 1px solid transparent;
@@ -243,27 +263,251 @@
   .chance-meter {
     display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px;
     border-radius: 999px; font-size: 0.74rem; font-weight: 700;
-    background: rgba(15,23,42,0.8); border: 1px solid var(--border);
+    background: var(--deep); border: 1px solid var(--border);
   }
-  .chance-track { width: 42px; height: 5px; border-radius: 999px; background: #1e293b; overflow: hidden; display: inline-block; }
+  .chance-track { width: 42px; height: 5px; border-radius: 999px; background: var(--deep); overflow: hidden; display: inline-block; }
   .chance-fill { height: 100%; border-radius: 999px; display: block; }
 
   .portrait-card {
-    background: linear-gradient(135deg, rgba(15,23,42,0.96), rgba(14,22,41,0.92));
+    background: var(--card);
     border: 1px solid rgba(56,189,248,0.45); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
   }
   .portrait-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 10px; }
-  .portrait-box { background: rgba(11,18,32,0.75); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+  .portrait-box { background: var(--deep); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
   .art-bar-row { display: flex; align-items: center; gap: 8px; margin-top: 5px; font-size: 0.76rem; }
-  .art-bar-track { flex: 1; height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; }
+  .art-bar-track { flex: 1; height: 6px; background: var(--deep); border-radius: 999px; overflow: hidden; }
   .art-bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #a78bfa); border-radius: 999px; }
 
   .omni-hints { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; font-size: 0.75rem; align-items: center; }
   .omni-hint-chip {
-    background: rgba(30,41,59,0.7); border: 1px solid var(--border); color: var(--muted);
+    background: var(--deep); border: 1px solid var(--border); color: var(--muted);
     padding: 2px 8px; border-radius: 999px; cursor: pointer; transition: 0.12s;
   }
   .omni-hint-chip:hover { border-color: var(--accent); color: var(--text); }
+
+  /* ==================== Spec 06 — Coque « Twitter-like » 3 colonnes & Flux Tag-Driven ==================== */
+  .app-shell {
+    display: grid; grid-template-columns: 240px minmax(0, 1fr) 340px;
+    gap: 0; max-width: 1380px; margin: 0 auto; align-items: start;
+  }
+  body:not(.view-flux) .main-col { grid-column: 2 / 4; }
+  body:not(.view-flux) .rail-right { display: none; }
+  .main-col { min-width: 0; padding: 0 0 90px; }
+  .main-col .tab-panel { padding: 16px 18px 40px; max-width: 980px; margin: 0 auto; width: 100%; }
+  body.view-flux .main-col .tab-panel { max-width: 720px; }
+
+  .rail-left {
+    position: sticky; top: 57px; align-self: start; height: calc(100vh - 57px);
+    overflow-y: auto; padding: 14px 10px; border-right: 1px solid var(--border);
+  }
+  .rail-nav { display: flex; flex-direction: column; gap: 2px; }
+  .rail-btn {
+    display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
+    background: transparent; color: var(--text); font-weight: 600; font-size: 0.95rem;
+    padding: 10px 14px; border-radius: 999px; border: none; cursor: pointer; transition: background 0.15s;
+  }
+  .rail-btn:hover { background: rgba(127, 127, 127, 0.12); }
+  .rail-btn.active { color: var(--accent); font-weight: 700; }
+  .rail-btn .ric { font-size: 1.15rem; width: 26px; text-align: center; flex-shrink: 0; }
+  .rail-section { margin-top: 18px; padding: 0 8px; }
+  .rail-section h4 { margin: 0 0 8px; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .rail-dossier-btn {
+    display: block; width: 100%; text-align: left; background: transparent; border: 1px solid transparent;
+    color: var(--text); border-radius: 10px; padding: 7px 10px; font-size: 0.8rem; cursor: pointer;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .rail-dossier-btn:hover { background: rgba(127,127,127,0.1); border-color: var(--border); }
+  .rail-dossier-btn.active { border-color: var(--accent); color: var(--accent); }
+  .theme-switch { display: flex; gap: 6px; }
+  .theme-switch button { padding: 5px 10px; font-size: 0.76rem; border-radius: 999px; }
+  .theme-switch button.active { outline: 2px solid var(--accent); }
+
+  .rail-right {
+    position: sticky; top: 57px; align-self: start; height: calc(100vh - 57px);
+    overflow-y: auto; padding: 14px 12px; border-left: 1px solid var(--border);
+  }
+  .rail-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  .rail-card h4 { margin: 0 0 8px; font-size: 0.82rem; font-weight: 700; }
+  .rail-card .portrait-card { background: transparent; border: none; padding: 0; margin: 0; }
+  .rail-card .portrait-grid { grid-template-columns: 1fr; }
+
+  /* Barre Token-Chip sticky */
+  .flux-header {
+    position: sticky; top: 57px; z-index: 15;
+    background: var(--topbar-bg); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border); padding: 10px 14px;
+    transition: transform 0.18s ease;
+  }
+  .flux-header.hidden { transform: translateY(-110%); }
+  .tokenbar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .tokenbar-icon { color: var(--accent); font-weight: 800; font-size: 1.05rem; }
+  .token-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip-token {
+    display: inline-flex; align-items: center; gap: 5px; border-radius: 999px;
+    padding: 3px 10px; font-size: 0.8rem; font-weight: 600; cursor: pointer;
+    border: 1px solid var(--border); background: var(--deep); color: var(--text);
+    font-variant-numeric: tabular-nums; transition: 0.12s; user-select: none;
+  }
+  .chip-token:hover { border-color: var(--accent); }
+  .chip-token .mode-ic { font-size: 0.72rem; opacity: 0.9; }
+  .chip-token .tok-x { opacity: 0.55; font-weight: 700; }
+  .chip-token.tier-unique { border-color: rgba(245,158,11,0.55); background: rgba(245,158,11,0.14); }
+  .chip-token.tier-rare { border-color: rgba(167,139,250,0.55); background: rgba(167,139,250,0.13); }
+  .chip-token.tier-common { border-color: rgba(100,116,139,0.6); background: rgba(100,116,139,0.16); }
+  .chip-token.tier-characteristic, .chip-token.tier-era { border-color: rgba(45,212,191,0.5); background: rgba(45,212,191,0.10); }
+  .chip-token.mode-exclude { border-color: rgba(244,33,46,0.6); background: rgba(244,33,46,0.12); text-decoration: line-through; }
+  .chip-token.pulse { animation: chipPulse 0.9s ease infinite; }
+  @keyframes chipPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(29,155,240,0.0);} 50% { box-shadow: 0 0 0 5px rgba(29,155,240,0.25);} }
+  #flux-input {
+    flex: 1; min-width: 180px; background: transparent; border: none; outline: none;
+    color: var(--text); font-size: 0.95rem; padding: 6px 4px; font-family: inherit;
+  }
+  .flux-parse-preview { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 8px; font-size: 0.78rem; }
+  .flux-parse-preview .hint-pill {
+    border: 1px dashed var(--border); border-radius: 999px; padding: 2px 9px; cursor: pointer;
+    background: transparent; color: var(--muted); font-size: 0.76rem; font-weight: 600;
+  }
+  .flux-parse-preview .hint-pill:hover { border-color: var(--accent); color: var(--accent); }
+  .tokenbar-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 9px; }
+  .tokenbar-actions button { border-radius: 999px; padding: 7px 16px; }
+  .tokenbar-actions button.sec { border-radius: 999px; }
+  .engine-toggles { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .engine-toggles label {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 0.74rem; font-weight: 600;
+    border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; cursor: pointer; color: var(--muted);
+    background: var(--deep);
+  }
+  .engine-toggles label.on { color: var(--accent); border-color: var(--accent); }
+  .engine-toggles select { font-size: 0.74rem; padding: 3px 6px; border-radius: 999px; }
+
+  .new-banner {
+    position: sticky; top: 158px; z-index: 14; margin: 10px 14px 0; text-align: center;
+    background: var(--accent); color: #ffffff; font-weight: 700; font-size: 0.84rem;
+    border-radius: 999px; padding: 8px 16px; cursor: pointer; width: fit-content;
+    margin-left: auto; margin-right: auto; box-shadow: 0 4px 18px rgba(29,155,240,0.35);
+  }
+  .feed { padding: 6px 0 30px; }
+  .src-card {
+    border-bottom: 1px solid var(--border); padding: 12px 16px 10px;
+    transition: background 0.12s; position: relative;
+  }
+  .src-card:hover { background: rgba(127,127,127,0.06); }
+  .src-card.kbd-focus { outline: 2px solid var(--accent); outline-offset: -2px; background: rgba(29,155,240,0.07); }
+  .src-card.flash { animation: cardFlash 1.6s ease; }
+  @keyframes cardFlash { 0% { background: rgba(29,155,240,0.28);} 100% { background: transparent; } }
+  .src-head { display: flex; align-items: flex-start; gap: 10px; }
+  .src-avatar {
+    width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--deep); border: 1px solid var(--border); font-size: 1.05rem;
+  }
+  .src-main { flex: 1; min-width: 0; }
+  .src-title-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .src-title { font-weight: 700; font-size: 15px; color: var(--text); word-break: break-word; }
+  .src-title a { color: var(--text); }
+  .src-title a:hover { text-decoration: underline; }
+  .src-sub { font-size: 0.78rem; color: var(--muted); word-break: break-all; }
+  .src-sub a { color: var(--muted); }
+  .conf-badge { margin-left: auto; font-weight: 700; font-size: 0.78rem; padding: 2px 9px; border-radius: 999px; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .conf-high { background: rgba(0,186,124,0.16); color: var(--ok); }
+  .conf-mid { background: rgba(255,173,31,0.16); color: var(--warn); }
+  .conf-low { background: rgba(113,118,123,0.2); color: var(--muted); }
+  .src-snippet { font-size: 14px; line-height: 1.45; margin-top: 4px; color: var(--text); overflow-wrap: anywhere; }
+  .micro-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+  .micro-tag {
+    border: 1px solid var(--border); background: var(--deep); color: var(--muted);
+    border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+    font-variant-numeric: tabular-nums; transition: 0.12s;
+  }
+  .micro-tag:hover { border-color: var(--accent); color: var(--accent); }
+  .micro-tag.tier-unique { color: #fbbf24; border-color: rgba(245,158,11,0.4); }
+  .micro-tag.tier-rare { color: #c4b5fd; border-color: rgba(167,139,250,0.4); }
+  .micro-tag.tier-common { color: var(--text); }
+  .micro-tag.tier-characteristic, .micro-tag.tier-era { color: #5eead4; border-color: rgba(45,212,191,0.35); }
+  .delta-badge { display: inline-block; margin-top: 6px; font-size: 0.72rem; font-weight: 700; color: var(--accent); background: rgba(29,155,240,0.12); border-radius: 6px; padding: 2px 8px; }
+  .corr-badge { display: inline-block; margin-top: 6px; font-size: 0.72rem; font-weight: 700; color: var(--ok); background: rgba(0,186,124,0.12); border-radius: 6px; padding: 2px 8px; }
+  .hyp-card { border-style: dashed !important; }
+  .conflict-banner { margin: 8px 14px; padding: 8px 12px; border-radius: 10px; background: rgba(255,173,31,0.12); border: 1px solid rgba(255,173,31,0.5); font-size: 0.8rem; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .src-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+  .src-actions button {
+    background: transparent; color: var(--muted); border: none; padding: 5px 9px;
+    border-radius: 999px; font-weight: 600; font-size: 0.78rem;
+  }
+  .src-actions button:hover { background: rgba(29,155,240,0.12); color: var(--accent); }
+  .noise-accordion { border-top: 1px solid var(--border); margin: 0 0 30px; }
+  .noise-accordion summary {
+    cursor: pointer; padding: 12px 16px; color: var(--muted); font-size: 0.84rem; font-weight: 600; list-style: none;
+  }
+  .noise-accordion summary:hover { color: var(--text); }
+  .skeleton-card { padding: 14px 16px; border-bottom: 1px solid var(--border); }
+  .skeleton {
+    border-radius: 8px; background: linear-gradient(90deg, var(--deep) 25%, var(--border) 37%, var(--deep) 63%);
+    background-size: 400% 100%; animation: shimmer 1.3s infinite;
+  }
+  @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+  .feed-empty { text-align: center; color: var(--muted); padding: 60px 20px; font-size: 0.92rem; }
+  .feed-empty .big { font-size: 2rem; display: block; margin-bottom: 10px; }
+  .kbd-hint { font-size: 0.7rem; color: var(--muted); }
+  kbd {
+    background: var(--deep); border: 1px solid var(--border); border-bottom-width: 2px;
+    border-radius: 5px; padding: 0 5px; font-size: 0.7rem; font-family: inherit;
+  }
+
+  /* Tiroir latéral (lecture hors-ligne / inspection) */
+  .drawer {
+    position: fixed; top: 0; right: -440px; width: 440px; max-width: 94vw; height: 100vh;
+    background: var(--bg); border-left: 1px solid var(--border); z-index: 70;
+    transition: right 0.18s cubic-bezier(0.2, 0, 0, 1); display: flex; flex-direction: column;
+  }
+  .drawer.open { right: 0; box-shadow: -12px 0 40px rgba(0,0,0,0.4); }
+  .drawer-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 12px 16px; border-bottom: 1px solid var(--border); font-weight: 700;
+  }
+  .drawer-body { overflow-y: auto; padding: 14px 16px; flex: 1; font-size: 0.86rem; }
+  .drawer-body pre { max-height: 46vh; }
+
+  /* Bottom bar mobile */
+  .bottom-bar {
+    display: none; position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
+    background: var(--bg); border-top: 1px solid var(--border); height: 56px;
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .bottom-bar button {
+    background: transparent; color: var(--muted); border: none; border-radius: 0;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2px; font-size: 0.66rem; font-weight: 600; min-height: 56px;
+  }
+  .bottom-bar button .ric { font-size: 1.25rem; }
+  .bottom-bar button.active { color: var(--accent); }
+
+  /* Points de rupture stricts (Spec 06 §2.1) */
+  @media (max-width: 1279px) {
+    .app-shell { grid-template-columns: 72px minmax(0, 1fr); }
+    .rail-right { display: none; }
+    .rail-left { padding: 14px 6px; }
+    .rail-btn span.lbl, .rail-section { display: none; }
+    .rail-btn { justify-content: center; padding: 12px 0; }
+    body:not(.view-flux) .main-col { grid-column: 2 / 3; }
+  }
+  @media (max-width: 767px) {
+    .app-shell { grid-template-columns: minmax(0, 1fr); }
+    .rail-left { display: none; }
+    .bottom-bar { display: grid; }
+    .main-col { padding-bottom: 76px; }
+    .main-col .tab-panel { padding: 12px 10px 40px; }
+    .flux-header { top: 58px; }
+    .topbar { padding: 10px 12px; }
+    .topbar .status-bar { display: none; }
+    body.sheet-open .rail-right {
+      display: block; position: fixed; left: 0; right: 0; bottom: 56px; top: auto;
+      height: 62vh; z-index: 45; border-left: none; border-top: 1px solid var(--border);
+      border-radius: 16px 16px 0 0; background: var(--bg);
+    }
+  }
 </style>
 </head>
 <body>
@@ -278,23 +522,71 @@
       <span class="pill"><span class="dot warn"></span> Chargement des services...</span>
     </div>
     <button class="sec sm" onclick="openApiKeysModal()">🔑 Clés API</button>
+    <span class="theme-switch" style="margin-left:4px;">
+      <button class="sec sm" data-theme-btn="lights-out" onclick="setTheme('lights-out')" title="Lights Out (noir OLED)">🌑</button>
+      <button class="sec sm active" data-theme-btn="dim" onclick="setTheme('dim')" title="Dim (défaut)">🌗</button>
+      <button class="sec sm" data-theme-btn="light" onclick="setTheme('light')" title="Clair">☀️</button>
+    </span>
   </div>
 </div>
 
-<div class="nav">
-  <button class="tab-btn active" data-tab="search" onclick="switchTab('search', this)">🎯 Recherche &amp; Investigation</button>
-  <button class="tab-btn" data-tab="vault" onclick="switchTab('vault', this)">📚 Coffre Classé &amp; Archives Hors-Ligne</button>
-  <button class="tab-btn" data-tab="graph" onclick="switchTab('graph', this)">🕸️ Graphe &amp; Timeline</button>
-  <button class="tab-btn" data-tab="spiderfoot" onclick="switchTab('spiderfoot', this)">🕷️ Scans SpiderFoot</button>
-  <button class="tab-btn" data-tab="sentinel" onclick="switchTab('sentinel', this)">🛡️ Sentinel / Auto-VPN</button>
-  <button class="tab-btn" data-tab="dossiers" onclick="switchTab('dossiers', this)">📁 Dossiers &amp; Rapports</button>
-  <button class="tab-btn" data-tab="tools" onclick="switchTab('tools', this)">🧰 Outils Connectés</button>
-</div>
+<div class="app-shell">
+  <aside class="rail-left" id="rail-left">
+    <nav class="rail-nav">
+      <button class="rail-btn active" data-tab="flux" onclick="switchTab('flux', this)"><span class="ric">🏠</span><span class="lbl">Flux</span></button>
+      <button class="rail-btn" data-tab="search" onclick="switchTab('search', this)"><span class="ric">🔍</span><span class="lbl">Recherche</span></button>
+      <button class="rail-btn" data-tab="vault" onclick="switchTab('vault', this)"><span class="ric">📚</span><span class="lbl">Coffre &amp; Archives</span></button>
+      <button class="rail-btn" data-tab="graph" onclick="switchTab('graph', this)"><span class="ric">🕸️</span><span class="lbl">Graphe &amp; Timeline</span></button>
+      <button class="rail-btn" data-tab="spiderfoot" onclick="switchTab('spiderfoot', this)"><span class="ric">🕷️</span><span class="lbl">Scans SpiderFoot</span></button>
+      <button class="rail-btn" data-tab="sentinel" onclick="switchTab('sentinel', this)"><span class="ric">🛡️</span><span class="lbl">Sentinel / Auto-VPN</span></button>
+      <button class="rail-btn" data-tab="dossiers" onclick="switchTab('dossiers', this)"><span class="ric">📁</span><span class="lbl">Dossiers &amp; Rapports</span></button>
+      <button class="rail-btn" data-tab="tools" onclick="switchTab('tools', this)"><span class="ric">🧰</span><span class="lbl">Outils Connectés</span></button>
+    </nav>
+    <div class="rail-section">
+      <h4>📁 Dossiers récents</h4>
+      <div id="rail-dossiers"><span class="muted" style="font-size:0.76rem;">Chargement…</span></div>
+    </div>
+    <div class="rail-section">
+      <h4>🎨 Thème</h4>
+      <div class="theme-switch">
+        <button class="sec sm" data-theme-btn="lights-out" onclick="setTheme('lights-out')" title="Lights Out (OLED)">🌑</button>
+        <button class="sec sm active" data-theme-btn="dim" onclick="setTheme('dim')" title="Dim (défaut)">🌗</button>
+        <button class="sec sm" data-theme-btn="light" onclick="setTheme('light')" title="Clair">☀️</button>
+      </div>
+      <div class="kbd-hint" style="margin-top:10px;">Raccourcis : <kbd>/</kbd> recherche · <kbd>J</kbd>/<kbd>K</kbd> naviguer · <kbd>Entrée</kbd> inspecter · <kbd>A</kbd> archiver · <kbd>Échap</kbd> fermer</div>
+    </div>
+  </aside>
 
-<div class="container">
+  <main class="main-col" id="main-col">
+
+  <!-- ==================== FLUX CENTRAL « Twitter-like » & Boucle Tag-Driven (Spec 06) ==================== -->
+  <div id="tab-flux" class="tab-panel active">
+    <div class="flux-header" id="flux-header">
+      <div class="tokenbar-row">
+        <span class="tokenbar-icon">#</span>
+        <div class="token-chips" id="token-chips"></div>
+        <input type="text" id="flux-input" autocomplete="off" placeholder="Ajouter un tag : lieu, @pseudo, année, métier, domaine… ( / )" oninput="scheduleFluxParse()" onkeydown="if(event.key==='Enter'){event.preventDefault();fluxAddInputToken();}">
+        <button class="sec sm" onclick="fluxAddInputToken()" title="Ajouter le tag saisi">＋</button>
+      </div>
+      <div id="flux-parse-preview" class="flux-parse-preview" style="display:none;"></div>
+      <div class="tokenbar-actions">
+        <button id="btn-flux-complete" onclick="fluxComplete()">➕ Compléter la recherche</button>
+        <button class="sec" onclick="fluxPivot()">🔀 Pivoter</button>
+        <button class="sec" onclick="fluxNew()">🆕 Nouveau dossier</button>
+        <label class="chk" style="font-size:0.76rem;"><input type="checkbox" id="chk-autocomplete" onchange="HubState.autoCompleteOnTagClick=this.checked"> Auto-complétion au clic sur un tag</label>
+        <span class="muted" id="flux-inv-label" style="font-size:0.76rem;"></span>
+      </div>
+      <div class="engine-toggles" id="engine-toggles"></div>
+    </div>
+    <div id="flux-new-banner" class="new-banner" style="display:none;" onclick="fluxConsumeNew()"></div>
+    <div id="flux-conflicts"></div>
+    <div id="flux-signal" style="padding:10px 14px 0;"></div>
+    <div id="flux-feed" class="feed"></div>
+    <div id="flux-noise" class="noise-accordion"></div>
+  </div>
 
   <!-- ==================== TAB 1 : RECHERCHE UNIFIÉE ==================== -->
-  <div id="tab-search" class="tab-panel active">
+  <div id="tab-search" class="tab-panel">
     <div class="card">
       <h2>
         <span>Lancer une investigation unifiée (SearXNG + SpiderFoot)</span>
@@ -313,7 +605,7 @@
         <span class="omni-hint-chip" onclick="fillOmniExample('exemple.fr')">🌐 Domaine</span>
         <span class="omni-hint-chip" onclick="fillOmniExample('Jean Dupont travaille comme ingenieur devops a Lyon depuis 2021. Contact: jean.dupont@acme.fr @jdupont69')">📝 Paragraphe brut</span>
       </div>
-      <div id="target-parse-preview" style="display:none; margin-bottom:12px; padding:8px 12px; background:#0b1220; border:1px solid var(--border); border-radius:8px; font-size:0.8rem;"></div>
+      <div id="target-parse-preview" style="display:none; margin-bottom:12px; padding:8px 12px; background:var(--deep); border:1px solid var(--border); border-radius:8px; font-size:0.8rem;"></div>
       <div class="row" style="gap: 14px;">
         <label class="chk"><input type="checkbox" id="chk-searx" checked> 🔍 SearXNG (Meta-recherche &amp; Dorks)</label>
         <select id="dork-preset" title="Préréglage OSINT Dorks" onchange="scheduleTargetParsePreview()">
@@ -347,7 +639,7 @@
       </div>
 
       <!-- Bannière discrète si un scan SpiderFoot d'une session précédente tourne encore -->
-      <div id="bg-scan-banner" style="display:none; margin-top:12px; padding:9px 12px; background:#0b1220; border:1px solid var(--warn); border-radius:8px; font-size:0.84rem;"></div>
+      <div id="bg-scan-banner" style="display:none; margin-top:12px; padding:9px 12px; background:var(--deep); border:1px solid var(--warn); border-radius:8px; font-size:0.84rem;"></div>
 
       <!-- Console évolutive des 10 dernières actions (intégrée dans la div d'investigation) -->
       <div id="live-scan-console" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
@@ -359,7 +651,7 @@
           </div>
           <button id="btn-stop-live-scan" class="danger sm" onclick="stopLiveScan()" disabled>⏹️ Arrêter le scan</button>
         </div>
-        <pre id="live-scan-lines" style="margin:0; min-height:208px; max-height:228px; line-height:1.45; color:#93c5fd; font-family:monospace;">$ osint-hub --ready (les 10 dernières actions de recherche &amp; scan s'afficheront ici en temps réel)</pre>
+        <pre id="live-scan-lines" style="margin:0; min-height:208px; max-height:228px; line-height:1.45; color:var(--accent); font-family:monospace;">$ osint-hub --ready (les 10 dernières actions de recherche &amp; scan s'afficheront ici en temps réel)</pre>
       </div>
     </div>
 
@@ -523,7 +815,7 @@
           <button class="sec sm" onclick="graphResetView()">Reset</button>
         </div>
       </h2>
-      <div id="graph-merge-bar" class="muted" style="display:none; margin-bottom:10px; padding:8px 12px; background:#0b1220; border:1px solid var(--accent); border-radius:8px;">
+      <div id="graph-merge-bar" class="muted" style="display:none; margin-bottom:10px; padding:8px 12px; background:var(--deep); border:1px solid var(--accent); border-radius:8px;">
         Mode fusion actif : cliquez sur le <strong>1er nœud (à conserver)</strong> puis sur le <strong>2e nœud (à fusionner)</strong>.
         <span id="graph-merge-status"></span>
       </div>
@@ -531,7 +823,7 @@
         <div class="graph-wrap">
           <canvas id="graph-canvas"></canvas>
         </div>
-        <div class="card" style="margin-bottom:0; background:#0e1629;">
+        <div class="card" style="margin-bottom:0; background:var(--deep);">
           <h2><span>🔎 Inspecteur de nœud</span></h2>
           <div id="graph-node-inspector" class="muted">
             Cliquez sur un nœud du graphe pour inspecter ses preuves, sa confiance, ses relations ou pivoter dessus.<br><br>
@@ -756,12 +1048,35 @@
       <p id="autoconfig-msg" class="muted" style="margin-top:0;">
         Le Hub central (8090) orchestre les 10 conteneurs (dont <code>osint-tor</code> en Tor-over-VPN) dans le namespace réseau isolé de Sentinel dVPN.
       </p>
-      <pre id="hub-activity-feed" style="max-height:180px; color:#93c5fd; font-family:monospace;">Chargement du journal d'activité unifié...</pre>
+      <pre id="hub-activity-feed" style="max-height:180px; color:var(--accent); font-family:monospace;">Chargement du journal d'activité unifié...</pre>
     </div>
 
     <div class="grid" id="tools-cards"></div>
   </div>
 
+  </main>
+
+  <aside class="rail-right" id="rail-right">
+    <div class="rail-card" id="flux-opsec"><h4>🛡️ État VPN / OpSec</h4><div class="muted" style="font-size:0.78rem;">Chargement…</div></div>
+    <div class="rail-card" id="flux-portrait-card" style="display:none;"></div>
+    <div class="rail-card"><h4>🔑 Clés uniques du dossier</h4><div id="flux-keys" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
+    <div class="rail-card"><h4>📈 Tendances du dossier</h4><div id="flux-top-tags" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
+  </aside>
+</div>
+
+<nav class="bottom-bar" id="bottom-bar">
+  <button data-tab="flux" onclick="switchTab('flux', this)"><span class="ric">🏠</span>Flux</button>
+  <button data-tab="search" onclick="switchTab('search', this)"><span class="ric">🔍</span>Recherche</button>
+  <button onclick="togglePortraitSheet()"><span class="ric">🧑‍🎤</span>Portrait</button>
+  <button data-tab="vault" onclick="switchTab('vault', this)"><span class="ric">📚</span>Coffre</button>
+</nav>
+
+<div class="drawer" id="drawer">
+  <div class="drawer-head">
+    <span id="drawer-title">🔎 Inspection</span>
+    <button class="sec sm" onclick="closeDrawer()">✕ Fermer</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -841,17 +1156,28 @@ function regData(obj) {
 }
 
 async function api(path, opts) {
-  const r = await fetch(path, opts);
-  return await r.json();
+  // Fiabilité : timeout 30 s pour ne jamais bloquer l'UI sur un appel pendu
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const r = await fetch(path, Object.assign({}, opts || {}, {signal: ctrl.signal}));
+    return await r.json();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function switchTab(name, btn) {
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-btn, .rail-btn, .bottom-bar button').forEach(b => b.classList.remove('active'));
   const panel = document.getElementById('tab-' + name);
   if (panel) panel.classList.add('active');
   const targetBtn = btn || document.querySelector(`.tab-btn[data-tab="${name}"]`);
   if (targetBtn) targetBtn.classList.add('active');
+  document.querySelectorAll(`.rail-btn[data-tab="${name}"]`).forEach(b => b.classList.add('active'));
+  document.querySelectorAll(`.bottom-bar button[data-tab="${name}"]`).forEach(b => b.classList.add('active'));
+  document.body.classList.toggle('view-flux', name === 'flux');
+  if (name === 'flux') fluxRefresh();
   if (name === 'vault') loadVault();
   if (name === 'graph') loadGraph();
   if (name === 'spiderfoot') loadSpiderfootScans();
@@ -1001,6 +1327,7 @@ async function refreshHealth() {
     document.getElementById('link-sf-ext').href = `http://127.0.0.1:${h.ports.spiderfoot}`;
     const abLink = document.getElementById('link-ab-ext');
     if (abLink && h.ports.archivebox) abLink.href = `http://127.0.0.1:${h.ports.archivebox}`;
+    renderFluxOpsec(h);
     renderToolsCards();
   } catch (e) {
     console.error(e);
@@ -1920,7 +2247,7 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
 
     const softHtml = (node.soft_candidates && node.soft_candidates.length)
       ? node.soft_candidates.map(sc => `
-          <div class="result-item" style="margin-bottom:6px; border:1px dashed #64748b; background:rgba(15,23,42,0.55);">
+          <div class="result-item" style="margin-bottom:6px; border:1px dashed #64748b; background:var(--deep);">
             <div class="row" style="justify-content:space-between; gap:8px;">
               <div style="font-size:0.82rem;">
                 <span class="badge b-warn">🔀 Hypothèse ${sc.chance_pct}%</span>
@@ -2799,7 +3126,7 @@ function renderConflictsPanel(containerId, conflicts, invId) {
     <div class="card" style="border:1px solid #f59e0b; background:rgba(245,158,11,0.07); margin-bottom:12px;">
       <h2><span>⚖️ Arbitrage humain des contradictions CONFLICTS_WITH (${conflicts.length})</span></h2>
       ${conflicts.map(c => `
-        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; margin-bottom:6px; background:#0b1220; border-radius:8px; border:1px solid #1e293b;">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; margin-bottom:6px; background:var(--deep); border-radius:8px; border:1px solid var(--deep);">
           <div style="min-width:260px; flex:1;">
             <div style="font-weight:600;">${esc(c.src_title)} <span style="color:#f59e0b;">⚡ CONFLICTS_WITH ⚡</span> ${esc(c.dst_title)}</div>
             <div class="muted" style="font-size:0.76rem;">${esc(c.evidence || 'Contradiction factuelle ou chronologique détectée')} ${c.resolved ? '· <span style="color:#22c55e;">Arbitré</span>' : ''}</div>
@@ -3069,10 +3396,708 @@ async function loadActivityFeed() {
   } catch (e) {}
 }
 
+// ==================== Spec 06 — Flux « Twitter-like » & Boucle Tag-Driven ====================
+const HubState = {
+  invId: null,
+  invTarget: '',
+  tokens: [],            // [{id, label, token, tier, mode: 'required'|'context'|'exclude'}]
+  appliedTokens: [],     // tokens déjà envoyés au backend pour le dossier courant
+  localFilterTags: [],   // filtrage instantané en mémoire (< 5 ms)
+  autoCompleteOnTagClick: false,
+  pendingNewCount: 0,
+  lastTotalFindings: 0,
+  selectedCardId: null,
+  feed: [],
+  confBefore: {},
+  theme: 'dim',
+  engines: {web: true, social: true, archives: true, deep: false, spiderfoot: false, darkweb: false},
+  autopivotDepth: 2,
+};
+let _fluxTokenSeq = 0;
+let _fluxParseTimer = null;
+let _lastScrollY = 0;
+let _lastFluxPlan = null;
+const _TOKEN_MODE_CYCLE = ['required', 'context', 'exclude'];
+const _TOKEN_MODE_UI = {
+  required: {ic: '🔒', tip: 'Noyau (+) — obligatoire dans les requêtes ciblées'},
+  context:  {ic: '~',  tip: 'Contexte (OR) — augmente le score s\'il est présent'},
+  exclude:  {ic: '−',  tip: 'Exclu (−) — filtre négatif immédiat'},
+};
+const _SRC_AVATAR = {
+  searxng: '🔍', spiderfoot: '🕷️', socmint: '🧑‍💻', webcheck: '🌐', forensics: '🧬',
+  gravatar: '🖼️', github: '💻', opendata: '🏛️', ahmia: '🕶️', tor: '🧅', autopivot: '🔀',
+};
+
+function setTheme(name) {
+  if (['lights-out', 'dim', 'light'].indexOf(name) < 0) name = 'dim';
+  HubState.theme = name;
+  document.documentElement.dataset.theme = name;
+  try { localStorage.setItem('hub-theme', name); } catch (e) {}
+  document.querySelectorAll('[data-theme-btn]').forEach(b => b.classList.toggle('active', b.getAttribute('data-theme-btn') === name));
+}
+
+function fluxTokensQuery() {
+  return HubState.tokens.map(t => t.mode === 'exclude' ? '-' + t.token : t.token).join(' ').trim();
+}
+
+function fluxComposeTarget() {
+  const raw = (document.getElementById('flux-input') ? document.getElementById('flux-input').value.trim() : '');
+  const q = fluxTokensQuery();
+  return [q, raw].filter(Boolean).join(' ').trim();
+}
+
+function fluxAddToken(token, tier) {
+  token = String(token || '').trim();
+  if (!token) return;
+  if (HubState.tokens.some(t => t.token.toLowerCase() === token.toLowerCase())) {
+    toast('Tag déjà présent dans la barre : ' + token);
+    return;
+  }
+  HubState.tokens.push({id: 'tk' + (++_fluxTokenSeq), label: token, token, tier: tier || 'common', mode: 'required'});
+  renderTokenChips();
+  scheduleFluxParse();
+  if (HubState.autoCompleteOnTagClick && HubState.invId) fluxComplete();
+  else {
+    const btn = document.getElementById('btn-flux-complete');
+    if (btn) { btn.classList.add('pulse'); setTimeout(() => btn.classList.remove('pulse'), 1200); }
+  }
+}
+
+function fluxAddInputToken() {
+  const inp = document.getElementById('flux-input');
+  const raw = (inp ? inp.value.trim() : '');
+  if (!raw) return;
+  raw.split(/\s{2,}|\s+et\s+/i).forEach(part => {
+    const p = part.trim();
+    if (p) fluxAddToken(p.replace(/^[-+~]/, ''), 'common');
+  });
+  inp.value = '';
+  scheduleFluxParse();
+}
+
+function fluxCycleToken(id) {
+  const t = HubState.tokens.find(x => x.id === id);
+  if (!t) return;
+  const i = _TOKEN_MODE_CYCLE.indexOf(t.mode);
+  t.mode = _TOKEN_MODE_CYCLE[(i + 1) % _TOKEN_MODE_CYCLE.length];
+  renderTokenChips();
+  scheduleFluxParse();
+}
+
+function fluxRemoveToken(id) {
+  HubState.tokens = HubState.tokens.filter(x => x.id !== id);
+  renderTokenChips();
+  scheduleFluxParse();
+}
+
+function renderTokenChips() {
+  const el = document.getElementById('token-chips');
+  if (!el) return;
+  el.innerHTML = HubState.tokens.map(t => {
+    const m = _TOKEN_MODE_UI[t.mode] || _TOKEN_MODE_UI.required;
+    return `<span class="chip-token tier-${esc(t.tier)} mode-${esc(t.mode)}" title="${esc(m.tip)} — clic : changer de mode"
+      onclick="fluxCycleToken('${esc(t.id)}')">${esc(m.ic)} ${esc(t.label)}<span class="tok-x" onclick="event.stopPropagation();fluxRemoveToken('${esc(t.id)}')">×</span></span>`;
+  }).join('');
+}
+
+function scheduleFluxParse() {
+  clearTimeout(_fluxParseTimer);
+  _fluxParseTimer = setTimeout(fluxParsePreview, 180);
+}
+
+async function fluxParsePreview() {
+  const box = document.getElementById('flux-parse-preview');
+  if (!box) return;
+  const q = fluxComposeTarget();
+  if (q.length < 3) { box.style.display = 'none'; box.innerHTML = ''; renderEngineToggles(null); return; }
+  try {
+    const data = await api('/api/parse-target?q=' + encodeURIComponent(q) + '&preset=general');
+    if (!data.ok || !data.parsed) return;
+    const p = data.parsed;
+    const resv = p.resolvability || {score: 0.5, mode: 'cible'};
+    const modeMap = {chirurgical: ['b-ok', '🎯 Chirurgical'], cible: ['b-info', '🔎 Ciblé'], exploration: ['b-warn', '🧭 Exploration']};
+    const mm = modeMap[resv.mode] || ['b-info', resv.mode];
+    const tt = p.tiered_tokens || {unique: [], rare: [], common: [], characteristics: []};
+    const pills = [
+      ...(tt.unique || []).map(x => `<button type="button" class="hint-pill" style="color:#fbbf24;border-color:rgba(245,158,11,.5);" title="Unique — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','unique')">🔑 ${esc(x.value)}</button>`),
+      ...(tt.rare || []).map(x => `<button type="button" class="hint-pill" style="color:#c4b5fd;border-color:rgba(167,139,250,.5);" title="Rare — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','rare')">💎 ${esc(x.value)}</button>`),
+      ...(tt.common || []).map(x => `<button type="button" class="hint-pill" title="Commun — cliquer pour ajouter (clic sur la pilule = exclure)" onclick="fluxAddToken('${esc(x.value)}','common')">🏷️ ${esc(x.value)}</button>`),
+      ...(tt.characteristics || []).slice(0, 4).map(x => `<span class="hint-pill" style="border-style:dashed;cursor:default;">🧩 ${esc(x.value)}</span>`),
+    ].join('');
+    const conns = ((p.execution_plan || {}).connectors_to_run || []).join(', ');
+    box.style.display = 'flex';
+    box.innerHTML = `<span class="badge ${mm[0]}">${mm[1]} · R_Q ${Math.round((resv.score || 0) * 100)}%</span>
+      ${pills}
+      <span class="muted" style="font-size:0.72rem;">connecteurs : ${esc(conns || 'searxng')}</span>`;
+    _lastFluxPlan = p.execution_plan || {};
+    renderEngineToggles(_lastFluxPlan);
+  } catch (e) { /* silencieux */ }
+}
+
+function renderEngineToggles(plan) {
+  const el = document.getElementById('engine-toggles');
+  if (!el) return;
+  _lastFluxPlan = plan || _lastFluxPlan;
+  const recommended = (_lastFluxPlan && _lastFluxPlan.connectors_to_run) || ['searxng'];
+  const planArg = _lastFluxPlan ? '_lastFluxPlan' : 'null';
+  const defs = [
+    ['web', '🔍 Web (SearXNG)', 'searxng'],
+    ['social', '🧑‍💻 Social/SOCMINT', 'socmint'],
+    ['archives', '🗄️ Archives', 'archivebox'],
+    ['deep', '🕳️ Deep Web (Git/PGP/crt.sh)', 'deep_sources'],
+    ['spiderfoot', '🕷️ SpiderFoot', 'spiderfoot'],
+    ['darkweb', '🕶️ Dark Web (Ahmia passif)', 'darkweb'],
+  ];
+  el.innerHTML = defs.map(([key, label, conn]) => {
+    const on = HubState.engines[key] ? ' on' : '';
+    const reco = recommended.indexOf(conn) >= 0 ? ' ★' : '';
+    return `<label class="${on}"><input type="checkbox" ${HubState.engines[key] ? 'checked' : ''} onchange="HubState.engines['${key}']=this.checked;renderEngineToggles(${planArg});">${label}${reco}</label>`;
+  }).join('') + `<label class="${HubState.autopivotDepth > 0 ? 'on' : ''}">🔀 Auto-Pivot
+    <select onchange="HubState.autopivotDepth=parseInt(this.value,10)||0;renderEngineToggles(${planArg});">
+      ${[0,1,2,3,4,5].map(d => `<option value="${d}" ${HubState.autopivotDepth === d ? 'selected' : ''}>${d} niv.</option>`).join('')}
+    </select></label>`;
+}
+
+async function fluxComplete() {
+  const target = fluxComposeTarget();
+  if (!target) { toast('Ajoutez au moins un tag ou une cible dans la barre…'); return; }
+  const newTokens = HubState.tokens
+    .filter(t => t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0)
+    .map(t => t.token);
+  const btn = document.getElementById('btn-flux-complete');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Complémentation en cours…'; }
+  try {
+    const res = await api('/api/investigate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        target,
+        inv_id: HubState.invId || undefined,
+        append_tokens: newTokens,
+        run_searxng: HubState.engines.web,
+        run_spiderfoot: HubState.engines.spiderfoot,
+        auto_archive: HubState.engines.archives,
+        auto_forensics: false,
+        dork_preset: 'general',
+        sf_usecase: 'passive',
+        autopivot_depth: HubState.autopivotDepth || 0,
+      })
+    });
+    if (!res.ok) { toast(res.error || 'Erreur lors de la recherche.'); return; }
+    const inv = res.investigation || {};
+    const isDelta = !!res.delta;
+    HubState.invId = inv.id || HubState.invId;
+    HubState.invTarget = inv.target || target;
+    HubState.tokens.forEach(t => { if (t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0) HubState.appliedTokens.push(t.token); });
+    document.getElementById('flux-input').value = '';
+    updateFluxInvLabel();
+    loadRailDossiers();
+    if (isDelta && res.delta) {
+      fluxNotifyNew(res.delta.new_findings || 0, 'via +' + (res.delta.append_tokens || []).join(' +'));
+      toast(`Complément : +${res.delta.new_findings || 0} source(s) nouvelle(s), ${res.delta.reclassified || 0} re-scorées.`);
+    } else {
+      toast('Investigation lancée — dossier ' + (HubState.invId || ''));
+    }
+    if (HubState.engines.deep && HubState.invId) {
+      api('/api/deep/enrich', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'all', query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
+    }
+    if (HubState.engines.darkweb && HubState.invId) {
+      api('/api/darkweb/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
+    }
+    await loadFluxFeed();
+    if (res.autopivot && res.autopivot.started && HubState.invId) pollAutoPivot(HubState.invId);
+    refreshHealth();
+  } catch (err) {
+    toast('Erreur réseau temporaire — réessayez.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '➕ Compléter la recherche'; }
+  }
+}
+
+function fluxPivot() {
+  const inp = document.getElementById('flux-input');
+  const val = (inp && inp.value.trim()) || (HubState.tokens.length ? HubState.tokens[HubState.tokens.length - 1].token : '');
+  if (!val) { toast('Saisissez ou cliquez un tag à pivoter.'); return; }
+  pivotTarget(val);
+}
+
+function fluxNew() {
+  HubState.invId = null;
+  HubState.invTarget = '';
+  HubState.tokens = [];
+  HubState.appliedTokens = [];
+  HubState.localFilterTags = [];
+  HubState.confBefore = {};
+  HubState.pendingNewCount = 0;
+  HubState.lastTotalFindings = 0;
+  const inp = document.getElementById('flux-input');
+  if (inp) inp.value = '';
+  renderTokenChips();
+  updateFluxInvLabel();
+  renderFluxEmpty();
+  document.getElementById('flux-noise').innerHTML = '';
+  document.getElementById('flux-conflicts').innerHTML = '';
+  document.getElementById('flux-signal').innerHTML = '';
+  hideNewBanner();
+  if (inp) inp.focus();
+}
+
+function updateFluxInvLabel() {
+  const el = document.getElementById('flux-inv-label');
+  if (!el) return;
+  el.textContent = HubState.invId ? `Dossier #${HubState.invId} · ${HubState.invTarget}` : 'Aucun dossier actif — la 1ʳᵉ recherche en crée un';
+}
+
+async function loadRailDossiers() {
+  const box = document.getElementById('rail-dossiers');
+  if (!box) return;
+  try {
+    const data = await api('/api/investigations');
+    const items = data.items || [];
+    if (!items.length) { box.innerHTML = '<span class="muted" style="font-size:0.76rem;">Aucun dossier.</span>'; return; }
+    box.innerHTML = items.slice(0, 12).map(inv =>
+      `<button type="button" class="rail-dossier-btn ${inv.id === HubState.invId ? 'active' : ''}" title="${esc(inv.target || '')} — ${esc(inv.created_at || '')}" onclick="fluxLoadInv('${esc(inv.id)}')">📁 ${esc(inv.name || inv.target || inv.id)}</button>`
+    ).join('');
+  } catch (e) {
+    box.innerHTML = '<span class="muted" style="font-size:0.76rem;">Indisponible.</span>';
+  }
+}
+
+async function fluxLoadInv(invId) {
+  if (!invId) return;
+  try {
+    const data = await api('/api/investigations');
+    const inv = (data.items || []).find(x => x.id === invId);
+    if (!inv) { toast('Dossier introuvable.'); return; }
+    HubState.invId = inv.id;
+    HubState.invTarget = inv.target || '';
+    HubState.tokens = [];
+    HubState.appliedTokens = [];
+    HubState.localFilterTags = [];
+    HubState.confBefore = {};
+    HubState.pendingNewCount = 0;
+    renderTokenChips();
+    const inp = document.getElementById('flux-input');
+    if (inp) inp.value = HubState.invTarget;
+    updateFluxInvLabel();
+    switchTab('flux');
+    await loadFluxFeed();
+    loadRailDossiers();
+  } catch (e) { toast('Erreur de chargement du dossier.'); }
+}
+
+function fluxRefresh() {
+  loadRailDossiers();
+  if (HubState.invId) loadFluxFeed();
+  else renderFluxEmpty();
+}
+
+function renderFluxEmpty() {
+  const el = document.getElementById('flux-feed');
+  if (!el) return;
+  el.innerHTML = `<div class="feed-empty">
+    <span class="big">🏠</span>
+    <strong>Flux d'investigation</strong><br>
+    <span class="muted">Composez une cible avec des tags (nom, lieu, @pseudo, année, métier…), puis <em>➕ Compléter la recherche</em>.<br>
+    Chaque micro-tag sous une source est cliquable : il s'ajoute à la barre et enrichit le dossier en cours sans perdre les résultats acquis.</span><br><br>
+    <button onclick="switchTab('search')">🔍 Ouvrir la recherche avancée</button>
+  </div>`;
+  document.getElementById('flux-noise').innerHTML = '';
+}
+
+function fluxSkeletons() {
+  const el = document.getElementById('flux-feed');
+  if (!el) return;
+  el.innerHTML = [0, 1, 2].map(() => `<div class="skeleton-card">
+    <div style="display:flex; gap:10px; align-items:center; margin-bottom:10px;">
+      <div class="skeleton" style="width:40px; height:40px; border-radius:50%;"></div>
+      <div style="flex:1;"><div class="skeleton" style="height:14px; width:55%; margin-bottom:6px;"></div>
+      <div class="skeleton" style="height:12px; width:44px;"></div></div>
+    </div>
+    <div class="skeleton" style="height:12px; width:92%; margin-bottom:6px;"></div>
+    <div class="skeleton" style="height:12px; width:70%;"></div>
+  </div>`).join('');
+}
+
+async function loadFluxFeed() {
+  if (!HubState.invId) { renderFluxEmpty(); return; }
+  fluxSkeletons();
+  try {
+    const inv = HubState.invId;
+    const [search, treeData, tagsData, portrait, conflicts] = await Promise.all([
+      api('/api/vault/search?inv_id=' + encodeURIComponent(inv)),
+      api('/api/vault/tree?inv_id=' + encodeURIComponent(inv) + '&axis=identity'),
+      api('/api/vault/tags?inv_id=' + encodeURIComponent(inv)),
+      api('/api/investigations/' + encodeURIComponent(inv) + '/portrait'),
+      api('/api/vault/conflicts?inv_id=' + encodeURIComponent(inv)),
+    ]);
+    HubState.feed = (search.findings || []).slice().sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
+    HubState.lastTotalFindings = (treeData.stats && treeData.stats.total_findings) || HubState.feed.length;
+    renderFluxSignal(treeData.stats || {});
+    renderFluxConflicts(conflicts.conflicts || []);
+    renderFluxFeed();
+    renderFluxRails(portrait, tagsData);
+  } catch (e) {
+    const el = document.getElementById('flux-feed');
+    if (el) el.innerHTML = '<div class="feed-empty"><span class="big">⚠️</span>Impossible de charger le flux — <button class="sec sm" onclick="loadFluxFeed()">Réessayer</button></div>';
+  }
+}
+
+function renderFluxSignal(stats) {
+  renderSignalBar('flux-signal', stats);
+}
+
+function renderFluxConflicts(conflicts) {
+  const el = document.getElementById('flux-conflicts');
+  if (!el) return;
+  const active = (conflicts || []).filter(c => !c.resolved);
+  if (!active.length) { el.innerHTML = ''; return; }
+  el.innerHTML = active.slice(0, 3).map(c => {
+    const r1 = regData({invId: HubState.invId, src: c.src_finding_id || c.src_id, dst: c.dst_finding_id || c.dst_id, action: 'confirm_homonym'});
+    const r2 = regData({invId: HubState.invId, src: c.src_finding_id || c.src_id, dst: c.dst_finding_id || c.dst_id, action: 'force_merge'});
+    return `<div class="conflict-banner">⚖️ <strong>CONFLICTS_WITH</strong> <span class="muted">${esc(c.evidence || c.relation_type || '')}</span>
+      <button class="sm" onclick="fluxResolveConflict(_actionStore.get('${r1}'))">✅ Confirmer homonyme distinct</button>
+      <button class="sec sm" onclick="fluxResolveConflict(_actionStore.get('${r2}'))">🔗 Fusionner quand même</button>
+    </div>`;
+  }).join('');
+}
+
+async function fluxResolveConflict(d) {
+  if (!d || !d.src) return;
+  const res = await api('/api/vault/conflict/resolve', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({inv_id: d.invId, src_id: d.src, dst_id: d.dst, action: d.action})
+  });
+  if (res.ok) { toast('Arbitrage enregistré.'); loadFluxFeed(); }
+  else toast(res.error || 'Échec de l\'arbitrage.');
+}
+
+function _fluxCardMatchesLocalFilter(lf) {
+  if (!HubState.localFilterTags.length) return true;
+  const hay = ((lf.tags || '') + ' ' + (lf.title || '') + ' ' + (lf.value || '') + ' ' + (lf.url || '') + ' ' + (lf.snippet || '') + ' ' +
+    (lf.display_chips || []).map(c => c.token).join(' ')).toLowerCase();
+  return HubState.localFilterTags.every(t => hay.indexOf(String(t).toLowerCase()) >= 0);
+}
+
+function renderFluxFeed() {
+  const feedEl = document.getElementById('flux-feed');
+  const noiseEl = document.getElementById('flux-noise');
+  if (!feedEl) return;
+  const all = HubState.feed.filter(_fluxCardMatchesLocalFilter);
+  const main = all.filter(f => (f.family || '').indexOf('family:homonym') !== 0 && (f.family || '').indexOf('family:noise') !== 0);
+  const quiet = all.filter(f => (f.family || '').indexOf('family:homonym') === 0 || (f.family || '').indexOf('family:noise') === 0);
+  if (!all.length) {
+    feedEl.innerHTML = '<div class="feed-empty"><span class="big">🕳️</span>Aucune source dans ce dossier pour le moment.<br><span class="muted">Ajoutez des tags dans la barre puis <em>➕ Compléter la recherche</em>.</span></div>';
+    noiseEl.innerHTML = '';
+    return;
+  }
+  feedEl.innerHTML = main.map(renderFluxCard).join('');
+  noiseEl.innerHTML = quiet.length
+    ? `<details><summary>🧹 ${quiet.length} homonymes potentiels et résultats périphériques — [Afficher]</summary>${quiet.map(renderFluxCard).join('')}</details>`
+    : '';
+  if (HubState.localFilterTags.length) {
+    feedEl.insertAdjacentHTML('afterbegin', `<div class="conflict-banner" style="margin:8px 14px;">🔍 Filtre local actif : ${HubState.localFilterTags.map(t => `<span class="badge b-info">${esc(t)}</span>`).join(' ')}
+      <button class="sec sm" onclick="HubState.localFilterTags=[];renderFluxFeed()">✕ Retirer</button></div>`);
+  }
+}
+
+function _fluxConfBadge(lf) {
+  const pct = Math.round((lf.confidence ?? lf.anchor_score ?? 0.5) * 100);
+  const cls = pct >= 85 ? 'conf-high' : (pct >= 60 ? 'conf-mid' : 'conf-low');
+  return {pct, cls};
+}
+
+function renderFluxCard(lf) {
+  const id = lf.id || '';
+  const src = String(lf.source || 'hub').toLowerCase();
+  const avatar = _SRC_AVATAR[Object.keys(_SRC_AVATAR).find(k => src.indexOf(k) >= 0)] || '🌐';
+  const {pct, cls} = _fluxConfBadge(lf);
+  const host = (() => { try { return new URL(lf.url).hostname; } catch { return ''; } })();
+  const tagsStr = Array.isArray(lf.tags) ? lf.tags.join(' ') : (lf.tags || '');
+  const isDelta = tagsStr.indexOf('qual:delta_new') >= 0;
+  const prev = HubState.confBefore[id];
+  const corroborated = (prev !== undefined && (lf.confidence || 0) > prev + 0.02);
+  HubState.confBefore[id] = lf.confidence || 0;
+  const chips = (lf.display_chips || []).slice(0, 10);
+  const chipsHtml = chips.map(c =>
+    `<button type="button" class="micro-tag tier-${esc(c.tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}"
+      title="Clic : ajouter « ${esc(c.token)} » à la barre (puis Compléter) — ${esc(c.label)}">${esc(c.icon)} ${esc(c.label)}</button>`
+  ).join('');
+  const ak = regData({url: lf.url || '', title: lf.title || '', invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget});
+  const pk = regData(lf.value || lf.url || lf.title || '');
+  const ok = regData({id: lf.archive_id || '', title: lf.title || lf.url || ''});
+  const isDoc = lf.category === 'document' || /\.pdf($|\?)/i.test(lf.url || '');
+  return `<div class="src-card ${HubState.selectedCardId === id ? 'kbd-focus' : ''}" data-card-id="${esc(id)}" data-action="select-card">
+    <div class="src-head">
+      <div class="src-avatar">${avatar}</div>
+      <div class="src-main">
+        <div class="src-title-row">
+          <span class="src-title">${lf.url ? `<a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value || '—')}</span>
+          <span class="conf-badge ${cls}" title="Confiance C(v)">🎯 ${pct}%</span>
+        </div>
+        <div class="src-sub">${esc(host || '')}${host && lf.engine ? ' · ' : ''}${esc(lf.engine || lf.source || '')}${lf.observed_at ? ' · 🕒 ' + esc(String(lf.observed_at).slice(0, 16)) : ''}</div>
+        ${lf.snippet ? `<div class="src-snippet">${esc(lf.snippet)}</div>` : ''}
+        ${chipsHtml ? `<div class="micro-tags">${chipsHtml}</div>` : ''}
+        ${isDelta ? `<span class="delta-badge">✨ Nouveau</span>` : ''}
+        ${corroborated ? `<span class="corr-badge">✓ Corroboré (+${Math.round(((lf.confidence || 0) - prev) * 100)} %)</span>` : ''}
+        <div class="src-actions">
+          ${lf.archive_id ? `<button type="button" data-action="offline" data-reg="${ok}" title="Lecture 100 % hors-ligne">📖 Lire hors-ligne</button>` : (lf.url ? `<button type="button" data-action="archive" data-reg="${ak}" title="Archiver (SHA-256 + HMAC)">🗄️ Archiver</button>` : '')}
+          ${lf.url ? `<button type="button" data-action="png" data-reg="${ak}" title="Capture PNG via headless-renderer">📸 PNG</button>` : ''}
+          ${lf.url ? `<button type="button" data-action="webcheck" data-reg="${ak}" title="Audit passif TLS/HTTP">🌐 Web-Check</button>` : ''}
+          ${isDoc && lf.url ? `<button type="button" data-action="forensics" data-reg="${ak}" title="EXIF / PDF / OCR">🧬 Forensics</button>` : ''}
+          <button type="button" data-action="filter-local" data-reg="${pk}" title="Filtrer le flux localement sur ce contenu">🔍 Filtrer ici</button>
+          <button type="button" data-action="pivot-branch" data-reg="${pk}" title="Pivoter sur cette entité dans un nouveau dossier">🔀 Pivot</button>
+          <button type="button" data-action="inspect" data-card-id="${esc(id)}" title="Ouvrir le tiroir d'inspection (Entrée)">•••</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderFluxRails(portrait, tagsData) {
+  renderPortraitCard('flux-portrait-card', portrait);
+  const keysEl = document.getElementById('flux-keys');
+  const uk = (portrait && portrait.unique_keys) || {};
+  const keyVals = [
+    ...(uk.emails || []).slice(0, 4).map(v => ['✉️', v]),
+    ...(uk.phones || []).slice(0, 2).map(v => ['📞', v]),
+    ...(uk.domains || []).slice(0, 3).map(v => ['🌐', v]),
+    ...(uk.ssh_keys || []).slice(0, 2).map(v => ['🔐', v.slice(0, 24) + '…']),
+    ...(uk.pgp_keys || []).slice(0, 2).map(v => ['🗝️', v.slice(0, 20) + '…']),
+  ];
+  if (keysEl) {
+    keysEl.innerHTML = keyVals.length
+      ? keyVals.map(([ic, v]) => `<button type="button" class="micro-tag tier-unique" data-action="add-token" data-token="${esc(v)}" data-tier="unique" title="Ajouter à la barre">${ic} ${esc(v)}</button>`).join('')
+      : '<span class="muted" style="font-size:0.76rem;">Aucune clé unique.</span>';
+  }
+  const tagsEl = document.getElementById('flux-top-tags');
+  if (tagsEl && tagsData) {
+    const labels = (tagsData.labels && tagsData.labels.types) || {};
+    const top = Object.entries(tagsData.by_type || {}).slice(0, 8);
+    const topArt = Object.entries(tagsData.by_art || {}).slice(0, 3);
+    const artLabels = (tagsData.labels && tagsData.labels.arts) || {};
+    tagsEl.innerHTML = (top.length || topArt.length)
+      ? [...top.map(([k, n]) => ({k, n, l: labels[k] || k})), ...topArt.map(([k, n]) => ({k, n, l: artLabels[k] || k}))]
+          .map(x => `<button type="button" class="micro-tag" data-action="add-token" data-token="${esc(x.k)}" data-tier="characteristic" title="${esc(x.n)} source(s) — ajouter à la barre">${esc(x.l)} <span style="opacity:.6;">${x.n}</span></button>`).join('')
+      : '<span class="muted" style="font-size:0.76rem;">—</span>';
+  }
+}
+
+function renderFluxOpsec(h) {
+  const el = document.getElementById('flux-opsec');
+  if (!el || !h || !h.services) return;
+  const s = h.services;
+  const sent = s.sentinel || {};
+  const vpnUp = (sent.interfaces || []).length > 0;
+  const ks = sent.killswitch && sent.killswitch.active;
+  const ip = sent.public_ip ? sent.public_ip.ip : 'Inconnue';
+  const microUp = [s.socmint && s.socmint.up, s.renderer && s.renderer.up, s.forensics && s.forensics.up, s.tor && s.tor.up].filter(Boolean).length;
+  el.innerHTML = `<h4>🛡️ État VPN / OpSec</h4>
+    <div class="row" style="gap:6px; flex-wrap:wrap;">
+      <span class="pill"><span class="dot ${vpnUp ? 'ok' : 'err'}"></span> VPN ${vpnUp ? 'ACTIF' : 'OFF'}</span>
+      <span class="pill"><span class="dot ${ks ? 'ok' : 'err'}"></span> Kill Switch ${ks ? 'ON' : 'OFF'}</span>
+      <span class="pill">🌐 ${esc(ip)}</span>
+      <span class="pill"><span class="dot ${microUp === 4 ? 'ok' : 'warn'}"></span> Micro-services ${microUp}/4</span>
+    </div>
+    ${vpnUp ? '' : '<div class="muted" style="margin-top:6px; font-size:0.74rem;">⚠️ Aucun tunnel : lancez l\'Auto-VPN avant toute investigation sensible.</div>'}`;
+}
+
+function fluxNotifyNew(n, via) {
+  if (!n) return;
+  HubState.pendingNewCount += n;
+  const b = document.getElementById('flux-new-banner');
+  if (b) {
+    b.style.display = 'block';
+    b.textContent = `↑ ${HubState.pendingNewCount} nouvelle(s) source(s) découverte(s) ${via || ''} — cliquer pour intégrer`;
+  }
+}
+
+function hideNewBanner() {
+  HubState.pendingNewCount = 0;
+  const b = document.getElementById('flux-new-banner');
+  if (b) { b.style.display = 'none'; b.textContent = ''; }
+}
+
+async function fluxConsumeNew() {
+  hideNewBanner();
+  await loadFluxFeed();
+  const cards = document.querySelectorAll('#flux-feed .src-card');
+  cards.forEach((c, i) => { if (i < 8) { c.classList.add('flash'); setTimeout(() => c.classList.remove('flash'), 1700); } });
+}
+
+async function fluxWatchTick(force) {
+  if (!document.body.classList.contains('view-flux') || !HubState.invId) return;
+  try {
+    const res = await api('/api/vault/tree?inv_id=' + encodeURIComponent(HubState.invId) + '&axis=identity');
+    const total = (res.stats && res.stats.total_findings) || 0;
+    if (HubState.lastTotalFindings && total > HubState.lastTotalFindings) {
+      fluxNotifyNew(total - HubState.lastTotalFindings, '(enrichissement arrière-plan)');
+    }
+    HubState.lastTotalFindings = total || HubState.lastTotalFindings;
+  } catch (e) {}
+}
+
+function togglePortraitSheet() {
+  document.body.classList.toggle('sheet-open');
+}
+
+function closeDrawer() {
+  const d = document.getElementById('drawer');
+  if (d) d.classList.remove('open');
+  HubState.selectedCardId = null;
+  document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
+}
+
+function openFluxDrawer(findingId) {
+  const lf = HubState.feed.find(f => f.id === findingId);
+  const d = document.getElementById('drawer');
+  const titleEl = document.getElementById('drawer-title');
+  const body = document.getElementById('drawer-body');
+  if (!lf || !d || !body) return;
+  HubState.selectedCardId = findingId;
+  document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
+  const card = document.querySelector(`.src-card[data-card-id="${CSS.escape(findingId)}"]`);
+  if (card) card.classList.add('kbd-focus');
+  d.classList.add('open');
+  if (titleEl) titleEl.textContent = '🔎 ' + (lf.title || lf.url || lf.value || findingId).slice(0, 60);
+  const {pct, cls} = _fluxConfBadge(lf);
+  const tagsStr = Array.isArray(lf.tags) ? lf.tags.join(' ') : (lf.tags || '');
+  const chips = (lf.display_chips || []).map(c => `<button type="button" class="micro-tag tier-${esc(c.tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}">${esc(c.icon)} ${esc(c.label)}</button>`).join('');
+  body.innerHTML = `
+    <div class="row" style="margin-bottom:8px;">
+      <span class="conf-badge ${cls}">🎯 ${pct}%</span>
+      <span class="badge b-info">${esc(lf.source || '')}</span>
+      <span class="badge b-info">${esc(lf.family || '')}</span>
+      <span class="badge b-info">${esc(lf.data_type || '')}</span>
+    </div>
+    ${lf.url ? `<div class="src-sub" style="margin-bottom:8px;"><a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.url)}</a></div>` : ''}
+    ${lf.snippet ? `<p style="font-size:0.84rem;">${esc(lf.snippet)}</p>` : ''}
+    ${chips ? `<div class="micro-tags" style="margin:8px 0;">${chips}</div>` : ''}
+    <div class="row" style="gap:6px; margin-bottom:10px;">
+      ${lf.url ? `<button class="sec sm" data-action="archive" data-reg="${regData({url: lf.url, title: lf.title || '', invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🗄️ Archiver</button>` : ''}
+      ${lf.url ? `<button class="sec sm" data-action="webcheck" data-reg="${regData({url: lf.url, invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🌐 Web-Check</button>` : ''}
+      <button class="sec sm" data-action="pivot-branch" data-reg="${regData(lf.value || lf.url || lf.title || '')}">🔀 Pivot</button>
+    </div>
+    <div id="drawer-archive-view"><p class="muted">Chargement de l'archive hors-ligne…</p></div>
+  `;
+  if (lf.archive_id) {
+    api('/api/archives/' + encodeURIComponent(lf.archive_id) + '/view?mode=text').then(res => {
+      const v = document.getElementById('drawer-archive-view');
+      if (!v) return;
+      if (res.ok && res.content) {
+        v.innerHTML = `<h3>📖 Archive hors-ligne (scellée HMAC)</h3><pre>${esc(String(res.content).slice(0, 6000))}</pre>`;
+      } else {
+        v.innerHTML = '<p class="muted">Archive non disponible en texte — utilisez « 📖 Lire hors-ligne ».</p>';
+      }
+    }).catch(() => {
+      const v = document.getElementById('drawer-archive-view');
+      if (v) v.innerHTML = '<p class="muted">Archive indisponible.</p>';
+    });
+  } else {
+    const v = document.getElementById('drawer-archive-view');
+    if (v) v.innerHTML = '<p class="muted">Aucune archive hors-ligne pour cette source — cliquez « 🗄️ Archiver ».</p>';
+  }
+}
+
+// Délégation d'événements unique (Spec 06 §6.2) : un seul écouteur global pour toutes les actions du flux
+function fluxDelegatedClick(e) {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.getAttribute('data-action');
+  const reg = el.getAttribute('data-reg');
+  const data = reg ? _actionStore.get(reg) : null;
+  if (action === 'add-token') {
+    fluxAddToken(el.getAttribute('data-token'), el.getAttribute('data-tier') || 'common');
+  } else if (action === 'filter-local') {
+    const val = data || el.getAttribute('data-token') || '';
+    const tok = String(val).trim().toLowerCase();
+    if (!tok) return;
+    const i = HubState.localFilterTags.indexOf(tok);
+    if (i >= 0) HubState.localFilterTags.splice(i, 1); else HubState.localFilterTags.push(tok);
+    renderFluxFeed();
+  } else if (action === 'pivot-branch') {
+    const val = data || el.getAttribute('data-token') || '';
+    if (val) pivotTarget(String(val));
+  } else if (action === 'archive') {
+    if (data && data.url) archiveOneUrl(data.url, data.title || '', data.invId || '', data.target || '', el, false);
+  } else if (action === 'png') {
+    if (data && data.url) archiveOneUrl(data.url, data.title || '', data.invId || '', data.target || '', el, true);
+  } else if (action === 'webcheck') {
+    if (data && data.url) runWebCheck(data.url, data.invId || '', data.target || '');
+  } else if (action === 'forensics') {
+    if (data && data.url) inspectDocumentForensics(data.url, data.invId || '', data.target || '', el);
+  } else if (action === 'offline') {
+    if (data && data.id) openOfflineArchive(data.id, data.title || '');
+  } else if (action === 'inspect') {
+    openFluxDrawer(el.getAttribute('data-card-id'));
+  } else if (action === 'select-card') {
+    HubState.selectedCardId = el.getAttribute('data-card-id');
+    document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
+    el.classList.add('kbd-focus');
+  }
+}
+
+function fluxKeyHandler(e) {
+  const tag = (e.target && e.target.tagName || '').toLowerCase();
+  const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
+  if (e.key === 'Escape') {
+    closeDrawer();
+    closeInspectModal();
+    closeApiKeysModal();
+    document.body.classList.remove('sheet-open');
+    return;
+  }
+  if (typing) return;
+  if (!document.body.classList.contains('view-flux')) return;
+  if (e.key === '/') {
+    e.preventDefault();
+    const inp = document.getElementById('flux-input');
+    if (inp) inp.focus();
+  } else if (e.key === 'j' || e.key === 'k') {
+    e.preventDefault();
+    const cards = Array.from(document.querySelectorAll('#flux-feed .src-card, #flux-noise .src-card'));
+    if (!cards.length) return;
+    let idx = cards.findIndex(c => c.getAttribute('data-card-id') === HubState.selectedCardId);
+    idx = e.key === 'j' ? Math.min(cards.length - 1, idx + 1) : Math.max(0, idx - 1);
+    if (idx < 0) idx = 0;
+    HubState.selectedCardId = cards[idx].getAttribute('data-card-id');
+    cards.forEach(c => c.classList.remove('kbd-focus'));
+    cards[idx].classList.add('kbd-focus');
+    cards[idx].scrollIntoView({block: 'center', behavior: 'smooth'});
+  } else if (e.key === 'Enter') {
+    if (HubState.selectedCardId) { e.preventDefault(); openFluxDrawer(HubState.selectedCardId); }
+  } else if (e.key === 'a' || e.key === 'A') {
+    const lf = HubState.feed.find(f => f.id === HubState.selectedCardId);
+    if (lf && lf.url) {
+      e.preventDefault();
+      archiveOneUrl(lf.url, lf.title || '', lf.inv_id || HubState.invId || '', lf.target || HubState.invTarget || '', null, false);
+    }
+  }
+}
+
+function fluxScrollHide() {
+  const hdr = document.getElementById('flux-header');
+  if (!hdr || !document.body.classList.contains('view-flux')) { _lastScrollY = window.scrollY; return; }
+  const y = window.scrollY;
+  if (y > _lastScrollY + 40 && y > 140) hdr.classList.add('hidden');
+  else if (y < _lastScrollY - 20) hdr.classList.remove('hidden');
+  _lastScrollY = y;
+}
+
 // Initialisation
+try { setTheme(localStorage.getItem('hub-theme') || 'dim'); } catch (e) { setTheme('dim'); }
+renderTokenChips();
+renderEngineToggles(null);
+updateFluxInvLabel();
+renderFluxEmpty();
 refreshHealth();
 reattachRunningScan();
+loadRailDossiers();
+document.addEventListener('keydown', fluxKeyHandler);
+document.addEventListener('click', fluxDelegatedClick);
+window.addEventListener('scroll', fluxScrollHide, {passive: true});
 setInterval(refreshHealth, 15000);
+setInterval(fluxWatchTick, 15000);
 </script>
 </body>
 </html>

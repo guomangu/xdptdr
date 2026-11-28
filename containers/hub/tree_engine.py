@@ -1178,6 +1178,12 @@ def _format_leaf(item):
         "confidence": round(float(item.get("confidence") or 0.0), 4),
         "anchor_score": round(float(item.get("anchor_score") or 0.0), 4),
         "graph_score": round(float(item.get("graph_score") or 0.0), 4),
+        "created_at_ext": item.get("created_at_ext", ""),
+        "updated_at_ext": item.get("updated_at_ext", ""),
+        "closed_at_ext": item.get("closed_at_ext", ""),
+        "external_uid": item.get("external_uid", ""),
+        "ref_year": item.get("ref_year", ""),
+        "display_chips": taxonomy.build_display_chips(item),
     }
 
 

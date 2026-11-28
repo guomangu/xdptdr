@@ -1369,10 +1369,24 @@ def compute_anchor_details(finding, target_spec):
         url_path_norm = normalize_text(urllib.parse.urlparse(url).path) if url else ""
         is_profile_host = any(h in host for h in SOCIAL_HOSTS) or any(h in host for h in CODE_DEVOPS_HOSTS) or "socmint" in source
 
-        # Correspondance sur l'identité noyau (ex: "guillaume anguenot")
-        core_in_slug = is_profile_host and any(sl in url_path_norm or sl in value_norm for sl in core_slugs)
-        core_in_title = core_norm in title_norm or any(sl in title_norm for sl in core_slugs if len(sl) >= 4)
-        core_in_snippet = core_norm in snippet_norm or core_norm in url_norm or any(sl in snippet_norm for sl in core_slugs if len(sl) >= 5)
+        # Variantes d'ordre du nom (Nom Prénom <-> Prénom Nom) + slugs des deux ordres :
+        # une page « Guillaume Anguenot » doit reconnaître le noyau « anguenot guillaume » et inversement.
+        core_phrases = {core_norm}
+        core_slugs_ext = set(core_slugs)
+        if len(core_tokens) >= 2:
+            core_phrases.add(" ".join(reversed(core_tokens)))
+        for ph in list(core_phrases):
+            ph_toks = [t for t in re.split(r"[^a-z0-9]+", ph) if len(t) >= 2]
+            if ph_toks:
+                core_slugs_ext.update({
+                    s for s in ("-".join(ph_toks), "_".join(ph_toks), ".".join(ph_toks), "".join(ph_toks))
+                    if len(s) >= 3
+                })
+
+        # Correspondance sur l'identité noyau (ex: "guillaume anguenot") — phrase complète ou slug complet
+        core_in_slug = is_profile_host and any(sl in url_path_norm or sl in value_norm for sl in core_slugs_ext if len(sl) >= 4)
+        core_in_title = any(ph in title_norm for ph in core_phrases) or any(sl in title_norm for sl in core_slugs_ext if len(sl) >= 4)
+        core_in_snippet = any(ph in snippet_norm or ph in url_norm for ph in core_phrases) or any(sl in snippet_norm for sl in core_slugs_ext if len(sl) >= 5)
         full_in_title = (t_norm != core_norm) and (t_norm in title_norm)
 
         has_qualifiers = len(qualifiers) > 0
@@ -1406,7 +1420,9 @@ def compute_anchor_details(finding, target_spec):
             qual.append("qual:phrase_match")
             if has_qualifiers and n_q >= 1:
                 qual.append("qual:context_match")
-                score = min(0.91, 0.85 + min(0.06, qual_weight * 0.03))
+                # Anti-faux-positifs : un match en snippet seul reste sous le seuil `family:direct`
+                # (0.85) — seul un titre/slug (ou le graphe) peut confirmer la cible directe.
+                score = min(0.84, 0.80 + min(0.04, qual_weight * 0.02))
                 return {"score": round(score, 4), "qual_tags": sorted(set(qual)), "matched_qualifiers": matched_quals, "core_matched": True}
             return {"score": 0.62, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
 
@@ -1756,6 +1772,134 @@ def classify_and_tag(
         "matched_qualifiers": matched_qualifiers,
         "tags": sorted(all_tags),
     }
+
+
+def _chip_icon_from_label(label_dict, key, fallback):
+    raw = str(label_dict.get(key) or key)
+    parts = raw.split(" ", 1)
+    return parts[0] if parts and not parts[0].isascii() else fallback
+
+
+def build_display_chips(finding, max_chips=14):
+    """
+    Spec 06 (cahier UX §6.1) — Génère les micro-tags d'affichage (`display_chips`) d'une
+    découverte, prêts à être rendus comme pilules cliquables côté navigateur :
+    chaque chip porte `{kind, icon, label, token, tier}` où `token` est le fragment de
+    requête à injecter dans la barre Token-Chip au clic (ex. `colmar`, `@guomangu`,
+    `"developpeur web"`, `2021`, `art:code`).
+    Accepte aussi bien une ligne SQLite (tags sérialisés) qu'une feuille d'arbre
+    (tags_list) — 100 % déterministe, aucun parsing lourd côté client.
+    """
+    f = finding or {}
+    tags = f.get("tags_list") or parse_tags_field(f.get("tags"))
+    tag_set = set(tags)
+    title = str(f.get("title") or "")
+    value = str(f.get("value") or "")
+    url = str(f.get("url") or "")
+    snippet = str(f.get("snippet") or "")
+    blob = f"{title} {value} {snippet}"
+    blob_l = f" {normalize_text(blob)} "
+
+    chips = []
+    seen = set()
+
+    def _add(kind, icon, label, token, tier):
+        if len(chips) >= max_chips:
+            return
+        token = str(token or "").strip()
+        label = str(label or "").strip()
+        if not token or not label or token in seen:
+            return
+        seen.add(token)
+        chips.append({"kind": kind, "icon": icon, "label": label[:60], "token": token[:160], "tier": tier})
+
+    # --- Identifiants immuables & uniques (tier:unique, ambre) ---
+    ext_uid = str(f.get("external_uid") or "").strip()
+    if ext_uid:
+        _add("uid", "\U0001F194", f"UID {ext_uid}", ext_uid, "unique")
+    email_m = EMAIL_RE.search(value) or EMAIL_RE.search(blob)
+    if email_m:
+        _add("email", "✉️", email_m.group(0), email_m.group(0), "unique")
+    if "type:phone" in tag_set and value:
+        e164 = normalize_phone_e164(value)
+        if e164.get("ok"):
+            _add("phone", "📞", e164["e164"], e164["e164"], "unique")
+    handle_m = re.search(r"(?:^|\s)(@[a-zA-Z0-9._-]{2,35})(?=$|[\s)\],;:!?.\"'])", " " + blob)
+    if handle_m:
+        _add("handle", "@", handle_m.group(1), handle_m.group(1), "unique")
+    elif "type:username" in tag_set and value and "://" not in value and " " not in value and len(value) <= 40:
+        handle = value if value.startswith("@") else "@" + value
+        _add("handle", "@", handle, handle, "unique")
+    host = extract_host(url) or (value if DOMAIN_RE.match(value or "") else "")
+    if host:
+        _add("domain", "🌐", host, host, "unique")
+    if IPV4_RE.match(value or ""):
+        _add("ip", "🖧️", value, value, "unique")
+
+    # --- Cycle de vie & temps (Chrono-OSINT) ---
+    for field, icon, prefix in (
+        ("created_at_ext", "📅", "Créé"),
+        ("updated_at_ext", "🔄", "MAJ"),
+        ("closed_at_ext", "🧪", "Fermé"),
+    ):
+        raw_ts = str(f.get(field) or "").strip()
+        if not raw_ts:
+            continue
+        ym = re.match(r"(\d{4})(?:-(\d{2}))?", raw_ts)
+        if ym:
+            year = ym.group(1)
+            label = f"{prefix} : {ym.group(2) + '/' + year if ym.group(2) else year}"
+            _add("date", icon, label, year, "rare")
+    era = str(f.get("temporal_era") or "")
+    if era and era != "era:date_inconnue":
+        era_token = str(f.get("ref_year") or era.replace("era:", "")).strip()
+        _add("era", "🗓️", ERA_LABELS.get(era, era), era_token or era, "rare")
+
+    # --- Entités & attributs (lieux, métiers) — tier:common, bleu ardoise ---
+    loc_count = 0
+    for loc in sorted(KNOWN_LOCATIONS, key=len, reverse=True):
+        if loc_count >= 2:
+            break
+        if f" {loc} " in blob_l or f" {loc}," in blob_l or f" {loc}." in blob_l:
+            _add("location", "📍", loc.capitalize(), loc, "common")
+            loc_count += 1
+    role_count = 0
+    for role in sorted(MULTIWORD_ROLES, key=len, reverse=True):
+        if role_count >= 2:
+            break
+        if f" {role} " in blob_l:
+            token = f'"{role}"' if " " in role else role
+            _add("role", "💼", role.capitalize(), token, "common")
+            role_count += 1
+    if role_count < 2:
+        for role in sorted(SINGLE_ROLES, key=len, reverse=True):
+            if role_count >= 2:
+                break
+            if f" {role} " in blob_l:
+                _add("role", "💼", role.capitalize(), role, "common")
+                role_count += 1
+
+    if "qual:archived_offline" in tag_set:
+        _add("archive", "🛡️", "Scellé HMAC", "qual:archived_offline", "characteristic")
+    vitality = str(f.get("vitality_state") or "")
+    if vitality and vitality != "vitality:date_inconnue":
+        _add("vitality", "⏱️", VITALITY_LABELS.get(vitality, vitality), vitality, "characteristic")
+    year_m = YEAR_RE.search(blob)
+    if year_m:
+        _add("date", "📅", f"Année {year_m.group(1)}", year_m.group(1), "rare")
+    postal_m = POSTAL_RE.search(blob)
+    if postal_m:
+        _add("postal", "🏷️", f"CP {postal_m.group(1)}", postal_m.group(1), "rare")
+
+    # --- Classification & preuve — tier:characteristic ---
+    art = str(f.get("art_domain") or "")
+    if art and art != "art:general":
+        _add("art", _chip_icon_from_label(ART_LABELS, art, "🎨"), ART_LABELS.get(art, art), art, "characteristic")
+    dtype = str(f.get("data_type") or "")
+    if dtype and dtype != "type:web_page":
+        _add("type", _chip_icon_from_label(TYPE_LABELS, dtype, "🏷️"), TYPE_LABELS.get(dtype, dtype), dtype, "characteristic")
+
+    return chips
 
 
 def generate_identity_variants(target_spec, max_variants=8):

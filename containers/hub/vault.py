@@ -1546,6 +1546,14 @@ def _filter_findings_by_tags(findings, tags):
     return matched
 
 
+def _attach_display_chips(findings):
+    """Spec 06 (cahier UX §6.1) — ajoute `display_chips` à chaque finding retourné (léger, déterministe)."""
+    for f in findings or []:
+        if isinstance(f, dict) and "display_chips" not in f:
+            f["display_chips"] = taxonomy.build_display_chips(f)
+    return findings
+
+
 def search_vault(query="", category="", inv_id="", tags=None, limit=150):
     init_db()
     q = (query or "").strip()
@@ -1603,7 +1611,7 @@ def search_vault(query="", category="", inv_id="", tags=None, limit=150):
 
                     if req_tags:
                         findings = _filter_findings_by_tags(findings, req_tags)[:limit]
-                    return {"findings": findings, "archives": archives}
+                    return {"findings": _attach_display_chips(findings), "archives": archives}
 
                 # Fallback résilient LIKE si la syntaxe FTS5 échoue sur des caractères spéciaux
                 like_q = f"%{q}%"
@@ -1629,7 +1637,7 @@ def search_vault(query="", category="", inv_id="", tags=None, limit=150):
                 archives = [dict(r) for r in conn.execute(a_sql, a_params).fetchall()]
                 if req_tags:
                     findings = _filter_findings_by_tags(findings, req_tags)[:limit]
-                return {"findings": findings, "archives": archives}
+                return {"findings": _attach_display_chips(findings), "archives": archives}
 
             sql = "SELECT * FROM findings WHERE source != 'target_root'"
             params = []
@@ -1654,7 +1662,7 @@ def search_vault(query="", category="", inv_id="", tags=None, limit=150):
 
             if req_tags:
                 findings = _filter_findings_by_tags(findings, req_tags)[:limit]
-            return {"findings": findings, "archives": archives}
+            return {"findings": _attach_display_chips(findings), "archives": archives}
         finally:
             conn.close()
 
@@ -1662,6 +1670,51 @@ def search_vault(query="", category="", inv_id="", tags=None, limit=150):
 # ==============================================================================
 # Arbre Récursif Multi-Paliers, Compteurs de Tags & Reclassification
 # ==============================================================================
+def extend_investigation_root_target(inv_id, new_target):
+    """
+    Spec 06 (cahier UX §6.1, mode incrémental) — Fait évoluer la cible racine d'un dossier
+    existant (`target` + `dedup_key`) pour que la reclassification intègre les nouveaux
+    tags ajoutés comme qualificateurs (corroboration C(v)). Idempotent.
+    """
+    init_db()
+    new_target = str(new_target or "").strip()
+    if not inv_id or not new_target:
+        return False
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT id FROM findings WHERE inv_id = ? AND source = 'target_root' ORDER BY created_at ASC LIMIT 1",
+                (inv_id,),
+            ).fetchone()
+            if not row:
+                return False
+            root_id = row["id"]
+            already = conn.execute(
+                "SELECT id FROM findings WHERE inv_id = ? AND source = 'target_root' AND target = ?",
+                (inv_id, new_target),
+            ).fetchone()
+            if already:
+                return True
+            dedup_key = hashlib.sha256(f"{inv_id}|target_root|{new_target}".lower().encode("utf-8")).hexdigest()[:32]
+            conn.execute(
+                "UPDATE findings SET target = ?, dedup_key = ? WHERE id = ?",
+                (new_target, dedup_key, root_id),
+            )
+            conn.execute(
+                "UPDATE findings SET target = ? WHERE inv_id = ? AND source != 'target_root'",
+                (new_target, inv_id),
+            )
+            conn.execute(
+                "UPDATE vault_fts SET target = ? WHERE ref_type = 'finding' AND ref_id IN (SELECT id FROM findings WHERE inv_id = ?)",
+                (new_target, inv_id),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+
 def _resolve_investigation_target(conn, inv_id):
     if not inv_id:
         return ""
