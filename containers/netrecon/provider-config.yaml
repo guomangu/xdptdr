@@ -1,0 +1,8 @@
+# LOT 8 — Configuration subfinder : UNIQUEMENT les sources passives sans clé API.
+# (les sources nécessitant une clé sont laissées vides : subfinder les ignore)
+crtsh: []
+hackertarget: []
+rapiddns: []
+waybackarchive: []
+anubis: []
+alienvault: []

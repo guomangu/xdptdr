@@ -1,0 +1,31 @@
+# LOT 8 — Micro-conteneur NetRecon (port interne 8095) : subfinder + httpx (Go statiques)
+# Multi-stage : build Go -> image finale alpine:3.20 + python3 (wrapper stdlib)
+# Budget RAM cible : 96m · sources passives UNIQUEMENT sans clé API (provider-config.yaml)
+FROM docker.io/library/golang:1.23-alpine AS gobuild
+
+RUN apk add --no-cache git build-base && \
+    go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest && \
+    go install github.com/projectdiscovery/httpx/cmd/httpx@latest
+
+FROM docker.io/library/alpine:3.20
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NETRECON_PORT=8095
+
+RUN apk add --no-cache python3 ca-certificates && \
+    mkdir -p /opt/netrecon
+
+COPY --from=gobuild /go/bin/subfinder /usr/local/bin/subfinder
+COPY --from=gobuild /go/bin/httpx /usr/local/bin/httpx
+
+WORKDIR /opt/netrecon
+COPY worker.py /opt/netrecon/worker.py
+COPY jsonl.py /opt/netrecon/jsonl.py
+COPY provider-config.yaml /opt/netrecon/provider-config.yaml
+
+EXPOSE 8095
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8095/health || exit 1
+
+ENTRYPOINT ["python3", "/opt/netrecon/worker.py"]
