@@ -9,6 +9,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 - **10 conteneurs** orchestrés par `compose.yml` et `osint-stack.sh` :
   - **Passerelle réseau unique** : `sentinel-dvpn` (`:3845`) porte `/dev/net/tun`, le Kill Switch `iptables` et publie sur `127.0.0.1` les ports opérateur (`8090`, `3845`, `5001`, `8080`, `8000`).
   - **8 conteneurs en `network_mode: "service:sentinel-dvpn"`** : `spiderfoot-osint` (`:5001`), `searxng-osint` (`:8080`), `archivebox-osint` (`:8000`), `osint-hub` (`:8090`, `128m`), `osint-socmint` (`:8091`, `192m`), `osint-renderer` (`:8092`, `384m`), `osint-forensics` (`:8093`, `128m`), `osint-tor` (`:9050` SOCKS5h interne, `96m`, `read_only: true`).
+  - **LOT 1–8** : `osint-tor` expose aussi le **ControlPort `:9051`** (NEWNYM) ; deux nouveaux micro-services internes `osint-darkweb` (`:8094`, `128m`, zéro clé API) et `osint-netrecon` (`:8095`, `96m`, subfinder+httpx) ; `spiderfoot`/`archivebox`/`portainer` passent sous le **profil Compose `full`** (cœur `light` par défaut, `STACK_PROFILE=full` ou `./osint-stack.sh up full`).
   - **1 conteneur d'administration isolé (bridge local)** : `osint-portainer` (`127.0.0.1:9000`).
 - **Communication inter-services** :
   - Tous les services partageant `service:sentinel-dvpn` se parlent en **loopback `127.0.0.1:<port>`**.
@@ -19,8 +20,8 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 ## 2. Invariants critiques (NE JAMAIS CASSER)
 
 1. **Zéro dépendance `pip` dans `osint-hub` et `sentinel-dvpn/webui.py` & Front-end modulaire (≤ 500 lignes/fichier)** :
-   - Tous les modules de `containers/hub/` (`app.py`, `http_router.py`, `investigation_service.py`, `export_service.py`, `vault.py`, `vault_schema.py`, `vault_crypto.py`, `vault_correlator.py`, `raw_extractor.py`, `pivot_playbooks.py`, `sse_bus.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `deep_sources.py`, `darkweb.py`, `apikeys.py`, `mcp_server.py`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
-   - Tout nouveau fichier `.py` ajouté dans `containers/hub/` **DOIT** être ajouté via une directive `COPY` explicite dans `containers/hub/Containerfile`.
+   - Tous les modules de `containers/hub/` (`app.py`, `http_router.py`, `investigation_service.py`, `export_service.py`, `vault.py`, `vault_schema.py`, `vault_crypto.py`, `vault_correlator.py`, `raw_extractor.py`, `pivot_playbooks.py`, `sse_bus.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `deep_sources.py`, `darkweb.py`, `apikeys.py`, `mcp_server.py`, `tor_control.py`, `keyless_cache.py`, `keyless_providers.py`, `connector_result.py`, `vault_storage.py` et le package `connectors/`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
+   - Tout nouveau fichier `.py` ajouté dans `containers/hub/` **DOIT** être ajouté via une directive `COPY` explicite dans `containers/hub/Containerfile`. (y compris le package `connectors/` via `COPY connectors /opt/osint-hub/connectors`)
    - L'interface graphique centrale est **strictement modulaire orientée composants** (`containers/hub/index.html` + `containers/hub/static/css/*.css` + `containers/hub/static/js/*.js`), **sans bundler**, live-mounted dans `compose.yml`, et **chaque fichier front-end doit rester ≤ 500 lignes** (vérifié automatiquement par `tests/test_modular_ui.py`).
 2. **Portabilité totale par copier-coller** :
    - Zéro chemin absolu codé en dur dans les sources. Toutes les données résident dans `HUB_DATA_DIR=/data` (`./hub-data`).
@@ -64,6 +65,11 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `POST` | `/api/forensics/inspect` | `{url, inv_id?, target?}` | Appel `doc-forensics` (`:8093` ExifTool + Poppler + OCR) + injection Coffre. |
 | `POST` | `/api/deep/enrich` | `{source: "git"\|"pgp"\|"crtsh"\|"wayback"\|"telegram"\|"pastes"\|"all", query, inv_id?, target?, platform?, is_dead?}` | Déclenche les connecteurs Deep Web gratuits sans clé API (`deep_sources.py`) + injection Coffre. |
 | `POST` | `/api/darkweb/search` | `{query?, onion_url?, allow_onion_fetch?: false, inv_id?, target?}` | Mode passif Ahmia par défaut (`domain:darkweb`, `src:ahmia`), ou mode actif `.onion` v3 opt-in via SOCKS5h (`osint-tor:9050`) scellé `SHA-256 + HMAC-SHA256`. |
+| `POST` | `/api/darkweb/search` *(LOT 2)* | idem + moteurs `darkweb:8094` d'abord | Le micro-service `darkweb` (Ahmia/Torch/Haystak/Tor66, zéro clé) est interrogé **d'abord** ; repli sur le mode passif local Ahmia si indisponible. Chaque hit publie `darkweb_hit` (SSE) + ingère un `ConnectorResult` dans le Coffre. |
+| `POST` | `/api/socmint/callback` | `ConnectorResult` ou `{results: [...]}`, `inv_id?` (corps ou query string) | **LOT 4** — réception des hits streamés par `socmint-worker` (`/enum/*`) : ingestion Coffre + SSE `socmint_hit` + `finding.upserted`. |
+| `POST` | `/api/archive/snapshot` | `{url, inv_id?, target?, use_tor?}` | **LOT 6** — snapshot SingleFile (HTML autonome gzip + SHA-256) via `renderer:8092/snapshot`, analyse forensique `forensics:8093/inspect-local`, preuve `hub-data/snapshots/` scellée HMAC-SHA256 dans le Coffre (`vault.store_snapshot_archive`). |
+| `POST` | `/api/pivot/zero-key` | `{inv_id, entity_type, entity_value, max_depth?, target?}` | **LOT 7** — playbook `zero_key_auto_pivot` : BFS de pivots zero-key (socmint/darkweb/keyless), profondeur max 3, dédup `(type, valeur)` par investigation, résultats en `pivot_queue`. |
+| `POST` | `/api/deep/enrich` | `source` += `keyless` \| `internetdb` \| `ripestat` \| `doh` \| `otx` \| `connectors` | **LOT 3/5** — sources publiques zero-key (`keyless_providers.py`) ou exécution via le registre de connecteurs auto-découverts (`connectors/registry.py`, zero-key d'abord). |
 
 ### B. Coffre OSINT, Arbre Récursif, Taxonomie, Graphe & Archives
 | Méthode | Endpoint | Paramètres / Corps | Réponse & comportement |
@@ -192,6 +198,8 @@ term_index(
   first_seen TEXT, last_seen TEXT
 );
 
+-- LOT 1 : cache keyless persistant dans hub-data/keyless_cache.db (SQLite WAL, TTL par source,
+--   géré par keyless_cache.py ; rotation Tor NEWNYM sur 403/429 via tor_control.py)
 -- Cache persistant des appels externes réussis (SearXNG, Maigret, Holehe, Web-Check, Forensics)
 external_call_cache(
   call_key TEXT PRIMARY KEY, engine TEXT NOT NULL, query_norm TEXT NOT NULL,
@@ -208,7 +216,7 @@ external_call_cache(
 # 1. Contrôle syntaxique complet (shell + Python) + suite de tests unitaires
 bash -n osint-stack.sh
 sh -n sentinel-entrypoint.sh
-python3 -m py_compile containers/hub/*.py containers/sentinel/webui.py containers/socmint/worker.py containers/renderer/renderer.py containers/forensics/forensics.py
+python3 -m py_compile containers/hub/*.py containers/hub/connectors/*.py containers/sentinel/webui.py containers/socmint/*.py containers/renderer/*.py containers/forensics/forensics.py containers/darkweb/*.py containers/netrecon/*.py
 python3 -m unittest discover -s tests -v
 find containers tests -name "__pycache__" -exec rm -rf {} +
 podman-compose -f compose.yml config >/dev/null

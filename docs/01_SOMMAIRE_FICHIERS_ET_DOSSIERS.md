@@ -47,6 +47,12 @@ osint/
 │   │   ├── deep_sources.py                    # Connecteurs Deep Web gratuits sans clé API (Git commits & .keys, PGP HKP, crt.sh, Wayback CDX, Telegram t.me/s/, Pastes)
 │   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
 │   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
+│   │   ├── tor_control.py                     # LOT 1 : client asyncio ControlPort Tor (SIGNAL NEWNYM, cooldown 10 s) + rotation sur 403/429
+│   │   ├── keyless_cache.py                   # LOT 1 : cache SQLite WAL keyless_cache.db (TTL par source) + file backoff exponentiel
+│   │   ├── keyless_providers.py               # LOT 3 : 6 sources Clearnet zero-key (InternetDB, crt.sh, Wayback, RIPEstat, DoH, OTX)
+│   │   ├── connector_result.py                # LOT 2/5 : contrat ConnectorResult + ingestion native Coffre/SSE
+│   │   ├── vault_storage.py                   # LOT 5 : couche pure d'accès SQLite (WAL) extraite de vault.py
+│   │   └── connectors/                        # LOT 5 : plugins auto-découverts (base.py, registry.py, keyless_net.py, darkweb_search.py, netrecon.py)
 │   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 9 outils OSINT (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
 │   │   ├── index.html                         # Coque HTML modulaire (≤ 500 lignes) : Topbar, Rail gauche, Investigation 3 blocs, Coffre & Archives, Rail droit
 │   │   └── static/                            # Interface orientée composants (zéro bundler, live-mounted, ≤ 500 lignes par fichier)
@@ -63,16 +69,36 @@ osint/
 │   ├── socmint/                               # [SERVICE #6] Micro-service SOCMINT (:8091 interne)
 │   │   ├── Containerfile                      # Maigret (pseudos) + Holehe (e-mails), mem_limit: 192m
 │   │   └── worker.py                          # API interne /health, /lookup/username, /lookup/email
+│   │       # LOT 4 : + /enum/username, /enum/email (signatures_lite.json, semaphore 10, use_tor optionnel)
+│   ├── signatures.py                      # LOT 4 : moteur de signatures déclaratives (asyncio, stdlib pur)
+│   ├── torproxy.py                        # LOT 4 : client SOCKS5h stdlib (ATYP=0x03, zéro fuite DNS)
+│   └── signatures_lite.json               # LOT 4 : base déclarative <= 300 plateformes (url_template, exist/missing regex)
 │   │
 │   ├── renderer/                              # [SERVICE #7] Micro-service Rendu SPA (:8092 interne)
 │   │   ├── Containerfile                      # Chromium headless à la demande, mem_limit: 384m, shm_size: 256m
 │   │   └── renderer.py                        # API interne /health, /render (DOM + screenshot PNG base64)
+│   │       # LOT 6 : + /snapshot (SingleFile gzip + SHA-256 dans hub-data/snapshots/)
+│   └── singlefile.py                      # LOT 6 : HTML autonome (data: URI bornés) + flags proxy Tor .onion (stdlib pur)
 │   │
 │   ├── forensics/                             # [SERVICE #8] Micro-service Document Forensics (:8093 interne)
 │   │   ├── Containerfile                      # Alpine 3.20 + ExifTool + Poppler + Tesseract OCR (fra/eng), mem_limit: 128m
 │   │   └── forensics.py                       # API interne /health, /inspect (EXIF/GPS + texte PDF/OCR + entités)
+│       # LOT 6 : + /inspect-local (snapshot .html.gz : SHA-256 vs nom de fichier, métadonnées, horodatage)
 │   │
 │   └── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
+│   ├── darkweb/                              # [SERVICE #10] Micro-service Dark Web zero-key (:8094 interne, 128m)
+│   │   ├── Containerfile                      # python:3.12-alpine + aiohttp/aiohttp-socks/bs4/lxml
+│   │   ├── worker.py                          # /health, /search, /crawl (aiohttp)
+│   │   ├── engines.py                         # adaptateurs Ahmia/Torch/Haystak/Tor66 (SOCKS5h)
+│   │   ├── crawler.py                         # mini-crawler .onion v3 (15 s, 1 Mo, dédup URL+SHA-256)
+│   │   ├── extractor.py                       # extraction .onion v3/e-mails/PGP/BTC/XMR (stdlib pur)
+│   │   ├── engine_runner.py                   # gather(return_exceptions=True) + sémaphores
+│   │   └── schemas.py                         # contrat ConnectorResult
+│   └── netrecon/                             # [SERVICE #11] Micro-service NetRecon (:8095 interne, 96m)
+│       ├── Containerfile                      # multi-stage Go (subfinder+httpx statiques) sur alpine:3.20
+│       ├── worker.py                          # /health, /recon/domain (asyncio.create_subprocess_exec)
+│       ├── jsonl.py                           # parsing JSONL httpx -> ConnectorResult (stdlib pur)
+│       └── provider-config.yaml               # sources subfinder 100 % passives sans clé
 │       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
 ├── tests/                                     # 13 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
@@ -89,6 +115,15 @@ osint/
 │   ├── test_raw_extractor.py                  # Lot 2 : nettoyage HTML, validation Luhn/mod97, entités composées & score contextuel S_ctx
 │   ├── test_pivot_playbooks.py                # Lot 3 : matrice des playbooks multi-connecteurs & déduplication pivot_queue
 │   └── test_async_actions_sse.py              # Lot 4 : POST /api/actions/dispatch (jamais 409), triage serveur & bus SSE borné (maxlen=256)
+│   # --- Amélioration autonome LOT 1-8 (8 nouvelles suites) ---
+│   ├── test_tor_control_and_cache.py          # LOT 1 : NEWNYM (250 OK, cooldown 10 s), cache WAL TTL, backoff 403/429
+│   ├── test_darkweb_keyless.py                # LOT 2 : .onion v3, ConnectorResult, résilience moteurs, routage hub
+│   ├── test_keyless_providers.py              # LOT 3 : 6 sources zero-key mockées, cache, rotation Tor sur 403
+│   ├── test_socmint_keyless.py                # LOT 4 : signatures lite, semaphore, use_tor, enum e-mail passif
+│   ├── test_connector_registry.py             # LOT 5 : découverte plugins, priorité zero-key, vault_storage
+│   ├── test_renderer_singlefile.py            # LOT 6 : SingleFile gzip+SHA-256, /inspect-local, profils compose
+│   ├── test_zero_key_pivot.py                 # LOT 7 : playbook zero_key_auto_pivot + confiance agrégée
+│   └── test_netrecon_parser.py                # LOT 8 : JSONL httpx -> ConnectorResult -> raw_extractor/Coffre
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations
@@ -99,7 +134,7 @@ osint/
 │   └── 05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md # Facette 4 : Podman, dVPN, micro-services & HMAC
 │
 └── [DONNÉES PERSISTANTES AU RUNTIME — PORTABLES PAR COPIER-COLLER]
-    ├── hub-data/                              # osint_vault.db (SQLite WAL+FTS5 + term_index), investigations.json, vault_secret.key (0600), api_keys.json (0600), archives/
+    ├── hub-data/                              # osint_vault.db (WAL+FTS5+term_index), keyless_cache.db (LOT 1), investigations.json, vault_secret.key (0600), api_keys.json (0600), archives/, snapshots/ (LOT 6)
     ├── spiderfoot-data/                       # Base SQLite SpiderFoot, logs, cache
     ├── searxng-data/                          # settings.yml (format JSON activé)
     ├── archivebox-data/                       # Snapshots ArchiveBox (Readability + Wget + SQLite)
@@ -124,6 +159,10 @@ osint/
 | 8 | `doc-forensics` | `osint-forensics` | `localhost/osint-forensics:local` | `service:sentinel-dvpn` | `8093` (interne uniquement) | `128m` | `tmpfs:/tmp` |
 | 9 | `osint-tor` | `osint-tor` | `localhost/osint-tor:local` | `service:sentinel-dvpn` | `9050` (SOCKS5 interne uniquement) | `96m` (`read_only`) | `tmpfs:/var/lib/tor` |
 | 10 | `portainer` | `osint-portainer` | `docker.io/portainer/portainer-ce:latest` | Bridge local | `127.0.0.1:9000` | — | `./portainer-data` |
+| 10 | `darkweb` | `osint-darkweb` | `localhost/osint-darkweb:local` | `service:sentinel-dvpn` | `8094` (interne uniquement) | `128m` | `tmpfs:/tmp` |
+| 11 | `netrecon` | `osint-netrecon` | `localhost/osint-netrecon:local` | `service:sentinel-dvpn` | `8095` (interne uniquement) | `96m` | `tmpfs:/tmp` |
+
+> **Profils Compose (LOT 6)** : `spiderfoot`, `archivebox` et `portainer` portent `profiles: ["full"]` — le démarrage standard (`./osint-stack.sh`) ne lance que le cœur léger (hub, sentinel, searxng, darkweb, socmint, renderer, forensics, tor, netrecon) ; `./osint-stack.sh up full` (ou `STACK_PROFILE=full`) ajoute les services lourds.
 
 ---
 

@@ -4,6 +4,16 @@ Ce dossier contient **l'intégralité de la plateforme OSINT V2** (**10 conteneu
 
 ---
 
+## Mode « Zero-API-Key Out-of-the-Box » & profils de démarrage (amélioration autonome LOT 1–8)
+
+La stack fonctionne **sans aucune clé API** : les collecteurs publics sans authentification s'exécutent toujours en priorité (Shodan InternetDB, crt.sh, Wayback CDX, RIPEstat, DNS-over-HTTPS, OTX public, moteurs `.onion` Ahmia/Torch/Haystak/Tor66 via Tor, signatures SOCMINT déclaratives, subfinder+httpx en sources passives). Les clés commerciales éventuelles (`github`, `virustotal`, `shodan`, `hunter`, `hibp`) ne servent que d'enrichissement **optionnel secondaire**.
+
+- **Profil `light` (par défaut)** : cœur ultra-léger — `sentinel-dvpn`, `osint-hub`, `searxng`, `darkweb` (8094 interne), `socmint-worker` (8091), `headless-renderer` (8092), `doc-forensics` (8093), `osint-tor` (9050 SOCKS5 + 9051 ControlPort), `netrecon` (8095 interne). **Aucun port interne n'est publié sur l'hôte.**
+- **Profil `full`** : `./osint-stack.sh up full` (ou `STACK_PROFILE=full`) ajoute les services lourds SpiderFoot (5001), ArchiveBox (8000) et Portainer (9000).
+- **Rotation Tor NEWNYM** : `containers/hub/tor_control.py` pilote le ControlPort 9051 (`AUTHENTICATE ""` + `SIGNAL NEWNYM`, cooldown 10 s) et déclenche automatiquement une rotation sur HTTP 403/429, avec backoff exponentiel `min(30, 2^n + jitter)` et cache SQLite WAL `hub-data/keyless_cache.db` (TTL par source : 3600 s InternetDB, 86400 s crt.sh, 1800 s Dark Web…).
+- **Snapshots forensiques SingleFile** : `POST /api/archive/snapshot` capture une page en **HTML autonome compressé (gzip) + SHA-256** dans `hub-data/snapshots/`, analysée par `doc-forensics` et scellée **HMAC-SHA256** dans le Coffre.
+- **Connecteurs auto-découverts** : `containers/hub/connectors/` (registre `registry.py`, bonus de priorité aux connecteurs zero-key), contrat JSON unifié `ConnectorResult` ingéré nativement par le Coffre et le bus SSE.
+
 ## Démarrage rapide (1 seule commande)
 
 ```bash
@@ -28,6 +38,8 @@ Ce script unique installe les dépendances système (`podman`, `podman-compose`,
 | **🧑‍💻 socmint-worker** | `127.0.0.1:8091` *(interne)* | Recherche moderne de pseudos (*Maigret*) & e-mails (*Holehe*) — piloté par le Hub (`192m` RAM) |
 | **📸 headless-renderer** | `127.0.0.1:8092` *(interne)* | Rendu JS/SPA & captures visuelles PNG (*Chromium headless*) — piloté par le Hub (`384m` RAM) |
 | **🔬 doc-forensics** | `127.0.0.1:8093` *(interne)* | Extraction EXIF/GPS, texte PDF & OCR (*ExifTool + Poppler + Tesseract*) — piloté par le Hub (`128m` RAM) |
+| **🕸️ darkweb-worker** | `127.0.0.1:8094` *(interne)* | Moteurs `.onion` 100 % sans clé (Ahmia/Torch/Haystak/Tor66 via Tor) + mini-crawler v3 — piloté par le Hub (`128m` RAM) |
+| **🌐 netrecon-worker** | `127.0.0.1:8095` *(interne)* | `subfinder` + `httpx` (binaires Go statiques, sources passives keyless) — piloté par le Hub (`96m` RAM) |
 | **🧅 osint-tor** | `127.0.0.1:9050` *(interne)* | Démon Tor SOCKS5h confiné `Tor-over-VPN` pour recherche & archivage `.onion` v3 (`96m` RAM, read-only) |
 | **🐳 Portainer CE** | `http://127.0.0.1:9000` | Administration visuelle des 10 conteneurs, logs et ressources |
 
