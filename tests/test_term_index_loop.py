@@ -357,5 +357,80 @@ class TestReliabilityChain(unittest.TestCase):
         self.assertGreater(portrait["reliability"]["reliability_pct"], 0)
 
 
+class TestNamePairingLearning(unittest.TestCase):
+    """Boucle nom+prénom : « guillaume anguenot » apprend guillaume ↔ anguenot (kind=name),
+    et chaque clic « Rechercher » rattache les termes appris au dossier (Organiser par : Noms)."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        os.environ["HUB_DATA_DIR"] = self._tmpdir.name
+        import vault
+        import app
+        importlib.reload(vault)
+        importlib.reload(app)
+        self.vault = vault
+        self.app = app
+        self.vault.init_db()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_learn_name_pairing_person(self):
+        vault = self.vault
+        n = vault.learn_name_pairing("guillaume anguenot colmar 68000")
+        self.assertEqual(n, 2)
+        g = vault.get_term("guillaume")
+        a = vault.get_term("anguenot")
+        self.assertEqual(g["kind"], "name")
+        self.assertEqual(g["label"], "Nom complet : guillaume anguenot")
+        self.assertEqual(g["expansions"], ["anguenot"])
+        self.assertEqual(a["expansions"], ["guillaume"])
+        # co-occurrences CP <-> ville apprises en parallèle (boucle termes classique)
+        vault.learn_cooccurrences_from_text("guillaume anguenot colmar 68000", source="query")
+        self.assertIn("colmar", vault.get_term("68000")["expansions"])
+
+    def test_learn_name_pairing_ignores_non_person(self):
+        vault = self.vault
+        self.assertEqual(vault.learn_name_pairing("68 000 colmar"), 0)
+        self.assertEqual(vault.learn_name_pairing("guillaume"), 0)
+        self.assertEqual(vault.learn_name_pairing(""), 0)
+        self.assertIsNone(vault.get_term("guillaume"))
+
+    def test_investigation_learns_pairing_and_groups_terms_by_inv(self):
+        vault = self.vault
+        app = self.app
+        app.searxng_search = lambda q, **k: {"ok": True, "query": q, "count": 0, "results": [], "entities": {}}
+        app.sf_start_scan = lambda *a, **k: {"ok": False, "error": "désactivé en test"}
+        app.get_global_health = lambda: {"services": {"sentinel": {"interfaces": [], "killswitch": {"active": False}, "public_ip": {"ip": "Inconnue"}}}}
+        app.run_socmint_async = lambda *a, **k: 0
+        app.enrich_email_gravatar = lambda *a, **k: 0
+        app.run_person_enrichments_async = lambda *a, **k: 0
+        app.run_github_enrichment_async = lambda *a, **k: 0
+        app.run_deep_sources_async = lambda *a, **k: None
+        app.run_auto_forensics_async = lambda *a, **k: None
+        vault.archive_batch_async = lambda *a, **k: 0
+        vault._run_webcheck_async = lambda *a, **k: None
+        res = app.perform_investigation(
+            "guillaume anguenot colmar 68 000",
+            run_searx=False, run_sf=False, auto_archive=False, auto_forensics=False, autopivot_depth=0,
+        )
+        self.assertTrue(res["ok"])
+        inv_id = res["investigation"]["id"]
+        g = vault.get_term("guillaume")
+        self.assertEqual(g["kind"], "name")
+        self.assertEqual(g["expansions"], ["anguenot"])
+        self.assertEqual(g["inv_id"], inv_id)
+        groups = vault.get_terms_for_inv(inv_id=inv_id)["groups"]
+        self.assertIn("name", groups)
+        name_terms = {t["term"] for t in groups["name"]}
+        self.assertIn("guillaume", name_terms)
+        self.assertIn("anguenot", name_terms)
+        labels = {t["term"]: t["label"] for t in groups["name"]}
+        self.assertEqual(labels["guillaume"], "Nom complet : guillaume anguenot")
+        # autocomplete retrouve le token appris
+        sugg = vault.search_terms("angu")
+        self.assertIn("anguenot", [t["term"] for t in sugg])
+
+
 if __name__ == "__main__":
     unittest.main()

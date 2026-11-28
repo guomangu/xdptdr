@@ -268,15 +268,6 @@
   .chance-track { width: 42px; height: 5px; border-radius: 999px; background: var(--deep); overflow: hidden; display: inline-block; }
   .chance-fill { height: 100%; border-radius: 999px; display: block; }
 
-  .portrait-card {
-    background: var(--card);
-    border: 1px solid rgba(56,189,248,0.45); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px;
-  }
-  .portrait-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 10px; }
-  .portrait-box { background: var(--deep); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
-  .art-bar-row { display: flex; align-items: center; gap: 8px; margin-top: 5px; font-size: 0.76rem; }
-  .art-bar-track { flex: 1; height: 6px; background: var(--deep); border-radius: 999px; overflow: hidden; }
-  .art-bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #a78bfa); border-radius: 999px; }
 
   .omni-hints { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; font-size: 0.75rem; align-items: center; }
   .omni-hint-chip {
@@ -331,8 +322,6 @@
     padding: 12px 14px; margin-bottom: 14px;
   }
   .rail-card h4 { margin: 0 0 8px; font-size: 0.82rem; font-weight: 700; }
-  .rail-card .portrait-card { background: transparent; border: none; padding: 0; margin: 0; }
-  .rail-card .portrait-grid { grid-template-columns: 1fr; }
 
   /* Barre Token-Chip sticky */
   .flux-header {
@@ -614,24 +603,26 @@
   <!-- ==================== FLUX CENTRAL « Twitter-like » & Boucle Tag-Driven (Spec 06) ==================== -->
   <div id="tab-flux" class="tab-panel active">
     <div class="flux-header" id="flux-header">
-      <div class="tokenbar-row">
+      <div class="token-zone" id="zone-input">
+        <span class="token-zone-label">✏️ Barre de recherche</span>
+        <div class="tokenbar-row" style="flex:1; min-width:0;">
         <span class="tokenbar-icon">#</span>
         <input type="text" id="flux-input" autocomplete="off" placeholder="Ajouter un terme recherché : nom, lieu, @pseudo, CP, année, métier… ( / )" oninput="scheduleFluxParse()" onkeydown="if(event.key==='Enter'){event.preventDefault();fluxAddInputToken();}">
-        <button class="sec sm" onclick="fluxAddInputToken()" title="Ajouter le terme saisi aux termes recherchés">＋</button>
+        <button class="sec sm" onclick="fluxAddInputToken()" title="Ajouter le terme saisi aux tags validés">＋</button>
+        </div>
       </div>
       <div class="token-zone" id="zone-active">
-        <span class="token-zone-label">🔍 Termes recherchés</span>
+        <span class="token-zone-label">✅ Tags validés</span>
         <div class="token-chips" id="token-chips-active"><span class="muted" style="font-size:0.76rem;">—</span></div>
       </div>
       <div class="token-zone" id="zone-excluded">
-        <span class="token-zone-label">🚫 Termes refusés</span>
+        <span class="token-zone-label">🚫 Tags refusés</span>
         <div class="token-chips" id="token-chips-excluded"><span class="muted" style="font-size:0.76rem;">—</span></div>
       </div>
       <div id="flux-parse-preview" class="flux-parse-preview" style="display:none;"></div>
       <div id="flux-autocomplete" class="flux-autocomplete" style="display:none;"></div>
       <div class="tokenbar-actions">
-        <button id="btn-flux-complete" onclick="fluxComplete()">➕ Compléter la recherche</button>
-        <button class="sec" onclick="fluxPivot()">🔀 Pivoter</button>
+        <button id="btn-flux-complete" onclick="fluxComplete()" title="Lancer la recherche — les tags saisis passent en « Tags validés »">🔍 Rechercher</button>
         <button class="sec" onclick="fluxNew()">🆕 Nouveau dossier</button>
         <label class="chk" style="font-size:0.76rem;"><input type="checkbox" id="chk-autocomplete" onchange="HubState.autoCompleteOnTagClick=this.checked"> Auto-complétion au clic sur un tag</label>
         <span class="muted" id="flux-inv-label" style="font-size:0.76rem;"></span>
@@ -720,7 +711,6 @@
     <div id="active-investigation-area" style="display:none;">
       <div id="autopivot-live-bar" style="display:none; margin-bottom:12px; padding:10px 14px; background:rgba(56,189,248,0.09); border:1px solid var(--accent); border-radius:10px; font-size:0.84rem;"></div>
       <div id="search-correlations-banner"></div>
-      <div id="search-portrait-card" class="portrait-card" style="display:none;"></div>
       <div class="grid-2">
         <div>
           <div class="card">
@@ -822,7 +812,6 @@
       </div>
     </div>
 
-    <div id="vault-portrait-card" class="portrait-card" style="display:none;"></div>
 
     <div class="grid-2">
       <div class="card">
@@ -1120,7 +1109,6 @@
 
   <aside class="rail-right" id="rail-right">
     <div class="rail-card" id="flux-opsec"><h4>🛡️ État VPN / OpSec</h4><div class="muted" style="font-size:0.78rem;">Chargement…</div></div>
-    <div class="rail-card" id="flux-portrait-card" style="display:none;"></div>
     <div class="rail-card"><h4>🔑 Clés uniques du dossier</h4><div id="flux-keys" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
     <div class="rail-card"><h4>📈 Tendances du dossier</h4><div id="flux-top-tags" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
   </aside>
@@ -2066,12 +2054,10 @@ function setSearchTreeAxis(axis) {
 async function loadSearchTree() {
   if (!_activeInv || !_activeInv.id) return;
   const tagsParam = Array.from(_searchSelectedTags).join(',');
-  const [treeData, tagsData, portraitData] = await Promise.all([
+  const [treeData, tagsData] = await Promise.all([
     api('/api/vault/tree?inv_id=' + encodeURIComponent(_activeInv.id) + '&axis=' + encodeURIComponent(_searchTreeAxis) + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '')),
     api('/api/vault/tags?inv_id=' + encodeURIComponent(_activeInv.id)),
-    api('/api/investigations/' + encodeURIComponent(_activeInv.id) + '/portrait'),
   ]);
-  renderPortraitCard('search-portrait-card', portraitData);
   _renderSearchTreePayload(treeData, tagsData);
 }
 
@@ -2438,71 +2424,6 @@ async function confirmProfileHyp(invId, findingId, profilePath, action) {
   }
 }
 
-function renderPortraitCard(containerId, portrait) {
-  const el = document.getElementById(containerId);
-  if (!el) return;
-  if (!portrait || !portrait.ok || !portrait.total_findings) {
-    el.style.display = 'none';
-    return;
-  }
-  const dom = portrait.dominant_profile || {};
-  const uk = portrait.unique_keys || {};
-  const keyItems = [
-    ...(uk.emails || []).slice(0, 4).map(v => ({icon: '✉️', val: v, label: v})),
-    ...(uk.phones || []).slice(0, 2).map(v => ({icon: '📞', val: v, label: v})),
-    ...(uk.domains || []).slice(0, 3).map(v => ({icon: '🌐', val: v, label: v})),
-    ...(uk.ssh_keys || []).slice(0, 2).map(v => ({icon: '🔐', val: v, label: v.slice(0, 22) + '…'})),
-    ...(uk.pgp_keys || []).slice(0, 2).map(v => ({icon: '🗝️', val: v, label: v.slice(0, 16) + '…'})),
-  ];
-  const arts = (portrait.art_distribution || []).slice(0, 4);
-  const tb = portrait.temporal_bounds || {};
-  const locs = (portrait.locations || []).slice(0, 4);
-  const domPct = dom.chance_pct || 0;
-  const domCol = domPct >= 80 ? '#22c55e' : (domPct >= 50 ? '#38bdf8' : '#f59e0b');
-
-  el.style.display = 'block';
-  el.innerHTML = `
-    <div class="row" style="justify-content:space-between; gap:10px; align-items:center;">
-      <div>
-        <div class="muted" style="font-size:0.74rem; text-transform:uppercase; letter-spacing:0.05em;">🧬 Fiche Portrait Auto-Assemblée · Sous-Profil Dominant</div>
-        <div style="font-size:1.02rem; font-weight:700; color:var(--text); margin-top:2px;">${esc(dom.label || portrait.target || 'Profil Principal')}</div>
-      </div>
-      <div class="row" style="gap:8px;">
-        <span class="chance-meter"><span class="chance-track"><span class="chance-fill" style="width:${Math.min(100, Math.max(5, domPct))}%; background:${domCol};"></span></span><span style="color:${domCol};">${domPct}% chance</span></span>
-        ${portrait.reliability && portrait.reliability.sources_total ? `<span class="chance-meter" title="Fiabilité quantifiée de la chaîne tags -> sources -> profil (${portrait.reliability.validated_sum} tags validés, ${portrait.reliability.sources_corroborated}/${portrait.reliability.sources_total} sources corroborées)"><span class="chance-track"><span class="chance-fill" style="width:${portrait.reliability.reliability_pct}%; background:${portrait.reliability.reliability_pct >= 75 ? '#00ba7c' : (portrait.reliability.reliability_pct >= 45 ? '#ffad1f' : '#71767b')};"></span></span><span>🔗 ${portrait.reliability.reliability_pct}%</span></span>` : ''}
-        <span class="badge b-info">${portrait.total_findings} traces</span>
-        ${portrait.unresolved_conflicts ? `<span class="badge b-warn" style="cursor:pointer;" onclick="openGraphForInv('${esc(portrait.inv_id || '')}')">⚖️ ${portrait.unresolved_conflicts} conflit(s)</span>` : ''}
-      </div>
-    </div>
-    <div class="portrait-grid">
-      <div class="portrait-box">
-        <div class="muted" style="font-size:0.74rem; font-weight:600; margin-bottom:6px;">🔑 Clés Uniques (Pivot en 1 clic)</div>
-        ${keyItems.length ? `<div class="row" style="gap:5px; flex-wrap:wrap;">${keyItems.map(k => {
-          const pk = regData(k.val);
-          return `<span class="badge" style="background:rgba(245,158,11,0.16); color:#fbbf24; border:1px solid rgba(245,158,11,0.35); cursor:pointer;" title="Cliquer pour pivoter sur ${esc(k.val)}" onclick="pivotTarget(_actionStore.get('${pk}'))">${k.icon} ${esc(k.label)}</span>`;
-        }).join('')}</div>` : '<span class="muted" style="font-size:0.76rem;">Aucune clé unique extraite pour le moment.</span>'}
-      </div>
-      <div class="portrait-box">
-        <div class="muted" style="font-size:0.74rem; font-weight:600; margin-bottom:4px;">🎨 Radar des Arts &amp; Compétences</div>
-        ${arts.length ? arts.map(a => `
-          <div class="art-bar-row">
-            <span style="min-width:125px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(a.label)}</span>
-            <div class="art-bar-track"><div class="art-bar-fill" style="width:${a.pct}%;"></div></div>
-            <strong style="min-width:34px; text-align:right;">${a.pct}%</strong>
-          </div>
-        `).join('') : '<span class="muted" style="font-size:0.76rem;">En attente de signaux métiers/plateformes.</span>'}
-      </div>
-      <div class="portrait-box">
-        <div class="muted" style="font-size:0.74rem; font-weight:600; margin-bottom:6px;">🕒 Chronologie &amp; Ancrage</div>
-        <div style="font-size:0.78rem; margin-bottom:5px;">
-          ${tb.first_seen ? `Période : <strong>${esc(tb.first_seen.slice(0, 10))}</strong> → <strong>${esc((tb.last_seen || '').slice(0, 10))}</strong>` : '<span class="muted">Dates externes non encore extraites</span>'}
-        </div>
-        ${locs.length ? `<div class="row" style="gap:4px; flex-wrap:wrap;">${locs.map(l => `<span class="tree-tag-mini">📍 ${esc(l.location)} (${l.count})</span>`).join('')}</div>` : ''}
-      </div>
-    </div>
-  `;
-}
-
 async function loadVault() {
   const sel = document.getElementById('vault-inv-select');
   let invId = sel ? sel.value : '';
@@ -2521,13 +2442,11 @@ async function loadVault() {
   const tagsParam = Array.from(_vaultSelectedTags).join(',');
 
   const qsBase = (invId ? '&inv_id=' + encodeURIComponent(invId) : '') + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '');
-  const [data, treeData, tagsData, portraitData] = await Promise.all([
+  const [data, treeData, tagsData] = await Promise.all([
     api('/api/vault/search?q=' + encodeURIComponent(q) + '&category=' + encodeURIComponent(_vaultCat) + qsBase),
     api('/api/vault/tree?q=' + encodeURIComponent(q) + '&min_split=' + encodeURIComponent(minSplit) + '&axis=' + encodeURIComponent(_activeTreeAxis) + qsBase),
     api('/api/vault/tags' + (invId ? '?inv_id=' + encodeURIComponent(invId) : '')),
-    invId ? api('/api/investigations/' + encodeURIComponent(invId) + '/portrait') : Promise.resolve(null),
   ]);
-  renderPortraitCard('vault-portrait-card', portraitData);
 
   const stats = data.stats || {findings: 0, archives: 0, by_category: {}};
   const byCat = stats.by_category || {};
@@ -3487,11 +3406,12 @@ const _TOKEN_MODE_UI = {
   exclude:  {ic: '−',  tip: 'Exclu (−) — filtre négatif immédiat'},
 };
 // Type d'information affiché sur chaque tag (zones de termes ET cartes de résultats)
+const _TIER_RANK = {common: 0, characteristic: 1, era: 1, rare: 2, unique: 3};
 const _CHIP_KIND_LABEL = {
   uid: '🆔 UID', email: '✉️ E-mail', phone: '📞 Tél.', handle: '@ Pseudo', domain: '🌐 Domaine',
   ip: '🖧️ IP', date: '📅 Date', era: '🗓️ Époque', vitality: '⏱️ Vitalité', postal: '🏷️ CP',
   location: '📍 Lieu', role: '💼 Métier', art: '🎨 Art', type: '🔖 Type', archive: '🛡️ Scellé',
-  keyword: '🔎 Terme',
+  keyword: '🔎 Terme', person: '👤 Nom', name: '👤 Nom',
 };
 function fluxKindLabel(kind) {
   return _CHIP_KIND_LABEL[kind] || _CHIP_KIND_LABEL.keyword;
@@ -3507,6 +3427,8 @@ function fluxInferKind(token) {
   if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(t) && !t.includes(' ')) return 'domain';
   return 'keyword';
 }
+const _QUAL_KIND = {email: 'email', phone: 'phone', username: 'handle', handle: 'handle', domain: 'domain', ip: 'ip', location: 'location', role: 'role', year: 'date', postal_code: 'postal', keyword: 'keyword'};
+function fluxQualKind(t) { return _QUAL_KIND[t] || 'keyword'; }
 const _SRC_AVATAR = {
   searxng: '🔍', spiderfoot: '🕷️', socmint: '🧑‍💻', webcheck: '🌐', forensics: '🧬',
   gravatar: '🖼️', github: '💻', opendata: '🏛️', ahmia: '🕶️', tor: '🧅', autopivot: '🔀',
@@ -3537,11 +3459,15 @@ function fluxAddToken(token, tier, kind) {
   if (existing) {
     if (existing.mode === 'exclude') {
       existing.mode = 'required';
-      toast(`Terme « ${token} » réintégré aux recherchés.`);
+      toast(`Tag « ${token} » réintégré aux tags validés.`);
       renderTokenChips();
       scheduleFluxParse();
     } else {
-      toast('Terme déjà recherché : ' + token);
+      let changed = false;
+      if (tier && (_TIER_RANK[tier] || 0) > (_TIER_RANK[existing.tier] || 0)) { existing.tier = tier; changed = true; }
+      if (kind && kind !== existing.kind) { existing.kind = kind; changed = true; }
+      if (changed) { renderTokenChips(); scheduleFluxParse(); fluxConfirmTerm(token); }
+      else toast('Tag déjà validé : ' + token);
     }
     return;
   }
@@ -3733,14 +3659,38 @@ function renderEngineToggles(plan) {
     </select></label>`;
 }
 
+// À chaque clic sur « Rechercher », les tags saisis passent en « Tags validés » :
+// la phrase personne devient UN tag 👤, chaque qualificatif devient son propre tag typé
+// (« 68 000 colmar » -> deux tags liés, « guillaume anguenot » -> un tag nom+prénom).
+async function fluxSyncSearchedTags(target) {
+  const inp = document.getElementById('flux-input');
+  let added = 0;
+  try {
+    const r = await api('/api/parse-target?q=' + encodeURIComponent(target) + '&preset=general');
+    const p = r && r.parsed;
+    if (p) {
+      if (p.core_entity) {
+        if (p.kind === 'person') { fluxAddToken(String(p.core_entity), 'unique', 'person'); added++; }
+        else { fluxAddToken(String(p.core_entity), 'common', fluxInferKind(String(p.core_entity))); added++; }
+      }
+      (p.qualifiers || []).forEach(q => {
+        if (q && q.value) { fluxAddToken(String(q.value), 'common', fluxQualKind(q.type)); added++; }
+      });
+    }
+  } catch (e) {}
+  if (!added && inp && inp.value.trim()) fluxAddInputToken();
+  if (inp) inp.value = '';
+}
+
 async function fluxComplete() {
   const target = fluxComposeTarget();
   if (!target) { toast('Ajoutez au moins un tag ou une cible dans la barre…'); return; }
+  await fluxSyncSearchedTags(target);
   const newTokens = HubState.tokens
     .filter(t => t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0)
     .map(t => t.token);
   const btn = document.getElementById('btn-flux-complete');
-  if (btn) { btn.disabled = true; btn.textContent = '⏳ Complémentation en cours…'; }
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Recherche en cours…'; }
   try {
     const res = await api('/api/investigate', {
       method: 'POST',
@@ -3785,15 +3735,8 @@ async function fluxComplete() {
   } catch (err) {
     toast('Erreur réseau temporaire — réessayez.');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '➕ Compléter la recherche'; }
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 Rechercher'; }
   }
-}
-
-function fluxPivot() {
-  const inp = document.getElementById('flux-input');
-  const val = (inp && inp.value.trim()) || (HubState.tokens.length ? HubState.tokens[HubState.tokens.length - 1].token : '');
-  if (!val) { toast('Saisissez ou cliquez un tag à pivoter.'); return; }
-  pivotTarget(val);
 }
 
 function fluxNew() {
@@ -3870,8 +3813,9 @@ const _TERM_GROUPS = [
   ['postal_code', '🏷️ Codes postaux'],
   ['role', '💼 Métiers'],
   ['year', '📅 Années'],
+  ['name', '👤 Noms'],
 ];
-const _TERM_KIND_LABEL = {location: '📍 Lieux & zones', postal_code: '🏷️ Codes postaux', role: '💼 Métiers', year: '📅 Années'};
+const _TERM_KIND_LABEL = {location: '📍 Lieux & zones', postal_code: '🏷️ Codes postaux', role: '💼 Métiers', year: '📅 Années', name: '👤 Noms (nom+prénom)'};
 let _termBrowserKind = 'flux';
 
 function renderTermBrowserBar() {
@@ -3943,7 +3887,7 @@ function renderFluxEmpty() {
     <strong>Flux d'investigation</strong><br>
     <div style="max-width:520px; margin:10px auto 14px; text-align:left; font-size:0.88rem;" class="muted">
       <div style="margin-bottom:6px;"><strong style="color:var(--text);">①</strong> Tapez qui ou quoi chercher : un nom, un e-mail, un pseudo, un lieu, une année… <span style="opacity:0.8;">(ex. <code>guillaume anguenot colmar 68000</code>)</span></div>
-      <div style="margin-bottom:6px;"><strong style="color:var(--text);">②</strong> Cliquez sur <em>➕ Compléter la recherche</em> — les pilules se colorent selon leur rareté et les termes appris s'affichent en dessous.</div>
+      <div style="margin-bottom:6px;"><strong style="color:var(--text);">②</strong> Cliquez sur <em>🔍 Rechercher</em> — les pilules se colorent selon leur rareté et les termes appris s'affichent en dessous.</div>
       <div><strong style="color:var(--text);">③</strong> Cliquez sur n'importe quel <strong>micro-tag</strong> sous une source (📍 Colmar, 🏷️ 68000, @pseudo…) pour l'ajouter et affiner sans rien perdre. « Organiser par : » regroupe les termes du dossier par catégorie.</div>
     </div>
     <button onclick="document.getElementById('flux-input').focus()">✍️ Commencer à taper</button>
@@ -4048,7 +3992,7 @@ function renderFluxFeed() {
   const main = all.filter(f => (f.family || '').indexOf('family:homonym') !== 0 && (f.family || '').indexOf('family:noise') !== 0);
   const quiet = all.filter(f => (f.family || '').indexOf('family:homonym') === 0 || (f.family || '').indexOf('family:noise') === 0);
   if (!all.length) {
-    feedEl.innerHTML = '<div class="feed-empty"><span class="big">🕳️</span>Aucune source dans ce dossier pour le moment.<br><span class="muted">Ajoutez des tags dans la barre puis <em>➕ Compléter la recherche</em>.</span></div>';
+    feedEl.innerHTML = '<div class="feed-empty"><span class="big">🕳️</span>Aucune source dans ce dossier pour le moment.<br><span class="muted">Ajoutez des tags dans la barre puis <em>🔍 Rechercher</em>.</span></div>';
     noiseEl.innerHTML = '';
     return;
   }
@@ -4116,7 +4060,7 @@ function renderFluxCard(lf) {
           ${lf.url ? `<button type="button" data-action="webcheck" data-reg="${ak}" title="Audit passif TLS/HTTP">🌐 Web-Check</button>` : ''}
           ${isDoc && lf.url ? `<button type="button" data-action="forensics" data-reg="${ak}" title="EXIF / PDF / OCR">🧬 Forensics</button>` : ''}
           <button type="button" data-action="filter-local" data-reg="${pk}" title="Filtrer le flux localement sur ce contenu">🔍 Filtrer ici</button>
-          <button type="button" data-action="pivot-branch" data-reg="${pk}" title="Pivoter sur cette entité dans un nouveau dossier">🔀 Pivot</button>
+          <button type="button" data-action="pivot-branch" data-reg="${pk}" title="Ajouter ce tag aux tags validés (les pivots sont automatiques)">➕ Tag</button>
           <button type="button" data-action="refuse-card" data-reg="${pk}" title="Refuser cette information : passe en « Termes refusés » et disparaît du flux">🚫 Refuser</button>
           <button type="button" data-action="inspect" data-card-id="${esc(id)}" title="Ouvrir le tiroir d'inspection (Entrée)">•••</button>
         </div>
@@ -4126,7 +4070,6 @@ function renderFluxCard(lf) {
 }
 
 function renderFluxRails(portrait, tagsData) {
-  renderPortraitCard('flux-portrait-card', portrait);
   const keysEl = document.getElementById('flux-keys');
   const uk = (portrait && portrait.unique_keys) || {};
   const keyVals = [
@@ -4247,7 +4190,7 @@ function openFluxDrawer(findingId) {
     <div class="row" style="gap:6px; margin-bottom:10px;">
       ${lf.url ? `<button class="sec sm" data-action="archive" data-reg="${regData({url: lf.url, title: lf.title || '', invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🗄️ Archiver</button>` : ''}
       ${lf.url ? `<button class="sec sm" data-action="webcheck" data-reg="${regData({url: lf.url, invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🌐 Web-Check</button>` : ''}
-      <button class="sec sm" data-action="pivot-branch" data-reg="${regData(lf.value || lf.url || lf.title || '')}">🔀 Pivot</button>
+      <button class="sec sm" data-action="pivot-branch" data-reg="${regData(lf.value || lf.url || lf.title || '')}" title="Ajouter aux tags validés">➕ Tag</button>
     </div>
     <div id="drawer-archive-view"><p class="muted">Chargement de l'archive hors-ligne…</p></div>
   `;
@@ -4272,8 +4215,13 @@ function openFluxDrawer(findingId) {
 
 // Délégation d'événements unique (Spec 06 §6.2) : un seul écouteur global pour toutes les actions du flux
 function fluxDelegatedClick(e) {
-  const el = e.target.closest('[data-action]');
-  if (!el) return;
+  try {
+    const ac = document.getElementById('flux-autocomplete');
+    if (ac && ac.style.display === 'block' && e.target && !(e.target.closest && e.target.closest('.flux-autocomplete')) && e.target.id !== 'flux-input') {
+      ac.style.display = 'none';
+    }
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
   const action = el.getAttribute('data-action');
   const reg = el.getAttribute('data-reg');
   const data = reg ? _actionStore.get(reg) : null;
@@ -4291,8 +4239,9 @@ function fluxDelegatedClick(e) {
     if (i >= 0) HubState.localFilterTags.splice(i, 1); else HubState.localFilterTags.push(tok);
     renderFluxFeed();
   } else if (action === 'pivot-branch') {
-    const val = data || el.getAttribute('data-token') || '';
-    if (val) pivotTarget(String(val));
+    // Plus de pivot manuel : on ajoute l'élément aux tags validés (les pivots restent automatiques)
+    const val = String(data || el.getAttribute('data-token') || '').trim();
+    if (val) { fluxAddToken(val, 'rare'); fluxConfirmTerm(val); toast(`Tag « ${val} » ajouté aux tags validés.`); }
   } else if (action === 'archive') {
     if (data && data.url) archiveOneUrl(data.url, data.title || '', data.invId || '', data.target || '', el, false);
   } else if (action === 'png') {
@@ -4316,6 +4265,9 @@ function fluxDelegatedClick(e) {
     HubState.selectedCardId = el.getAttribute('data-card-id');
     document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
     el.classList.add('kbd-focus');
+  }
+  } catch (err) {
+    try { toast('⚠️ ' + (err && err.message ? err.message : err)); } catch (_) {}
   }
 }
 
@@ -4366,19 +4318,22 @@ function fluxScrollHide() {
   _lastScrollY = y;
 }
 
-// Initialisation
-try { setTheme(localStorage.getItem('hub-theme') || 'dim'); } catch (e) { setTheme('dim'); }
-renderTokenChips();
-renderEngineToggles(null);
-renderTermBrowserBar();
-updateFluxInvLabel();
-renderFluxEmpty();
-refreshHealth();
-reattachRunningScan();
-loadRailDossiers();
+// Initialisation — résiliente : les écouteurs globaux sont posés EN PREMIER et chaque
+// étape est isolée, pour qu'une erreur ne rende jamais l'UI inutilisable (boutons morts).
+window.addEventListener('error', ev => { try { toast('⚠️ ' + (ev.message || 'erreur JS')); } catch (e) {} });
 document.addEventListener('keydown', fluxKeyHandler);
 document.addEventListener('click', fluxDelegatedClick);
 window.addEventListener('scroll', fluxScrollHide, {passive: true});
+function _safeInit(fn) { try { fn(); } catch (e) { try { toast('⚠️ init : ' + (e && e.message ? e.message : e)); } catch (_) {} } }
+_safeInit(() => { try { setTheme(localStorage.getItem('hub-theme') || 'dim'); } catch (e) { setTheme('dim'); } });
+_safeInit(renderTokenChips);
+_safeInit(() => renderEngineToggles(null));
+_safeInit(renderTermBrowserBar);
+_safeInit(updateFluxInvLabel);
+_safeInit(renderFluxEmpty);
+refreshHealth();
+reattachRunningScan();
+loadRailDossiers();
 setInterval(refreshHealth, 15000);
 setInterval(fluxWatchTick, 15000);
 </script>

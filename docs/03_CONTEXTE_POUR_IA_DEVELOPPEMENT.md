@@ -65,7 +65,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `GET` | `/api/vault/tree` | `inv_id?`, `q?`, `tags?` (CSV), `family?`, `axis?` (`profiles`\|`identity`\|`art`\|`time`\|`rarity`\|`evidence`), `min_split?` (`6`), `max_depth?` (`7`) | Retourne `{ok, inv_id, target, root_axis, stats, tree, profiles, labels, correlations}` (arbre récursif multi-paliers + pivot 6 axes + cache LRU). Chaque feuille porte `display_chips`, `tags_count`, `validated_count`, `created_at_ext`/`updated_at_ext`/`closed_at_ext`/`external_uid`/`ref_year`. Chaque nœud identité/cluster et chaque profil porte `reliability` (`{reliability_pct, sources_count, validated_sum, tags_sum, max_confidence}`) ; `stats.reliability` agrège la **chaîne de fiabilité globale** (`sources_total`, `sources_corroborated`, `validated_sum`, `reliability_pct`). |
 | `GET` | `/api/vault/profiles` | `inv_id?` | Arbre hiérarchique des profils probabilistes (`Profil` → `Sous-Profil` → `Sous-Sous-Profil`, `chance_pct`, `dominant_profile`, `soft_candidates`). |
 | `POST` | `/api/vault/profiles/confirm` | `{inv_id?, finding_id, profile_path, action: "confirm"\|"reject"}` | Valide ou écarte une hypothèse de sous-profil ambiguë et invalide le cache LRU. |
-| `GET` | `/api/investigations/<id>/portrait` | — | Fiche Portrait Auto-Assemblée (`dominant_profile`, `unique_keys`, `art_distribution`, `temporal_bounds`, `locations`, `unresolved_conflicts`, **`reliability`** — chaîne de fiabilité quantifiée du dossier). |
+| `GET` | `/api/investigations/<id>/portrait` | — | Portrait Auto-Assemblé (API/MCP uniquement — la carte auto-résumé a été retirée de l'UI) : `dominant_profile`, `unique_keys`, `art_distribution`, `temporal_bounds`, `locations`, `unresolved_conflicts`, **`reliability`** — chaîne de fiabilité quantifiée du dossier). |
 | `GET` | `/api/vault/tags` | `inv_id?`, `family?` | Retourne `{ok, inv_id, total, by_type, by_domain, by_family, labels}` pour la barre bi-axiale. |
 | `POST` | `/api/vault/reclassify` | `{inv_id?}` | Recalcule tags multi-axes, scores $S_{\text{anchor}} / S_{\text{graph}} / C$, familles $P_0$, clusters $P_1$ et réindexe `vault_fts`. |
 | `GET` | `/api/vault/search` | `q?`, `category?`, `inv_id?`, `tags?` (CSV) | Recherche FTS5 (fallback `LIKE`) filtrable par catégorie historique et/ou tags multi-axes (`type:*`, `domain:*`, `qual:*`, `family:*`). Chaque finding est enrichi de `display_chips`, `tags_count`, `validated_count` (micro-tags cliquables + fiabilité quantifiée du flux). |
@@ -152,8 +152,11 @@ autopivot_history(
   created_at TEXT NOT NULL, UNIQUE(inv_id, entity_norm)
 );
 
--- Index des termes auto-enrichi (boucle CP <-> ville <-> département, alimentée par les
--- requêtes saisies et les contenus ingérés ; +1 preuve par co-occurrence ou confirmation)
+-- Index des termes auto-enrichi (boucle CP <-> ville <-> département + boucle nom+prénom
+-- via vault.learn_name_pairing : « guillaume anguenot » apprend guillaume ↔ anguenot,
+-- kind='name', libellé « Nom complet : ... » ; alimentée par les requêtes saisies
+-- (chaque clic « Rechercher » alimente la boucle et rattache les termes au dossier inv_id)
+-- et les contenus ingérés ; +1 preuve par co-occurrence ou confirmation)
 term_index(
   term_norm TEXT PRIMARY KEY, kind TEXT DEFAULT '', label TEXT DEFAULT '',
   expansions TEXT DEFAULT '[]',          -- JSON: expansions apprises (ex. ["colmar","haut-rhin"])

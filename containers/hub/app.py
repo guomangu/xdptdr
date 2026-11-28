@@ -1848,9 +1848,6 @@ def perform_investigation(
             target = f"{base_target} {' '.join(append_tokens)}".strip()
         name = str(name or "").strip() or str(existing_inv.get("name") or f"OSINT - {base_target}")
     name = str(name or "").strip() or f"OSINT - {target}"
-    # Boucle d'auto-enrichissement : la requête saisie alimente aussi l'index des termes
-    # (ex. « colmar 68000 » apprend 68000 -> colmar -> haut-rhin)
-    vault.learn_cooccurrences_from_text(target, source="query", inv_id=str(inv_id or ""))
     target_spec = taxonomy.parse_target_spec(target)
     ttype = target_spec["kind"]
     sf_target = target_spec["sf_target"] or target
@@ -1886,6 +1883,12 @@ def perform_investigation(
     elif append_tokens:
         # Faire évoluer la cible racine du dossier pour intégrer les nouveaux tags comme qualificateurs
         vault.extend_investigation_root_target(inv_id, target)
+    # Boucle d'auto-enrichissement : la requête saisie alimente aussi l'index des termes
+    # (ex. « colmar 68000 » apprend 68000 -> colmar -> haut-rhin) — rattachée au dossier
+    # courant pour apparaître dans « Organiser par : ».
+    # Boucle nom+prénom : « guillaume anguenot » apprend que guillaume ↔ anguenot.
+    vault.learn_cooccurrences_from_text(target, source="query", inv_id=str(inv_id or ""))
+    vault.learn_name_pairing(target, inv_id=str(inv_id or ""))
     classified_results = []
     stored_new = 0
     if searx_res and searx_res.get("results"):
@@ -2343,7 +2346,13 @@ class HubHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/":
             html_bytes = INDEX_HTML_PATH.read_bytes()
-            self._send_bytes(html_bytes, "text/html; charset=utf-8")
+            # Toujours servir la dernière UI (sinon le navigateur garde une vieille copie
+            # heuristiquement et l'utilisateur ne voit « aucun changement » après un push)
+            self._send_bytes(
+                html_bytes,
+                "text/html; charset=utf-8",
+                extra_headers={"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"},
+            )
             return
 
         if parsed.path == "/api/health":

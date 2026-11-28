@@ -1627,6 +1627,31 @@ def learn_cooccurrences_from_text(text, source="", inv_id=""):
     return n
 
 
+def learn_name_pairing(target, inv_id=""):
+    """Boucle nom+prénom : si la cible parse en personne, chaque token du nom apprend les
+    autres tokens comme expansions (ex. « guillaume anguenot » -> guillaume <-> anguenot,
+    kind=name, libellé « Nom complet : ... »)."""
+    try:
+        spec = taxonomy.parse_target_spec(str(target or ""))
+    except Exception:
+        return 0
+    if spec.get("kind") != "person":
+        return 0
+    core = str(spec.get("core_entity") or "").strip()
+    tokens = [t for t in taxonomy.normalize_text(core).split() if len(t) > 1]
+    if len(tokens) < 2:
+        return 0
+    n = 0
+    label = f"Nom complet : {core}"
+    for tok in tokens:
+        others = [o for o in tokens if o != tok]
+        if learn_term(tok, kind="name", label=label, expansions=others, source="query", inv_id=inv_id or ""):
+            n += 1
+    if n:
+        tree_engine.invalidate_tree_cache()
+    return n
+
+
 def get_term(term_norm):
     """Retourne la ligne `term_index` d'un terme (avec expansions décodées) ou None."""
     init_db()
@@ -1745,6 +1770,30 @@ def get_terms_for_inv(inv_id="", max_findings=300):
                     "evidence": (row["evidence"] if row else 0),
                     "expansions": (row["expansions"] if row else ([taxonomy.normalize_text(dept)] if dept else [])),
                 }
+    # Termes appris pour ce dossier (requêtes saisies, co-occurrences, nom+prénom) :
+    # on les fusionne dans leur catégorie (ex. kind=name -> groupe « Noms »)
+    if inv_id:
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                learned = conn.execute(
+                    "SELECT term_norm, kind, label, expansions, evidence, sources FROM term_index WHERE inv_id = ?",
+                    (inv_id,),
+                ).fetchall()
+            finally:
+                conn.close()
+        for row in learned:
+            kind = row["kind"] or "flux"
+            g = groups.setdefault(kind, {})
+            if row["term_norm"] in g:
+                g[row["term_norm"]]["evidence"] = max(g[row["term_norm"]]["evidence"], int(row["evidence"] or 0))
+                continue
+            g[row["term_norm"]] = {
+                "term": row["term_norm"], "kind": kind,
+                "label": row["label"] or row["term_norm"].capitalize(),
+                "count": 0, "evidence": int(row["evidence"] or 0),
+                "expansions": json.loads(row["expansions"] or "[]"),
+            }
     result = {
         kind: sorted(g.values(), key=lambda x: (-x["count"], -x["evidence"], x["term"]))[:40]
         for kind, g in groups.items()

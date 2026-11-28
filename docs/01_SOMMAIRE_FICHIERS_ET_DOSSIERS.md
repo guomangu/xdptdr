@@ -39,7 +39,7 @@ osint/
 │   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
 │   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
 │   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 9 outils OSINT (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
-│   │   └── index.html                         # SPA sans dépendance : flux central « Twitter-like » 3 colonnes (barre Token-Chip tag-driven, micro-tags display_chips cliquables, bannière « Nouvelles sources », tiroir, raccourcis clavier, 3 thèmes) + Omni-Input Entropie, Profils Probabilistes, Pivot 6 axes, navigateur « Organiser par : » des termes auto-enrichis, Fiche Portrait, Graphe Canvas & Arbitrage conflits
+│   │   └── index.html                         # SPA sans dépendance : flux central « Twitter-like » 3 colonnes (barre Token-Chip tag-driven, micro-tags display_chips cliquables, bannière « Nouvelles sources », tiroir, raccourcis clavier, 3 thèmes) + Omni-Input Entropie, Profils Probabilistes, Pivot 6 axes, 3 zones de recherche explicites (barre / ✅ Tags validés / 🚫 Tags refusés), bouton 🔍 Rechercher qui valide les tags saisis, navigateur « Organiser par : » des termes auto-enrichis (dont 👤 Noms nom+prénom appris), Graphe Canvas & Arbitrage conflits
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
 │   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
