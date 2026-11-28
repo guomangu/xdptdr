@@ -4,7 +4,10 @@ FROM docker.io/library/python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    RENDERER_PORT=8092
+    RENDERER_PORT=8092 \
+    RENDERER_DATA_DIR=/data \
+    TOR_SOCKS_HOST=127.0.0.1 \
+    TOR_SOCKS_PORT=9050
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -15,6 +18,9 @@ RUN apt-get update && \
 
 WORKDIR /opt/renderer
 COPY renderer.py /opt/renderer/renderer.py
+COPY singlefile.py /opt/renderer/singlefile.py
+
+RUN mkdir -p /data/snapshots
 
 EXPOSE 8092
 

@@ -6,6 +6,8 @@ puis nettoie immédiatement le fichier temporaire.
 100 % bibliothèque standard Python 3.11.
 """
 
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -14,12 +16,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PORT = int(os.environ.get("FORENSICS_PORT", "8093"))
+FORENSICS_DATA_DIR = os.environ.get("FORENSICS_DATA_DIR", "/data")
+SNAPSHOTS_DIR = Path(FORENSICS_DATA_DIR) / "snapshots"
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
 _USEFUL_META_KEYS = (
@@ -37,6 +42,61 @@ def _extract_entities(text):
         if not low.endswith((".pdf", ".png", ".jpg", ".jpeg", ".docx", ".xlsx", ".txt")):
             domains.add(low)
     return {"emails": [e.lower() for e in emails[:50]], "domains": sorted(domains)[:50]}
+
+
+def safe_snapshot_path(path) -> Path:
+    """LOT 6 — Restreint l'inspection locale aux snapshots `*.html.gz` sous /data/snapshots (anti-traversée)."""
+    try:
+        base = SNAPSHOTS_DIR.resolve()
+        p = Path(str(path or "")).resolve()
+        if p.parent != base:
+            return None
+        if not p.name.endswith(".html.gz") or not p.is_file():
+            return None
+        return p
+    except Exception:
+        return None
+
+
+def inspect_snapshot_local(path):
+    """
+    LOT 6 — Analyse forensique d'un snapshot SingleFile local (gzip) :
+    décompression, SHA-256 (comparé au nom de fichier), titre, métadonnées
+    et horodatage d'intégrité, extraction d'entités.
+    """
+    p = safe_snapshot_path(path)
+    if p is None:
+        return {"ok": False, "error": "Chemin invalide (attendu : /data/snapshots/<sha16>.html.gz)."}
+    try:
+        raw_gz = p.read_bytes()
+        html_raw = gzip.decompress(raw_gz)
+    except Exception as exc:
+        return {"ok": False, "error": f"Snapshot illisible : {exc}"}
+    sha = hashlib.sha256(html_raw).hexdigest()
+    html_text = html_raw.decode("utf-8", errors="replace")
+
+    tm = re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.IGNORECASE | re.DOTALL)
+    title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", tm.group(1))).strip()[:200] if tm else ""
+    metas = {}
+    for m in re.finditer(r'<meta[^>]+(?:name|property)=["\']([^"\']+)["\'][^>]+content=["\']([^"\']*)["\']', html_text, re.IGNORECASE):
+        metas[m.group(1).lower()] = m.group(2)[:300]
+    body_text = re.sub(r"<(?:script|style)[^>]*>.*?</(?:script|style)>", " ", html_text, flags=re.IGNORECASE | re.DOTALL)
+    body_text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body_text)).strip()
+
+    return {
+        "ok": True,
+        "path": str(p),
+        "sha256": sha,
+        "sha256_matches_filename": sha[:16] == p.name[:16],
+        "size_bytes": len(raw_gz),
+        "compressed_size_bytes": len(raw_gz),
+        "raw_size_bytes": len(html_raw),
+        "title": title,
+        "metadata": metas,
+        "extracted_text": body_text[:2000],
+        "entities": _extract_entities(body_text),
+        "collected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
 
 
 def inspect_document(url, max_bytes=15728640):
@@ -220,6 +280,11 @@ class ForensicsHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/avatar-hash":
             res = compute_avatar_dhash(body.get("url", ""))
+            self._send_json(res)
+            return
+        if self.path == "/inspect-local":
+            # LOT 6 : inspection d'un snapshot SingleFile local (preuve d'intégrité)
+            res = inspect_snapshot_local(body.get("path", ""))
             self._send_json(res)
             return
         self._send_json({"error": "Not found"}, status=404)

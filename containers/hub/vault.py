@@ -2613,3 +2613,86 @@ def is_rejected_value(inv_id, value_raw):
             return row is not None
         finally:
             conn.close()
+
+
+# ==============================================================================
+# LOT 6 — Snapshots SingleFile (renderer) référencés dans le Coffre
+# ==============================================================================
+def store_snapshot_archive(inv_id, target, url, sha256, html_gz_path, title="", vpn_ip="", size_bytes=0):
+    """
+    Enregistre une preuve SingleFile (HTML autonome gzip) dans la table `archives`
+    (SHA-256 du fichier .gz + scellement HMAC-SHA256 + sidecar .txt scellé, chemins
+    relatifs à archives/) et crée le finding correspondant.
+    `sha256` = empreinte SHA-256 du HTML généré (fournie par le renderer) ; elle est
+    conservée dans l'extrait du finding comme preuve de contenu.
+    """
+    init_db()
+    now = _utc_now_iso()
+    content_sha = str(sha256 or "")
+    gz_path = Path(html_gz_path) if html_gz_path else None
+    try:
+        raw = gz_path.read_bytes() if (gz_path and gz_path.is_file()) else b""
+    except OSError:
+        raw = b""
+    file_sha = hashlib.sha256(raw).hexdigest() if raw else content_sha
+    arch_id = f"snap-{file_sha[:16]}"
+    seal = seal_export_content(raw, vpn_ip=vpn_ip or "snapshot", target=target or url)
+
+    # Chemins relatifs à ARCHIVES_DIR (compatibles verify_archive) + sidecar .txt scellé
+    html_rel = ""
+    text_rel = ""
+    if gz_path and gz_path.is_file():
+        try:
+            html_rel = os.path.relpath(str(gz_path), str(ARCHIVES_DIR))
+            txt_path = gz_path.with_suffix(".txt")
+            txt_path.write_text(
+                format_integrity_block(file_sha, now, vpn_ip or "snapshot", seal["hmac_seal"]),
+                encoding="utf-8",
+            )
+            text_rel = os.path.relpath(str(txt_path), str(ARCHIVES_DIR))
+        except OSError:
+            html_rel = ""
+            text_rel = ""
+
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO archives
+                (id, inv_id, target, url, title, sha256, vpn_ip, captured_at, html_path, text_path,
+                 text_excerpt, size_bytes, archivebox_sent, hmac_seal, screenshot_path)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '')
+                """,
+                (
+                    arch_id, inv_id, target or url, url, str(title or url)[:200], file_sha,
+                    vpn_ip or "snapshot", now, html_rel, text_rel,
+                    f"Snapshot SingleFile — sha256 HTML={content_sha[:16]}… fichier={file_sha[:16]}…",
+                    int(size_bytes or len(raw)), seal["hmac_seal"],
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    items = [{
+        "source": "renderer-singlefile",
+        "title": f"[Snapshot SingleFile] {title or url}"[:220],
+        "value": url,
+        "url": url,
+        "snippet": f"sha256 HTML={content_sha[:16]}… sha256 fichier={file_sha[:16]}… hmac={seal['hmac_seal'][:16]}… fichier={html_gz_path}",
+        "engine": "singlefile-gzip",
+        "category": "web",
+        "tags": ["snapshot", "singlefile", "type:web_page", "domain:web_presence", "src:renderer", "qual:sealed_hmac"],
+        "confidence": 0.95,
+        "archive_id": arch_id,
+        "relation_type": "CORROBORATES",
+    }]
+    added = store_findings(inv_id, target or url, items) if inv_id else 0
+    return {
+        "ok": True,
+        "archive_id": arch_id,
+        "sha256": file_sha,
+        "content_sha256": content_sha,
+        "hmac_seal": seal["hmac_seal"],
+        "findings_added": added,
+    }

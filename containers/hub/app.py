@@ -3110,6 +3110,40 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json(res)
             return
 
+        # --- LOT 6 : Snapshot SingleFile (gzip + SHA-256) via renderer, forensics & Coffre ---
+        if parsed.path == "/api/archive/snapshot":
+            url = str(body.get("url", "")).strip()
+            inv_id = str(body.get("inv_id", "")).strip() or "snapshot"
+            target = str(body.get("target", "") or url).strip()
+            use_tor = bool(body.get("use_tor", False))
+            if not url:
+                self._send_json({"ok": False, "error": "Paramètre 'url' requis."}, status=400)
+                return
+            snap = http_json(f"{RENDERER_URL}/snapshot", method="POST", data={"url": url, "use_tor": use_tor}, timeout=90)
+            if not snap.get("ok") or not isinstance(snap.get("json"), dict) or not snap["json"].get("ok"):
+                self._send_json({"ok": False, "error": "Snapshot renderer indisponible.", "detail": snap.get("json") or snap.get("error", "")}, status=502)
+                return
+            meta = snap["json"]
+            insp = http_json(f"{FORENSICS_URL}/inspect-local", method="POST", data={"path": meta.get("path", "")}, timeout=30)
+            forensics_meta = insp.get("json") if insp.get("ok") and isinstance(insp.get("json"), dict) else {}
+            health = get_global_health()
+            vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnu")
+            stored = vault.store_snapshot_archive(
+                inv_id, target, url, meta.get("sha256", ""), meta.get("path", ""),
+                title=meta.get("title") or forensics_meta.get("title", ""),
+                vpn_ip=vpn_ip, size_bytes=meta.get("size_bytes", 0),
+            )
+            if inv_id and inv_id != "snapshot":
+                sse_bus.publish(inv_id, "finding.upserted", {
+                    "inv_id": inv_id,
+                    "finding": {"url": url, "source": "renderer-singlefile", "sha256": meta.get("sha256", "")},
+                    "source": "snapshot",
+                })
+                sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"snapshot": url}})
+            log_activity("snapshot", f"Snapshot SingleFile {url} -> sha256={str(meta.get('sha256'))[:16]}… (+{stored['findings_added']} au Coffre)")
+            self._send_json({"ok": True, "snapshot": meta, "forensics": forensics_meta, **stored})
+            return
+
         # --- Vérification cryptographique d'une archive (ou de toutes les archives) ---
         if parsed.path == "/api/archives/verify-all":
             inv_id = str(body.get("inv_id", "")).strip()

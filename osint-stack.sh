@@ -37,6 +37,8 @@ IMG_SOCMINT="localhost/osint-socmint:local"
 IMG_RENDERER="localhost/osint-renderer:local"
 IMG_FORENSICS="localhost/osint-forensics:local"
 IMG_TOR="localhost/osint-tor:local"
+IMG_DARKWEB="localhost/osint-darkweb:local"
+IMG_NETRECON="localhost/osint-netrecon:local"
 IMG_SEARXNG="docker.io/searxng/searxng:latest"
 IMG_ARCHIVEBOX="docker.io/archivebox/archivebox:latest"
 IMG_PORTAINER="docker.io/portainer/portainer-ce:latest"
@@ -149,6 +151,7 @@ prepare_workspace() {
         "${SCRIPT_DIR}/searxng-data" \
         "${SCRIPT_DIR}/archivebox-data" \
         "${SCRIPT_DIR}/hub-data/archives" \
+        "${SCRIPT_DIR}/hub-data/snapshots" \
         "${SCRIPT_DIR}/portainer-data" \
         "${IMAGES_DIR}"
 
@@ -180,7 +183,7 @@ prepare_workspace() {
 
     # Conserver les personnalisations existantes de .env si présent
     local hub_port=8090 sentinel_port=3845 spiderfoot_port=5001 searxng_port=8080 archivebox_port=8000 portainer_port=9000
-    local key_name="osint-free-user" key_pass="12345678" ks_enabled="true" auto_vpn="true"
+    local key_name="osint-free-user" key_pass="12345678" ks_enabled="true" auto_vpn="true" stack_profile="light"
 
     if [ -f "${ENV_FILE}" ]; then
         # shellcheck disable=SC1090
@@ -195,6 +198,7 @@ prepare_workspace() {
         key_pass="${SENTINEL_KEY_PASSPHRASE:-12345678}"
         ks_enabled="${KILLSWITCH_ENABLED:-true}"
         auto_vpn="${AUTO_CONNECT_VPN:-true}"
+        stack_profile="${STACK_PROFILE:-light}"
     fi
 
     cat > "${ENV_FILE}" <<EOF
@@ -212,6 +216,7 @@ SENTINEL_KEY_NAME=${key_name}
 SENTINEL_KEY_PASSPHRASE=${key_pass}
 KILLSWITCH_ENABLED=${ks_enabled}
 AUTO_CONNECT_VPN=${auto_vpn}
+STACK_PROFILE=${stack_profile}
 EOF
 
     ok "Configuration locale synchronisée (.env mis à jour pour UID=${uid})."
@@ -291,12 +296,17 @@ provision_containers() {
         if [ "${#_tars[@]}" -gt 0 ]; then offline_archives="true"; fi
     fi
 
-    # 1. Portainer CE
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_PORTAINER}"; then
-        info "Téléchargement de l'image Portainer CE (${IMG_PORTAINER})..."
-        podman pull "${IMG_PORTAINER}"
-    else
-        ok "Image déjà présente : ${IMG_PORTAINER}"
+    # Profil de démarrage : "light" (par défaut, cœur ultra-léger) ou "full" (services lourds)
+    local profile="${STACK_PROFILE:-light}"
+
+    # 1. Portainer CE (profil "full" uniquement)
+    if [ "${profile}" = "full" ]; then
+        if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_PORTAINER}"; then
+            info "Téléchargement de l'image Portainer CE (${IMG_PORTAINER})..."
+            podman pull "${IMG_PORTAINER}"
+        else
+            ok "Image déjà présente : ${IMG_PORTAINER}"
+        fi
     fi
 
     # 2. SearXNG (métamoteur OSINT avec API JSON pour SpiderFoot)
@@ -307,12 +317,14 @@ provision_containers() {
         ok "Image déjà présente : ${IMG_SEARXNG}"
     fi
 
-    # 3. ArchiveBox (archivage web hors-ligne communautaire)
-    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_ARCHIVEBOX}"; then
-        info "Téléchargement de l'image ArchiveBox (${IMG_ARCHIVEBOX})..."
-        podman pull "${IMG_ARCHIVEBOX}"
-    else
-        ok "Image déjà présente : ${IMG_ARCHIVEBOX}"
+    # 3. ArchiveBox (archivage web hors-ligne communautaire) — profil "full" uniquement
+    if [ "${profile}" = "full" ]; then
+        if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_ARCHIVEBOX}"; then
+            info "Téléchargement de l'image ArchiveBox (${IMG_ARCHIVEBOX})..."
+            podman pull "${IMG_ARCHIVEBOX}"
+        else
+            ok "Image déjà présente : ${IMG_ARCHIVEBOX}"
+        fi
     fi
 
     # 2. Sentinel dVPN (basé sur ghcr.io/sentinel-official/sentinel-dvpncli:latest + Web UI)
@@ -393,7 +405,7 @@ provision_containers() {
         ok "Image déjà présente : ${IMG_FORENSICS}"
     fi
 
-    # 9. Micro-conteneur Tor-over-VPN (SOCKS5 interne 127.0.0.1:9050 — Dark Web .onion)
+    # 9. Micro-conteneur Tor-over-VPN (SOCKS5 interne 127.0.0.1:9050 + ControlPort 9051 — Dark Web .onion)
     if should_build_local "${IMG_TOR}" "${SCRIPT_DIR}/containers/tor" "${force_rebuild}" "${offline_archives}"; then
         info "Construction du micro-conteneur Tor-over-VPN (${IMG_TOR})..."
         local build_flags=()
@@ -406,6 +418,32 @@ provision_containers() {
         ok "Image déjà présente : ${IMG_TOR}"
     fi
 
+    # 10. Micro-conteneur Dark Web autonome (8094 interne — zéro clé API, moteurs .onion via Tor)
+    if should_build_local "${IMG_DARKWEB}" "${SCRIPT_DIR}/containers/darkweb" "${force_rebuild}" "${offline_archives}"; then
+        info "Construction du micro-conteneur Dark Web (${IMG_DARKWEB})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_DARKWEB}" \
+            -f "${SCRIPT_DIR}/containers/darkweb/Containerfile" \
+            "${SCRIPT_DIR}/containers/darkweb"
+    else
+        ok "Image déjà présente : ${IMG_DARKWEB}"
+    fi
+
+    # 11. Micro-conteneur NetRecon (8095 interne — subfinder + httpx, binaires Go statiques)
+    if should_build_local "${IMG_NETRECON}" "${SCRIPT_DIR}/containers/netrecon" "${force_rebuild}" "${offline_archives}"; then
+        info "Construction du micro-conteneur NetRecon (${IMG_NETRECON})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_NETRECON}" \
+            -f "${SCRIPT_DIR}/containers/netrecon/Containerfile" \
+            "${SCRIPT_DIR}/containers/netrecon"
+    else
+        ok "Image déjà présente : ${IMG_NETRECON}"
+    fi
+
     # Recrée les conteneurs qui tournent encore sur une ancienne image (ex. après un
     # `git pull` + rebuild) : `compose up -d` les recrée aussitôt sur la nouvelle image.
     reconcile_container_image "sentinel-dvpn" "${IMG_SENTINEL}" || true
@@ -415,8 +453,10 @@ provision_containers() {
     reconcile_container_image "osint-renderer" "${IMG_RENDERER}" || true
     reconcile_container_image "osint-forensics" "${IMG_FORENSICS}" || true
     reconcile_container_image "osint-tor" "${IMG_TOR}" || true
+    reconcile_container_image "osint-darkweb" "${IMG_DARKWEB}" || true
+    reconcile_container_image "osint-netrecon" "${IMG_NETRECON}" || true
 
-    ok "Toutes les images conteneurs sont prêtes."
+    ok "Toutes les images conteneurs sont prêtes (profil ${profile})."
 }
 
 # ------------------------------------------------------------------------------
@@ -450,14 +490,21 @@ print_urls() {
 }
 
 cmd_up() {
+    local profile="${1:-${STACK_PROFILE:-light}}"
+    [ "${profile}" = "full" ] && export STACK_PROFILE=full || export STACK_PROFILE=light
     install_host_dependencies
     setup_podman_runtime
     prepare_workspace
     provision_containers "false"
     get_compose_cmd
 
-    info "Démarrage des conteneurs (Hub + Sentinel/Auto-VPN + SpiderFoot + SearXNG + ArchiveBox + SOCMINT + Renderer + Forensics + Portainer)..."
-    "${COMPOSE_CMD[@]}" up -d --no-build
+    if [ "${STACK_PROFILE}" = "full" ]; then
+        info "Démarrage des conteneurs (profil FULL : cœur léger + SpiderFoot + ArchiveBox + Portainer)..."
+        "${COMPOSE_CMD[@]}" up -d --no-build --profile full
+    else
+        info "Démarrage du cœur léger (profil par défaut : Hub + Sentinel/Auto-VPN + SearXNG + SOCMINT + Renderer + Forensics + Tor + DarkWeb + NetRecon)..."
+        "${COMPOSE_CMD[@]}" up -d --no-build
+    fi
     print_urls
 }
 
@@ -475,7 +522,7 @@ cmd_restart() {
 
 cmd_status() {
     info "État des conteneurs OSINT :"
-    podman ps -a --filter "name=^(osint-hub|sentinel-dvpn|spiderfoot-osint|searxng-osint|archivebox-osint|osint-socmint|osint-renderer|osint-forensics|osint-tor|osint-portainer)$" \
+    podman ps -a --filter "name=^(osint-hub|sentinel-dvpn|spiderfoot-osint|searxng-osint|archivebox-osint|osint-socmint|osint-renderer|osint-forensics|osint-tor|osint-darkweb|osint-netrecon|osint-portainer)$" \
         --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
     print_urls
 }
@@ -490,14 +537,20 @@ cmd_logs() {
 }
 
 cmd_update() {
+    local profile="${1:-${STACK_PROFILE:-light}}"
+    [ "${profile}" = "full" ] && export STACK_PROFILE=full || export STACK_PROFILE=light
     install_host_dependencies
     setup_podman_runtime
     prepare_workspace
     provision_containers "true"
     get_compose_cmd
-    info "Recréation des conteneurs avec les nouvelles images..."
+    info "Recréation des conteneurs avec les nouvelles images (profil ${STACK_PROFILE})..."
     "${COMPOSE_CMD[@]}" down || true
-    "${COMPOSE_CMD[@]}" up -d --no-build
+    if [ "${STACK_PROFILE}" = "full" ]; then
+        "${COMPOSE_CMD[@]}" up -d --no-build --profile full
+    else
+        "${COMPOSE_CMD[@]}" up -d --no-build
+    fi
     print_urls
 }
 
@@ -510,6 +563,8 @@ cmd_export_images() {
         "osint-renderer.tar|${IMG_RENDERER}" \
         "osint-forensics.tar|${IMG_FORENSICS}" \
         "osint-tor.tar|${IMG_TOR}" \
+        "osint-darkweb.tar|${IMG_DARKWEB}" \
+        "osint-netrecon.tar|${IMG_NETRECON}" \
         "sentinel-dvpn.tar|${IMG_SENTINEL}" \
         "spiderfoot.tar|${IMG_SPIDERFOOT}" \
         "searxng.tar|${IMG_SEARXNG}" \
@@ -546,6 +601,8 @@ Usage :
 
 Commandes :
   (aucune) | up | install   Installe toutes les dépendances, construit/charge les conteneurs et démarre la stack
+                            (profil léger par défaut ; « ./osint-stack.sh up full » ou STACK_PROFILE=full
+                             ajoute SpiderFoot + ArchiveBox + Portainer)
   stop | down               Arrête et supprime les conteneurs (conserve toutes les données locales)
   restart                   Redémarre la stack
   status                    Affiche l'état des conteneurs et les URLs locales
@@ -564,12 +621,12 @@ ACTION="${1:-up}"
 shift || true
 
 case "${ACTION}" in
-    up|start|install) cmd_up ;;
+    up|start|install) cmd_up "${1:-}" ;;
     down|stop)        cmd_down ;;
     restart)          cmd_restart ;;
     status)           cmd_status ;;
     logs)             cmd_logs "${1:-}" ;;
-    update)           cmd_update ;;
+    update)           cmd_update "${1:-}" ;;
     export-images)    cmd_export_images ;;
     check-ip)         cmd_check_ip ;;
     help|-h|--help)   cmd_help ;;

@@ -47,7 +47,9 @@ services:
     restart: unless-stopped
 
   # 2. Conteneur OSINT : SpiderFoot (partage strictement le namespace réseau de Sentinel)
+  #    Profil "full" uniquement : le cœur léger (profil par défaut) ne le lance pas.
   spiderfoot:
+    profiles: ["full"]
     build:
       context: ./containers/spiderfoot
       dockerfile: Containerfile
@@ -97,7 +99,9 @@ services:
     restart: unless-stopped
 
   # 4. Archivage Web Hors-Ligne Communautaire : ArchiveBox (8000) — Partage le tunnel VPN
+  #    Profil "full" uniquement (service lourd) : le profil par défaut s'en passe (snapshots SingleFile légers).
   archivebox:
+    profiles: ["full"]
     image: docker.io/archivebox/archivebox:latest
     container_name: archivebox-osint
     network_mode: "service:sentinel-dvpn"
@@ -140,9 +144,6 @@ services:
     network_mode: "service:sentinel-dvpn"
     depends_on:
       - sentinel-dvpn
-      - spiderfoot
-      - searxng
-      - archivebox
     environment:
       - HUB_PORT=8090
       - HUB_DATA_DIR=/data
@@ -151,6 +152,10 @@ services:
       - SEARXNG_PORT=${SEARXNG_PORT:-8080}
       - ARCHIVEBOX_PORT=${ARCHIVEBOX_PORT:-8000}
       - PORTAINER_PORT=${PORTAINER_PORT:-9000}
+      - DARKWEB_INTERNAL_URL=http://127.0.0.1:8094
+      - NETRECON_INTERNAL_URL=http://127.0.0.1:8095
+      - TOR_CONTROL_HOST=127.0.0.1
+      - TOR_CONTROL_PORT=9051
       - HTTP_PROXY=
       - HTTPS_PROXY=
       - http_proxy=
@@ -201,12 +206,18 @@ services:
       - sentinel-dvpn
     environment:
       - RENDERER_PORT=8092
+      - RENDERER_DATA_DIR=/data
+      - TOR_SOCKS_HOST=127.0.0.1
+      - TOR_SOCKS_PORT=9050
       - HTTP_PROXY=
       - HTTPS_PROXY=
       - http_proxy=
       - https_proxy=
       - ALL_PROXY=
       - all_proxy=
+    volumes:
+      # LOT 6 : snapshots SingleFile (gzip) écrits dans hub-data/snapshots
+      - ./hub-data:/data${VOLUME_LABEL:-:Z}
     shm_size: "256m"
     tmpfs:
       - /tmp
@@ -225,12 +236,16 @@ services:
       - sentinel-dvpn
     environment:
       - FORENSICS_PORT=8093
+      - FORENSICS_DATA_DIR=/data
       - HTTP_PROXY=
       - HTTPS_PROXY=
       - http_proxy=
       - https_proxy=
       - ALL_PROXY=
       - all_proxy=
+    volumes:
+      # LOT 6 : lecture seule des snapshots SingleFile pour analyse forensique
+      - ./hub-data:/data:ro${VOLUME_LABEL_COMMA:-}
     tmpfs:
       - /tmp
     mem_limit: 128m
@@ -301,8 +316,9 @@ services:
     mem_limit: 96m
     restart: unless-stopped
 
-  # 12. Interface Graphique d'Administration : Portainer CE
+  # 12. Interface Graphique d'Administration : Portainer CE — profil "full" uniquement (service lourd)
   portainer:
+    profiles: ["full"]
     image: docker.io/portainer/portainer-ce:latest
     container_name: osint-portainer
     security_opt:

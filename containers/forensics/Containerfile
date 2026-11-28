@@ -19,6 +19,8 @@ RUN apk add --no-cache \
 WORKDIR /opt/forensics
 COPY forensics.py /opt/forensics/forensics.py
 
+RUN mkdir -p /data/snapshots
+
 EXPOSE 8093
 
 ENTRYPOINT ["python3", "/opt/forensics/forensics.py"]
