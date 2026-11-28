@@ -335,7 +335,13 @@ def enrich_and_score_findings(findings, relations, target_spec, gamma=0.85):
         # Compter le nombre de moteurs distincts (src:* prioritaires)
         src_only = {s for s in entity_sources.get(norm_key, set()) if s.startswith("src:")}
         k_eff = max(len(src_only), min(k_sources, 3))
-        s_corr = min(0.15, 0.05 * (k_eff - 1))
+        # Ordre des résultats = QUANTITÉ D'INFORMATIONS VALIDÉES COMBINÉES, corroborée par les sources :
+        # chaque tag du profil retrouvé (lieu, année, métier, CP, e-mail…) compte, et chaque source
+        # distincte supplémentaire valide le tout (la quantité validée fait la probabilité du bon résultat)
+        n_matched = len(x.get("matched_qualifiers") or [])
+        validated = n_matched + (k_eff - 1)
+        x["validated_count"] = int(validated)
+        s_corr = min(0.30, 0.04 * (k_eff - 1) + 0.05 * min(6, n_matched))
         x["corroboration_score"] = round(s_corr, 4)
 
         composite = min(1.00, max(x["anchor_score"], x["graph_score"]) + s_corr)
@@ -1137,6 +1143,7 @@ def _sort_leaves(items):
         items,
         key=lambda x: (
             -float(x.get("confidence") or 0.0),
+            -int(x.get("validated_count") or 0),
             -len(x.get("matched_qualifiers") or ()),
             -float(x.get("anchor_score") or 0.0),
             str(x.get("observed_at") or x.get("created_at") or ""),
@@ -1178,6 +1185,7 @@ def _format_leaf(item):
         "confidence": round(float(item.get("confidence") or 0.0), 4),
         "anchor_score": round(float(item.get("anchor_score") or 0.0), 4),
         "graph_score": round(float(item.get("graph_score") or 0.0), 4),
+        "validated_count": int(item.get("validated_count") or 0),
         "created_at_ext": item.get("created_at_ext", ""),
         "updated_at_ext": item.get("updated_at_ext", ""),
         "closed_at_ext": item.get("closed_at_ext", ""),

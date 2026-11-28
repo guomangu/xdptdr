@@ -343,6 +343,7 @@ def init_db():
             _ensure_column(conn, "findings", "characteristics", "TEXT DEFAULT '[]'")
             _ensure_column(conn, "findings", "primary_profile_path", "TEXT DEFAULT ''")
             _ensure_column(conn, "findings", "profile_hypotheses", "TEXT DEFAULT '[]'")
+            _ensure_column(conn, "findings", "validated_count", "INTEGER DEFAULT 0")
             _ensure_column(conn, "archives", "hmac_seal", "TEXT DEFAULT ''")
             _ensure_column(conn, "archives", "screenshot_path", "TEXT DEFAULT ''")
 
@@ -2317,7 +2318,7 @@ def reclassify_investigation(inv_id=""):
                             data_type = ?, data_domain = ?, anchor_score = ?, confidence = ?,
                             specificity_tier = ?, specificity_score = ?, art_domain = ?,
                             temporal_era = ?, vitality_state = ?, characteristics = ?,
-                            primary_profile_path = ?, profile_hypotheses = ?
+                            primary_profile_path = ?, profile_hypotheses = ?, validated_count = ?
                         WHERE id = ?
                         """,
                         (
@@ -2337,6 +2338,7 @@ def reclassify_investigation(inv_id=""):
                             json.dumps(item.get("characteristics") or [], ensure_ascii=False),
                             str(item.get("primary_profile_path", ""))[:180],
                             json.dumps(item.get("profile_hypotheses") or [], ensure_ascii=False),
+                            int(item.get("validated_count") or 0),
                             item["id"],
                         ),
                     )

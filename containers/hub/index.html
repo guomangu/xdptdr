@@ -3977,7 +3977,9 @@ async function loadFluxFeed() {
       api('/api/investigations/' + encodeURIComponent(inv) + '/portrait'),
       api('/api/vault/conflicts?inv_id=' + encodeURIComponent(inv)),
     ]);
-    HubState.feed = (search.findings || []).slice().sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
+    // Ordre = probabilité du bon résultat : confiance C(v) d'abord, puis quantité de tags validés combinés
+    HubState.feed = (search.findings || []).slice().sort((a, b) =>
+      ((b.confidence || 0) - (a.confidence || 0)) || ((b.validated_count || 0) - (a.validated_count || 0)));
     HubState.lastTotalFindings = (treeData.stats && treeData.stats.total_findings) || HubState.feed.length;
     renderFluxSignal(treeData.stats || {});
     renderFluxConflicts(conflicts.conflicts || []);
@@ -4094,6 +4096,7 @@ function renderFluxCard(lf) {
         ${rawTagsHtml}
         ${isDelta ? `<span class="delta-badge">✨ Nouveau</span>` : ''}
         ${corroborated ? `<span class="corr-badge">✓ Corroboré (+${Math.round(((lf.confidence || 0) - prev) * 100)} %)</span>` : ''}
+        ${(lf.validated_count || 0) >= 2 ? `<span class="corr-badge" title="Nombre de tags d'information validés combinés, corroborés par les sources — plus il y en a, plus c'est probablement le bon résultat">✓ ${(lf.validated_count || 0)} tags validés</span>` : ''}
         <div class="src-actions">
           ${lf.archive_id ? `<button type="button" data-action="offline" data-reg="${ok}" title="Lecture 100 % hors-ligne">📖 Lire hors-ligne</button>` : (lf.url ? `<button type="button" data-action="archive" data-reg="${ak}" title="Archiver (SHA-256 + HMAC)">🗄️ Archiver</button>` : '')}
           ${lf.url ? `<button type="button" data-action="png" data-reg="${ak}" title="Capture PNG via headless-renderer">📸 PNG</button>` : ''}

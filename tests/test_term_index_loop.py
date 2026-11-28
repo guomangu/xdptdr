@@ -212,5 +212,62 @@ class TestNamePhraseSearch(unittest.TestCase):
         self.assertEqual(res["results"][0]["title"], "Anguenot Guillaume - profil")
 
 
+class TestValidatedTagsOrdering(unittest.TestCase):
+    """L'ordre des résultats = quantité d'informations validées combinées, corroborée par les sources."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        os.environ["HUB_DATA_DIR"] = self._tmpdir.name
+        import vault
+        import app
+        import tree_engine
+        importlib.reload(vault)
+        importlib.reload(app)
+        self.vault = vault
+        self.app = app
+        self.tree_engine = tree_engine
+        self.vault.init_db()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_validated_count_drives_confidence_and_order(self):
+        vault = self.vault
+        target = "guillaume anguenot colmar 1998"
+        vault.store_findings("inv_val", target, [
+            # A : nom complet + 2 qualificateurs (colmar, 1998), vu par 2 sources distinctes
+            {"source": "searxng", "title": "Guillaume Anguenot — Colmar, né en 1998", "value": "https://a.fr/p",
+             "url": "https://a.fr/p", "snippet": "Guillaume Anguenot, Colmar, 1998", "engine": "google"},
+            {"source": "autopivot-searxng", "title": "Profil Guillaume Anguenot Colmar 1998", "value": "https://a.fr/p",
+             "url": "https://a.fr/p", "snippet": "Colmar 1998", "engine": "bing"},
+            # B : nom complet seul, une source, aucun qualificateur
+            {"source": "searxng", "title": "Guillaume Anguenot", "value": "https://b.fr/p",
+             "url": "https://b.fr/p", "snippet": "profil", "engine": "google"},
+        ])
+        vault.reclassify_investigation(inv_id="inv_val")
+        tree = vault.get_vault_tree(inv_id="inv_val", root_axis="identity")
+
+        def leaves(nodes):
+            for n in nodes or []:
+                for lf in n.get("leaves") or []:
+                    yield lf
+                yield from leaves(n.get("children"))
+
+        lvs = list(leaves(tree["tree"]))
+        by_url = {lf["url"]: lf for lf in lvs}
+        a = by_url["https://a.fr/p"]
+        b = by_url["https://b.fr/p"]
+        # A a plus de tags validés (2 qualificateurs + corroboration 2 sources) que B (0 + 1 source)
+        self.assertGreater(a["validated_count"], b["validated_count"])
+        self.assertGreaterEqual(a["validated_count"], 3)
+        # et donc une confiance supérieure -> A classé avant B
+        self.assertGreaterEqual(a["confidence"], b["confidence"])
+        self.assertEqual(lvs[0]["url"], "https://a.fr/p")
+        # persistance : la colonne validated_count est relue par la recherche plein-texte
+        res = vault.search_vault(inv_id="inv_val")
+        row_a = next(f for f in res["findings"] if f["url"] == "https://a.fr/p")
+        self.assertGreaterEqual(row_a["validated_count"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()
