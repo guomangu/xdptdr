@@ -14,6 +14,7 @@ Modes d'opération :
 """
 
 import html as html_lib
+import json
 import os
 import re
 import socket
@@ -22,10 +23,15 @@ import struct
 import urllib.parse
 import urllib.request
 
+import connector_result
+import keyless_cache
 import vault
 
 TOR_SOCKS_HOST = os.environ.get("TOR_SOCKS_HOST", "127.0.0.1")
 TOR_SOCKS_PORT = int(os.environ.get("TOR_SOCKS_PORT", "9050"))
+# LOT 2 : micro-service darkweb autonome (aucun port publié sur l'hôte)
+DARKWEB_SERVICE_URL = os.environ.get("DARKWEB_INTERNAL_URL", "http://127.0.0.1:8094")
+DARKWEB_SERVICE_TIMEOUT = float(os.environ.get("DARKWEB_SERVICE_TIMEOUT", "75"))
 
 ONION_V3_HOST_RE = re.compile(r"^[a-z2-7]{56}\.onion$", re.IGNORECASE)
 ONION_V3_URL_RE = re.compile(r"https?://[a-z2-7]{56}\.onion(?:/[^\s\"'<>]*)?", re.IGNORECASE)
@@ -460,3 +466,107 @@ def fetch_onion_active(onion_url, inv_id="", target="", allow_onion_fetch=False,
         },
         "findings_added": added,
     }
+
+
+# ==============================================================================
+# LOT 2 — Routage vers le micro-service `darkweb` autonome (zéro clé API)
+# ==============================================================================
+def _post_json_service(url, payload, timeout=DARKWEB_SERVICE_TIMEOUT):
+    """POST JSON stdlib vers un micro-service interne (sans proxy local)."""
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "User-Agent": "OSINT-Hub/3.0"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return {"ok": True, "status": resp.status, "json": json.loads(resp.read(2_000_000).decode("utf-8", "replace") or "{}")}
+    except Exception as exc:
+        return {"ok": False, "status": 0, "error": str(exc), "json": None}
+
+
+def darkweb_service_health(post_json=None):
+    """Sonde `GET /health` du micro-service darkweb (résilience : jamais bloquant)."""
+    post = post_json or _post_json_service
+    url = f"{DARKWEB_SERVICE_URL}/health"
+    data = None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "OSINT-Hub/3.0"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=3.0) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8", "replace") or "{}")
+    except Exception as exc:
+        return {"up": False, "error": str(exc)}
+    return {"up": bool(data.get("ok")), "tor_socks": data.get("tor_socks", {}), "engines": data.get("engines", [])}
+
+
+def search_darkweb_service(
+    query,
+    engines=None,
+    crawl_depth=0,
+    max_results=50,
+    inv_id="",
+    target="",
+    force_refresh=False,
+    post_json=None,
+    sse_publish=None,
+):
+    """
+    LOT 2 — Recherche Dark Web via le micro-service `darkweb` (zéro clé API).
+    Retourne None si le service est indisponible (le caller bascule alors sur
+    le mode passif local Ahmia), sinon un dict avec les ConnectorResult ingérés
+    dans le Coffre et publiés en SSE (`event: "darkweb_hit"`).
+    """
+    q = _clean_darkweb_query(query)
+    if not q or len(q) < 2:
+        return None
+    post = post_json or _post_json_service
+
+    cache = keyless_cache.get_cache()
+    cache_key = f"svc:{','.join(sorted(engines or []))}:{crawl_depth}:{max_results}:{q}"
+    if not force_refresh:
+        hit = cache.get("darkweb", cache_key)
+        if hit and hit.get("ok") and hit.get("results"):
+            ingest = connector_result.ingest_connector_results(
+                hit["results"], inv_id=inv_id, target=target or q,
+                sse_publish=sse_publish, sse_event="darkweb_hit",
+            )
+            out = dict(hit)
+            out["cached"] = True
+            out["findings_added"] = ingest["stored"]
+            return out
+
+    payload = {
+        "query": q,
+        "engines": list(engines) if engines else ["ahmia", "torch", "haystak", "tor66"],
+        "crawl_depth": int(crawl_depth or 0),
+        "max_results": int(max_results or 50),
+    }
+    resp = post(f"{DARKWEB_SERVICE_URL}/search", payload)
+    if not resp.get("ok") or not isinstance(resp.get("json"), dict):
+        return None
+    data = resp["json"]
+    if not data.get("ok"):
+        return None
+    results = data.get("results") or []
+    ingest = connector_result.ingest_connector_results(
+        results, inv_id=inv_id, target=target or q,
+        sse_publish=sse_publish, sse_event="darkweb_hit",
+    )
+    out = {
+        "ok": True,
+        "mode": "service",
+        "engine": "darkweb-service",
+        "query": q,
+        "engines": data.get("engines", {}),
+        "results": results,
+        "count": data.get("count", len(results)),
+        "findings_added": ingest["stored"],
+        "ingested": ingest["ingested"],
+        "invalid": ingest["invalid"],
+    }
+    cache.set("darkweb", cache_key, {k: out[k] for k in ("ok", "mode", "engine", "query", "engines", "results", "count")}, ttl=keyless_cache.DEFAULT_TTLS["darkweb"])
+    return out

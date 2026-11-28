@@ -56,6 +56,8 @@ ARCHIVEBOX_URL = os.environ.get("ARCHIVEBOX_INTERNAL_URL", "http://127.0.0.1:800
 SOCMINT_URL = os.environ.get("SOCMINT_INTERNAL_URL", "http://127.0.0.1:8091")
 RENDERER_URL = os.environ.get("RENDERER_INTERNAL_URL", "http://127.0.0.1:8092")
 FORENSICS_URL = os.environ.get("FORENSICS_INTERNAL_URL", "http://127.0.0.1:8093")
+DARKWEB_URL = os.environ.get("DARKWEB_INTERNAL_URL", "http://127.0.0.1:8094")
+NETRECON_URL = os.environ.get("NETRECON_INTERNAL_URL", "http://127.0.0.1:8095")
 
 _AUTOPIVOT_LOCK = threading.Lock()
 _AUTOPIVOT_STATE = {}
@@ -892,6 +894,8 @@ def get_global_health():
     renderer = http_json(f"{RENDERER_URL}/health", timeout=1.5)
     forensics = http_json(f"{FORENSICS_URL}/health", timeout=1.5)
     tor_st = darkweb.check_tor_socks(timeout=1.0)
+    darkweb_svc = darkweb.darkweb_service_health()
+    netrecon = http_json(f"{NETRECON_URL}/health", timeout=1.5)
 
     sentinel_data = sentinel["json"] if sentinel["ok"] and isinstance(sentinel["json"], dict) else {}
     return {
@@ -922,6 +926,8 @@ def get_global_health():
             "renderer": {"up": bool(renderer["ok"])},
             "forensics": {"up": bool(forensics["ok"])},
             "tor": {"up": bool(tor_st.get("up")), "socks": f"{tor_st.get('host', '127.0.0.1')}:{tor_st.get('port', 9050)}"},
+            "darkweb": {"up": bool(darkweb_svc.get("up")), "tor_socks": darkweb_svc.get("tor_socks", {}), "engines": darkweb_svc.get("engines", [])},
+            "netrecon": {"up": bool(netrecon["ok"])},
         },
     }
 
@@ -3043,10 +3049,16 @@ class HubHandler(BaseHTTPRequestHandler):
             if not query:
                 self._send_json({"ok": False, "error": "Paramètre 'query' ou 'onion_url' requis."}, status=400)
                 return
-            res = darkweb.search_ahmia_passive(
+            # LOT 2 : micro-service darkweb autonome d'abord (zéro clé API), repli Ahmia local
+            res = darkweb.search_darkweb_service(
                 query, inv_id=inv_id, target=target, force_refresh=force_refresh,
-                fallback_searxng_fn=lambda q_fb: searxng_search(q_fb, categories="general"),
+                sse_publish=(lambda i, e, d: sse_bus.publish(i, e, d)) if inv_id else None,
             )
+            if res is None:
+                res = darkweb.search_ahmia_passive(
+                    query, inv_id=inv_id, target=target, force_refresh=force_refresh,
+                    fallback_searxng_fn=lambda q_fb: searxng_search(q_fb, categories="general"),
+                )
             log_activity(
                 "darkweb",
                 f"Recherche Dark Web ({res.get('engine', 'ahmia')}) pour '{query}' : {len(res.get('results') or [])} résultat(s)"

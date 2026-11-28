@@ -253,7 +253,55 @@ services:
     mem_limit: 96m
     restart: unless-stopped
 
-  # 10. Interface Graphique d'Administration : Portainer CE
+  # 10. Micro-conteneur Dark Web autonome (8094 interne) — Ahmia/Torch/Haystak/Tor66 via Tor, zéro clé API
+  darkweb:
+    build:
+      context: ./containers/darkweb
+      dockerfile: Containerfile
+    image: localhost/osint-darkweb:local
+    container_name: osint-darkweb
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+      - osint-tor
+    environment:
+      - DARKWEB_PORT=8094
+      - TOR_SOCKS_URL=socks5h://127.0.0.1:9050
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    tmpfs:
+      - /tmp
+    mem_limit: 128m
+    restart: unless-stopped
+
+  # 11. Micro-conteneur NetRecon (8095 interne) — subfinder + httpx (binaires Go statiques)
+  netrecon:
+    build:
+      context: ./containers/netrecon
+      dockerfile: Containerfile
+    image: localhost/osint-netrecon:local
+    container_name: osint-netrecon
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    environment:
+      - NETRECON_PORT=8095
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    tmpfs:
+      - /tmp
+    mem_limit: 96m
+    restart: unless-stopped
+
+  # 12. Interface Graphique d'Administration : Portainer CE
   portainer:
     image: docker.io/portainer/portainer-ce:latest
     container_name: osint-portainer

@@ -27,6 +27,7 @@ COPY deep_sources.py /opt/osint-hub/deep_sources.py
 COPY darkweb.py /opt/osint-hub/darkweb.py
 COPY tor_control.py /opt/osint-hub/tor_control.py
 COPY keyless_cache.py /opt/osint-hub/keyless_cache.py
+COPY connector_result.py /opt/osint-hub/connector_result.py
 COPY app.py /opt/osint-hub/app.py
 COPY index.html /opt/osint-hub/index.html
 COPY static /opt/osint-hub/static

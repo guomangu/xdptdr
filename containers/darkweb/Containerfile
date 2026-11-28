@@ -1,0 +1,27 @@
+# LOT 2 — Micro-service Dark Web autonome (port interne 8094, sans clé API)
+# Ahmia / Torch / Haystak / Tor66 via SOCKS5h Tor + mini-crawler .onion v3
+# Budget RAM cible : 128m · Aucun port publié sur l'hôte (namespace sentinel-dvpn)
+FROM docker.io/library/python:3.12-alpine
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    DARKWEB_PORT=8094 \
+    TOR_SOCKS_URL=socks5h://127.0.0.1:9050
+
+RUN apk add --no-cache gcc musl-dev libffi-dev && \
+    pip install --no-cache-dir aiohttp aiohttp-socks beautifulsoup4 lxml && \
+    apk del gcc musl-dev libffi-dev
+
+WORKDIR /opt/darkweb
+COPY schemas.py /opt/darkweb/schemas.py
+COPY extractor.py /opt/darkweb/extractor.py
+COPY engine_runner.py /opt/darkweb/engine_runner.py
+COPY engines.py /opt/darkweb/engines.py
+COPY crawler.py /opt/darkweb/crawler.py
+COPY worker.py /opt/darkweb/worker.py
+
+EXPOSE 8094
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:8094/health || exit 1
+
+ENTRYPOINT ["python3", "/opt/darkweb/worker.py"]
