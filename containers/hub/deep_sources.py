@@ -761,3 +761,17 @@ def query_paste_mirrors(query, inv_id="", target="", force_refresh=False):
     if pastes:
         vault.put_cached_call("deep_pastes", out, len(pastes), q)
     return out
+
+
+# ==============================================================================
+# LOT 3 — Pipeline « Zero-Key » (keyless_providers) en tant que pipeline
+# principal d'enrichissement automatique pour IP / domaine / URL / e-mail.
+# ==============================================================================
+def run_keyless_enrichment(observable_type, value, inv_id="", target="", force_refresh=False, sources=None):
+    """Délègue à keyless_providers.enrich_observable (6 sources publiques sans clé API)."""
+    import keyless_providers
+
+    return keyless_providers.enrich_observable(
+        observable_type, value, inv_id=inv_id, target=target,
+        force_refresh=force_refresh, sources=sources,
+    )

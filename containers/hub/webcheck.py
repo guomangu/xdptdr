@@ -472,3 +472,19 @@ def webcheck_to_findings(wc, target=""):
         })
 
     return items
+
+
+# ==============================================================================
+# LOT 3 — Pipeline keyless principal dès qu'une IP, un domaine ou une URL est soumis
+# ==============================================================================
+def enrich_host_keyless(url_or_domain, inv_id="", target=""):
+    """Enrichissement Zero-Key (DoH, OTX, InternetDB, RIPEstat, crt.sh, Wayback) pour un hôte."""
+    import keyless_providers
+
+    _, host = _normalize_url(url_or_domain)
+    if not host:
+        return {"ok": False, "error": "hôte invalide", "findings_added": 0}
+    otype = keyless_providers.detect_observable(host)
+    if otype == "url":
+        otype = "domain"
+    return keyless_providers.enrich_observable(otype, host, inv_id=inv_id, target=target or host)

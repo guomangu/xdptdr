@@ -2222,6 +2222,21 @@ def run_deep_sources_async(target_spec, inv_id, classified_results=None):
         kind = target_spec.get("kind", "keyword")
         total_added = 0
 
+        # 0. LOT 3 : pipeline Zero-Key (keyless_providers) — DoH/OTX sur domaines, InternetDB/RIPEstat/OTX sur IP
+        try:
+            import keyless_providers
+            for dom in list(target_spec.get("domains") or [])[:2]:
+                r = keyless_providers.enrich_observable("domain", dom, inv_id=inv_id, target=core, sources=["doh", "otx"])
+                total_added += int(r.get("findings_added", 0))
+            if target_spec.get("email_domain"):
+                r = keyless_providers.enrich_observable("domain", target_spec["email_domain"], inv_id=inv_id, target=core, sources=["doh", "otx"])
+                total_added += int(r.get("findings_added", 0))
+            for ip_val in list(target_spec.get("ips") or [])[:2]:
+                r = keyless_providers.enrich_observable("ip", ip_val, inv_id=inv_id, target=core)
+                total_added += int(r.get("findings_added", 0))
+        except Exception:
+            pass
+
         # 1. PGP HKP (e-mail ou personne)
         pgp_queries = list(target_spec.get("emails") or [])
         if kind == "person" and core and core not in pgp_queries:
@@ -2947,6 +2962,8 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "URL ou domaine requis."}, status=400)
                 return
             wc = run_webcheck_cached(url, timeout=6.0, force_refresh=force_refresh)
+            # LOT 3 : enrichissement keyless automatique (DoH/OTX/InternetDB/RIPEstat) en arrière-plan
+            threading.Thread(target=webcheck.enrich_host_keyless, args=(url, inv_id, target or url), daemon=True).start()
             stored = 0
             if wc.get("ok"):
                 wc_items = webcheck.webcheck_to_findings(wc, target=target or wc.get("host", ""))
@@ -3022,6 +3039,14 @@ class HubHandler(BaseHTTPRequestHandler):
                 res = deep_sources.query_telegram_public([query], inv_id=inv_id, target=target, force_refresh=force_refresh)
             elif source_type == "pastes":
                 res = deep_sources.query_paste_mirrors(query, inv_id=inv_id, target=target, force_refresh=force_refresh)
+            elif source_type in ("keyless", "internetdb", "ripestat", "doh", "otx"):
+                # LOT 3 : sources publiques 100 % sans clé API (pipeline principal keyless)
+                import keyless_providers
+                otype = keyless_providers.detect_observable(query)
+                srcs = None if source_type == "keyless" else [source_type]
+                res = keyless_providers.enrich_observable(
+                    otype, query, inv_id=inv_id, target=target, force_refresh=force_refresh, sources=srcs
+                )
             else:
                 spec = taxonomy.parse_target_spec(query)
                 run_deep_sources_async(spec, inv_id, [])
