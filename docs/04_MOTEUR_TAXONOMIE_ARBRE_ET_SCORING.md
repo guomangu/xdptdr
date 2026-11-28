@@ -79,6 +79,7 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
   $$C(v) = \min\left(1{,}00,\; \max\left(S_{\text{anchor}}(v),\; S_{\text{graph}}(v)\right) + S_{\text{corr}}(v)\right)$$
 
 ### 3.4 Chaîne de fiabilité quantifiée (tags → sources → profils → résultats)
+- **Chips** : `build_display_chips` émet aussi des chips `siren` / `siret` (🏢, `tier:unique`) quand le texte mentionne un SIREN/SIRET — pivotables en un clic côté UI.
 - **Source** : chaque finding porte `validated_count` (tags du profil retrouvés + sources corroborantes) et `tags_count` (nombre de micro-tags exposés).
 - **Profil / cluster** (`tree_engine._cluster_reliability`) : `reliability_pct = 100 × min(1, 0.55·avg(C) + 0.30·min(1, Σvalidated/8) + 0.15·min(1, k_sources/4))`, exposé sur chaque nœud identité/cluster et chaque profil (`reliability`), et agrégé dans `stats.reliability` (`sources_total`, `sources_corroborated`, `validated_sum`, `reliability_pct`) + `portrait.reliability`.
 - **Résultats** : tri du flux et des feuilles par `confidence` desc puis `validated_count` desc ; badge « ✓ N tags validés » ; jauge 🔗 de fiabilité dans le portrait et la barre de signal du flux.

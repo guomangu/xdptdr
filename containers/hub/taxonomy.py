@@ -1978,6 +1978,9 @@ def build_display_chips(finding, max_chips=14, term_lookup=None):
         _add("domain", "🌐", host, host, "unique")
     if IPV4_RE.match(value or ""):
         _add("ip", "🖧️", value, value, "unique")
+    for sr_m in re.finditer(r"(?:siren|siret)\s*[:#]?\s*(\d{9}(?:\d{5})?)", blob, flags=re.IGNORECASE):
+        sr = sr_m.group(1)
+        _add("siren" if len(sr) == 9 else "siret", "🏢", ("SIREN " if len(sr) == 9 else "SIRET ") + sr, sr, "unique")
 
     # --- Cycle de vie & temps (Chrono-OSINT) ---
     for field, icon, prefix in (
