@@ -288,3 +288,176 @@ def execute_pivot_playbook(
         "findings_produced": findings_produced,
         "errors": errors,
     }
+
+
+# ==============================================================================
+# LOT 7 — Playbook « zero_key_auto_pivot » : rebonds déterministes entre
+# observables 100 % sans clé API, avec garde-fou anti-boucle (profondeur max
+# 3 + déduplication stricte par (type, valeur normalisée) par investigation).
+# ==============================================================================
+ZERO_KEY_MAX_DEPTH = 3
+
+ZERO_KEY_AUTO_PIVOT = {
+    "name": "zero_key_auto_pivot",
+    "max_depth": ZERO_KEY_MAX_DEPTH,
+    "rules": {
+        # username (socmint) -> bio -> e-mails/domaines -> holehe + darkweb ahmia
+        "type:username": ["socmint:enum_username", "darkweb:search"],
+        # e-mail -> domaine (si non webmail générique) + fuites/mentions darkweb
+        "type:email": ["socmint:enum_email", "darkweb:search"],
+        # domaine -> crt.sh + wayback CDX + DoH -> extraction des IP
+        "type:domain": ["keyless:crtsh", "keyless:wayback", "keyless:doh"],
+        # IP -> Shodan InternetDB + RIPEstat -> CVE et ASN
+        "type:ip": ["keyless:internetdb", "keyless:ripestat", "keyless:otx"],
+        # .onion -> moteurs darkweb
+        "type:onion": ["darkweb:search"],
+    },
+}
+
+_GENERIC_WEBMAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "hotmail.fr", "live.com",
+    "live.fr", "yahoo.com", "yahoo.fr", "proton.me", "protonmail.com", "icloud.com", "me.com",
+    "orange.fr", "wanadoo.fr", "free.fr", "sfr.fr", "laposte.net", "gmx.com", "gmx.fr",
+    "yandex.com", "mail.com", "aol.com",
+}
+
+
+def plan_zero_key_auto_pivot(entity_type, entity_raw, depth=1, seen=None, core_entity="") -> dict:
+    """
+    Construit le plan déterministe du playbook `zero_key_auto_pivot` pour un
+    observable. Garde-fous : profondeur max 3 et dédup via `seen`
+    (ensemble de (entity_type, entity_norm) déjà traités dans l'investigation).
+    """
+    et = _norm_type(entity_type)
+    raw = str(entity_raw or "").strip()
+    norm = normalize_entity_value(et, raw)
+    seen = seen if seen is not None else set()
+    plan = {
+        "playbook": ZERO_KEY_AUTO_PIVOT["name"],
+        "entity_type": et,
+        "entity_raw": raw,
+        "entity_norm": norm,
+        "depth": int(depth or 1),
+        "core_entity": str(core_entity or ""),
+        "actions": list(ZERO_KEY_AUTO_PIVOT["rules"].get(et, ["darkweb:search"])),
+        "next_observables": [],
+        "skipped": False,
+        "skip_reason": "",
+    }
+    if not raw or not norm:
+        plan["skipped"] = True
+        plan["skip_reason"] = "empty_entity"
+        return plan
+    if int(depth) > ZERO_KEY_MAX_DEPTH:
+        plan["skipped"] = True
+        plan["skip_reason"] = f"max_depth_{ZERO_KEY_MAX_DEPTH}"
+        return plan
+    key = (et, norm)
+    if key in seen:
+        plan["skipped"] = True
+        plan["skip_reason"] = "already_seen"
+        return plan
+    # e-mail sur webmail générique : pas de pivot domaine (trop bruyant)
+    if et == "type:email" and "@" in norm and norm.split("@", 1)[1] in _GENERIC_WEBMAIL_DOMAINS:
+        if "keyless:crtsh" in plan["actions"]:
+            plan["actions"] = [a for a in plan["actions"] if not a.startswith("keyless:")]
+    return plan
+
+
+def _extract_next_observables(et, norm, action_results: list) -> list:
+    """Extrait les prochains observables (emails/domaines/IPs) des résultats d'actions."""
+    nexts = []
+    seen_local = set()
+    for res in action_results or []:
+        if not isinstance(res, dict):
+            continue
+        ents = res.get("extracted_entities") or {}
+        for em in ents.get("emails") or []:
+            k = ("type:email", em.lower())
+            if k not in seen_local:
+                seen_local.add(k)
+                nexts.append(k)
+        for d in ents.get("domains") or []:
+            k = ("type:domain", d.lower())
+            if k not in seen_local:
+                seen_local.add(k)
+                nexts.append(k)
+        for ip in ents.get("ips") or []:
+            k = ("type:ip", ip)
+            if k not in seen_local:
+                seen_local.add(k)
+                nexts.append(k)
+        # la valeur elle-même si c'est un type pivotable
+        otype = str(res.get("observable_type") or "")
+        val = str(res.get("value") or "")
+        if otype in ("email", "domain", "ip") and val:
+            k = (f"type:{otype}", val.lower())
+            if k not in seen_local and k != (et, norm):
+                seen_local.add(k)
+                nexts.append(k)
+    return nexts
+
+
+def execute_zero_key_auto_pivot(plan, *, keyless_fn=None, darkweb_fn=None, socmint_fn=None) -> dict:
+    """
+    Exécute le plan `zero_key_auto_pivot` via les callables injectés :
+      - keyless_fn(source, value) -> list[ConnectorResult] (crtsh/wayback/doh/internetdb/ripestat/otx)
+      - darkweb_fn(query) -> list[ConnectorResult] (moteurs .onion)
+      - socmint_fn(mode, value) -> list[ConnectorResult] ("enum_username" / "enum_email")
+    Retourne {ok, actions_run, findings_produced, next_observables, errors}.
+    """
+    if not plan or plan.get("skipped"):
+        return {
+            "ok": False,
+            "skipped": True,
+            "reason": (plan or {}).get("skip_reason", "invalid_plan"),
+            "actions_run": [],
+            "findings_produced": 0,
+            "next_observables": [],
+            "errors": [],
+        }
+    et = plan["entity_type"]
+    raw = plan["entity_raw"]
+    norm = plan["entity_norm"]
+    actions_run = []
+    errors = []
+    findings = 0
+    all_results = []
+
+    for action in plan.get("actions", []):
+        connector, _, op = action.partition(":")
+        try:
+            if connector == "keyless" and callable(keyless_fn):
+                res = keyless_fn(op, norm if et != "type:email" else norm)
+                actions_run.append(action)
+                all_results.extend(res or [])
+                findings += len(res or [])
+            elif connector == "darkweb" and callable(darkweb_fn):
+                q = norm if et != "type:username" else f"@{norm.lstrip('@')}"
+                res = darkweb_fn(q)
+                actions_run.append(action)
+                all_results.extend(res or [])
+                findings += len(res or [])
+            elif connector == "socmint" and callable(socmint_fn):
+                mode = "enum_username" if et == "type:username" else "enum_email"
+                res = socmint_fn(mode, norm)
+                actions_run.append(action)
+                all_results.extend(res or [])
+                findings += len(res or [])
+        except Exception as exc:
+            errors.append(f"{action}:{exc}")
+
+    next_observables = _extract_next_observables(et, norm, all_results)
+    if et == "type:email" and "@" in norm:
+        dom = norm.split("@", 1)[1]
+        if dom and dom not in _GENERIC_WEBMAIL_DOMAINS:
+            next_observables.append(("type:domain", dom))
+
+    return {
+        "ok": len(errors) == 0,
+        "skipped": False,
+        "actions_run": actions_run,
+        "findings_produced": findings,
+        "next_observables": next_observables,
+        "errors": errors,
+    }

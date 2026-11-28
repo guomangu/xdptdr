@@ -219,12 +219,12 @@ def get_critical_correlations_in_conn(conn, inv_id: str = "") -> list:
     alerts = []
     if inv_id:
         rows = conn.execute(
-            "SELECT id, inv_id, target, source, category, tags, title, value, url, engine FROM findings WHERE inv_id = ? OR category = 'leak'",
+            "SELECT id, inv_id, target, source, category, tags, title, value, url, engine, confidence FROM findings WHERE inv_id = ? OR category = 'leak'",
             (inv_id,),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT id, inv_id, target, source, category, tags, title, value, url, engine FROM findings"
+            "SELECT id, inv_id, target, source, category, tags, title, value, url, engine, confidence FROM findings"
         ).fetchall()
 
     by_indicator = {}
@@ -254,12 +254,16 @@ def get_critical_correlations_in_conn(conn, inv_id: str = "") -> list:
                 indicators.add(("username", val_clean))
 
         for kind, ind in indicators:
-            slot = by_indicator.setdefault((kind, ind), {"cats": set(), "targets": set(), "fids": [], "invs": set()})
+            slot = by_indicator.setdefault((kind, ind), {"cats": set(), "targets": set(), "fids": [], "invs": set(), "confs": []})
             slot["cats"].add(d["category"])
             if d.get("target"):
                 slot["targets"].add(d["target"].lower())
             if d.get("inv_id"):
                 slot["invs"].add(d["inv_id"])
+            try:
+                slot["confs"].append(max(0.0, min(1.0, float(d.get("confidence") or 0.85))))
+            except (TypeError, ValueError):
+                slot["confs"].append(0.85)
             if len(slot["fids"]) < 10:
                 slot["fids"].append(d["id"])
 
@@ -268,6 +272,8 @@ def get_critical_correlations_in_conn(conn, inv_id: str = "") -> list:
             continue
         cats = info["cats"]
         targets = sorted(info["targets"])
+        # LOT 7 : score de confiance agrégé C = 1 - prod(1 - c_i) sur k sources indépendantes
+        agg = aggregate_confidence(info.get("confs") or [])
 
         if "leak" in cats and (cats & {"identity", "infra", "contact"}):
             alerts.append({
@@ -280,6 +286,8 @@ def get_critical_correlations_in_conn(conn, inv_id: str = "") -> list:
                 "categories": sorted(cats),
                 "targets": targets,
                 "finding_ids": info["fids"],
+                "sources_count": len(info["fids"]),
+                "confidence_aggregated": agg,
             })
 
         if len(targets) >= 2 and kind in ("analytics", "email", "domain", "ip"):
@@ -293,7 +301,24 @@ def get_critical_correlations_in_conn(conn, inv_id: str = "") -> list:
                 "categories": sorted(cats),
                 "targets": targets,
                 "finding_ids": info["fids"],
+                "sources_count": len(info["fids"]),
+                "confidence_aggregated": agg,
             })
 
     alerts.sort(key=lambda a: (0 if a["severity"] == "high" else 1, a["indicator"]))
     return alerts[:40]
+
+
+def aggregate_confidence(confidences) -> float:
+    """
+    LOT 7 — Score de confiance agrégé C ∈ [0, 1] quand un même artefact est
+    confirmé par k sources indépendantes sans clé : C = 1 - prod(1 - c_i).
+    """
+    c = 1.0
+    for x in confidences or []:
+        try:
+            ci = max(0.0, min(1.0, float(x)))
+        except (TypeError, ValueError):
+            ci = 0.0
+        c *= (1.0 - ci)
+    return round(1.0 - c, 6)

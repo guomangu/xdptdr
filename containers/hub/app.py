@@ -2300,6 +2300,70 @@ def run_deep_sources_async(target_spec, inv_id, classified_results=None):
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def run_zero_key_pivot(inv_id, entity_type, entity_value, max_depth=3, core_entity=""):
+    """
+    LOT 7 — Playbook `zero_key_auto_pivot` : BFS de pivots 100 % sans clé API
+    (socmint / darkweb / keyless providers), profondeur max 3, dédup stricte
+    par (entity_type, entity_norm) via l'ensemble `seen` de l'investigation.
+    """
+    import keyless_providers
+
+    seen = set()
+    queue = [(str(entity_type or "type:keyword"), str(entity_value or ""), 1)]
+    executed = []
+    total = 0
+    max_depth = max(1, min(pivot_playbooks.ZERO_KEY_MAX_DEPTH, int(max_depth or 3)))
+    while queue:
+        et, val, depth = queue.pop(0)
+        plan = pivot_playbooks.plan_zero_key_auto_pivot(et, val, depth=depth, seen=seen, core_entity=core_entity or val)
+        if plan["skipped"]:
+            continue
+        seen.add((plan["entity_type"], plan["entity_norm"]))
+        otype = plan["entity_type"].replace("type:", "")
+
+        def _kl(src, v, _otype=otype, _val=val):
+            return keyless_providers.enrich_observable(
+                _otype, _val, inv_id=inv_id, target=core_entity or _val, sources=[src]
+            ).get("results", [])
+
+        def _dw(q, _val=val):
+            r = darkweb.search_darkweb_service(q, inv_id=inv_id, target=_val)
+            return (r or {}).get("results", [])
+
+        def _soc(mode, v, _inv=inv_id):
+            path = "/enum/username" if mode == "enum_username" else "/enum/email"
+            key = "username" if mode == "enum_username" else "email"
+            payload = {key: v}
+            if _inv:
+                payload["callback_url"] = f"http://127.0.0.1:{HUB_PORT}/api/socmint/callback?inv_id={urllib.parse.quote(_inv)}"
+            r = http_json(f"{SOCMINT_URL}{path}", method="POST", data=payload, timeout=60)
+            if r.get("ok") and isinstance(r.get("json"), dict):
+                return r["json"].get("results", []) or []
+            return []
+
+        res = pivot_playbooks.execute_zero_key_auto_pivot(plan, keyless_fn=_kl, darkweb_fn=_dw, socmint_fn=_soc)
+        total += int(res.get("findings_produced", 0))
+        executed.append({
+            "entity_type": plan["entity_type"], "entity_norm": plan["entity_norm"],
+            "depth": depth, "actions_run": res.get("actions_run", []),
+            "findings_produced": res.get("findings_produced", 0), "errors": res.get("errors", []),
+        })
+        if inv_id:
+            for nt, nv in res.get("next_observables", [])[:10]:
+                if depth + 1 <= max_depth:
+                    vault.enqueue_pivot(inv_id, nt, nv, depth=depth + 1, priority_score=0.8)
+                    queue.append((nt, nv, depth + 1))
+    return {
+        "ok": True,
+        "playbook": pivot_playbooks.ZERO_KEY_AUTO_PIVOT["name"],
+        "inv_id": inv_id,
+        "max_depth": max_depth,
+        "executed": executed,
+        "pivots_run": len(executed),
+        "findings_produced": total,
+    }
+
+
 def explain_investigation(inv_id=""):
     """
     V2.6 — Génère une synthèse structurée d'enquête prête pour agent IA (MCP `osint_explain_investigation`) :
@@ -2954,6 +3018,23 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json(stop_autopivot(inv_id))
             return
 
+        # --- LOT 7 : auto-pivot zero-key (playbook déterministe, profondeur max 3, anti-boucle) ---
+        if parsed.path == "/api/pivot/zero-key":
+            inv_id = str(body.get("inv_id", "")).strip()
+            entity_type = str(body.get("entity_type", "type:keyword")).strip()
+            entity_value = str(body.get("entity_value", "")).strip()
+            if not inv_id or not entity_value:
+                self._send_json({"ok": False, "error": "inv_id et entity_value requis."}, status=400)
+                return
+            res = run_zero_key_pivot(
+                inv_id, entity_type, entity_value,
+                max_depth=body.get("max_depth", 3),
+                core_entity=str(body.get("target", "") or entity_value),
+            )
+            log_activity("pivot", f"zero_key_auto_pivot ({entity_type}={entity_value[:48]}) : {res.get('pivots_run', 0)} pivot(s), +{res.get('findings_produced', 0)} finding(s)")
+            self._send_json(res)
+            return
+
         # --- Audit passif instantané Web-Check (avec cache persistant) ---
         if parsed.path == "/api/webcheck":
             url = str(body.get("url", "")).strip()
@@ -3170,7 +3251,7 @@ class HubHandler(BaseHTTPRequestHandler):
 
         # --- LOT 4 : callback streaming socmint-worker (hits énumération keyless, temps réel) ---
         if parsed.path == "/api/socmint/callback":
-            inv_id = str(body.get("inv_id", "")).strip() or "socmint"
+            inv_id = str(body.get("inv_id", "")).strip() or urllib.parse.parse_qs(parsed.query).get("inv_id", [""])[0] or "socmint"
             target = str(body.get("target", "") or body.get("query", "")).strip()
             raw_results = body.get("results") if isinstance(body.get("results"), list) else [body]
 
