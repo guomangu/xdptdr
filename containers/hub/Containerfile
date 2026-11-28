@@ -29,6 +29,8 @@ COPY tor_control.py /opt/osint-hub/tor_control.py
 COPY keyless_cache.py /opt/osint-hub/keyless_cache.py
 COPY connector_result.py /opt/osint-hub/connector_result.py
 COPY keyless_providers.py /opt/osint-hub/keyless_providers.py
+COPY vault_storage.py /opt/osint-hub/vault_storage.py
+COPY connectors /opt/osint-hub/connectors
 COPY app.py /opt/osint-hub/app.py
 COPY index.html /opt/osint-hub/index.html
 COPY static /opt/osint-hub/static

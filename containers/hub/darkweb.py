@@ -513,6 +513,7 @@ def search_darkweb_service(
     force_refresh=False,
     post_json=None,
     sse_publish=None,
+    ingest=True,
 ):
     """
     LOT 2 — Recherche Dark Web via le micro-service `darkweb` (zéro clé API).
@@ -530,13 +531,16 @@ def search_darkweb_service(
     if not force_refresh:
         hit = cache.get("darkweb", cache_key)
         if hit and hit.get("ok") and hit.get("results"):
-            ingest = connector_result.ingest_connector_results(
-                hit["results"], inv_id=inv_id, target=target or q,
-                sse_publish=sse_publish, sse_event="darkweb_hit",
-            )
+            stored = 0
+            if ingest:
+                cached_ingest = connector_result.ingest_connector_results(
+                    hit["results"], inv_id=inv_id, target=target or q,
+                    sse_publish=sse_publish, sse_event="darkweb_hit",
+                )
+                stored = cached_ingest["stored"]
             out = dict(hit)
             out["cached"] = True
-            out["findings_added"] = ingest["stored"]
+            out["findings_added"] = stored
             return out
 
     payload = {
@@ -552,10 +556,12 @@ def search_darkweb_service(
     if not data.get("ok"):
         return None
     results = data.get("results") or []
-    ingest = connector_result.ingest_connector_results(
-        results, inv_id=inv_id, target=target or q,
-        sse_publish=sse_publish, sse_event="darkweb_hit",
-    )
+    ingest_res = {"stored": 0, "ingested": 0, "invalid": 0}
+    if ingest:
+        ingest_res = connector_result.ingest_connector_results(
+            results, inv_id=inv_id, target=target or q,
+            sse_publish=sse_publish, sse_event="darkweb_hit",
+        )
     out = {
         "ok": True,
         "mode": "service",
@@ -564,9 +570,9 @@ def search_darkweb_service(
         "engines": data.get("engines", {}),
         "results": results,
         "count": data.get("count", len(results)),
-        "findings_added": ingest["stored"],
-        "ingested": ingest["ingested"],
-        "invalid": ingest["invalid"],
+        "findings_added": ingest_res["stored"],
+        "ingested": ingest_res["ingested"],
+        "invalid": ingest_res["invalid"],
     }
     cache.set("darkweb", cache_key, {k: out[k] for k in ("ok", "mode", "engine", "query", "engines", "results", "count")}, ttl=keyless_cache.DEFAULT_TTLS["darkweb"])
     return out

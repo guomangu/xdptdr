@@ -26,6 +26,7 @@ import apikeys
 import connector_result
 import darkweb
 import deep_sources
+from connectors import registry as connectors_registry
 import export_service
 import http_router
 import investigation_service
@@ -3047,6 +3048,14 @@ class HubHandler(BaseHTTPRequestHandler):
                 srcs = None if source_type == "keyless" else [source_type]
                 res = keyless_providers.enrich_observable(
                     otype, query, inv_id=inv_id, target=target, force_refresh=force_refresh, sources=srcs
+                )
+            elif source_type == "connectors":
+                # LOT 5 : exécution via le registre de connecteurs auto-découverts (zero-key d'abord)
+                import keyless_providers as _kp
+                otype = _kp.detect_observable(query)
+                res = connectors_registry.run_for(
+                    otype, query, inv_id=inv_id, target=target,
+                    sse_publish=(lambda i, e, d: sse_bus.publish(i, e, d)) if inv_id else None,
                 )
             else:
                 spec = taxonomy.parse_target_spec(query)

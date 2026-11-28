@@ -31,6 +31,7 @@ import tree_engine
 import vault_correlator
 import vault_crypto
 import vault_schema
+import vault_storage
 import webcheck
 
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
@@ -117,21 +118,13 @@ class _TextExtractor(HTMLParser):
 
 
 def _utc_now_iso():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # LOT 5 : délégué à la couche de stockage pure (vault_storage.py)
+    return vault_storage.utc_now_iso()
 
 
 def _connect():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    ARCHIVES_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-    except sqlite3.OperationalError:
-        pass
-    return conn
+    # LOT 5 : délégué à la couche de stockage pure (vault_storage.py)
+    return vault_storage.connect(DB_PATH, DATA_DIR)
 
 
 # ==============================================================================
@@ -160,17 +153,14 @@ def seal_export_content(raw_bytes, vpn_ip="Inconnue", target="general"):
 # Initialisation & Migrations Idempotentes SQLite (déléguées à vault_schema.py)
 # ==============================================================================
 def _ensure_column(conn, table_name, column_name, column_def):
-    vault_schema.ensure_column(conn, table_name, column_name, column_def)
+    vault_storage.ensure_column(conn, table_name, column_name, column_def)
 
 
 def init_db():
     get_or_create_secret_key()
     with _DB_LOCK:
-        conn = _connect()
-        try:
-            vault_schema.apply_schema_and_migrations(conn)
-        finally:
-            conn.close()
+        # LOT 5 : schéma & migrations délégués à vault_storage (idempotent)
+        vault_storage.init_db(DB_PATH, DATA_DIR)
 
 
 def slugify(text):
@@ -2085,104 +2075,32 @@ def record_autopivot_entity(inv_id, entity_raw, entity_type, depth=1, score=0.0,
 # Cache Persistant des Appels Externes (SearXNG, SOCMINT, Web-Check, Forensics)
 # ==============================================================================
 def _make_call_cache_key(engine, *parts):
-    norm_parts = [taxonomy.normalize_text(p) for p in parts]
-    raw = f"{engine.strip().lower()}|" + "|".join(norm_parts)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40], raw[:300]
+    # LOT 5 : délégué à la couche de stockage pure (vault_storage.py)
+    return vault_storage.make_call_cache_key(engine, *parts)
 
 
 def get_cached_call(engine, *parts):
     """Retourne le résultat JSON mis en cache d'un appel externe déjà effectué (ou None)."""
     init_db()
-    ckey, _ = _make_call_cache_key(engine, *parts)
-    now = _utc_now_iso()
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            row = conn.execute(
-                "SELECT response_json FROM external_call_cache WHERE call_key = ?",
-                (ckey,),
-            ).fetchone()
-            if not row:
-                return None
-            conn.execute(
-                "UPDATE external_call_cache SET hit_count = hit_count + 1, last_hit_at = ? WHERE call_key = ?",
-                (now, ckey),
-            )
-            conn.commit()
-            try:
-                data = json.loads(row["response_json"])
-                if isinstance(data, dict):
-                    data["cached"] = True
-                return data
-            except Exception:
-                return None
-        finally:
-            conn.close()
+    return vault_storage.get_cached_call(DB_PATH, engine, *parts, lock=_DB_LOCK)
 
 
 def put_cached_call(engine, response_dict, result_count, *parts):
     """Persiste la réponse réussie d'un appel externe pour ne jamais le refaire inutilement."""
     init_db()
-    if not isinstance(response_dict, dict):
-        return
-    ckey, qnorm = _make_call_cache_key(engine, *parts)
-    now = _utc_now_iso()
-    payload = json.dumps(response_dict, ensure_ascii=False)
-    # Limiter la taille stockée par entrée à 400 Ko pour préserver la base SQLite
-    if len(payload) > 400_000:
-        return
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            conn.execute(
-                """
-                INSERT INTO external_call_cache
-                (call_key, engine, query_norm, response_json, result_count, created_at, hit_count, last_hit_at)
-                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                ON CONFLICT(call_key) DO UPDATE SET
-                    response_json = excluded.response_json,
-                    result_count = excluded.result_count,
-                    created_at = excluded.created_at,
-                    last_hit_at = excluded.last_hit_at
-                """,
-                (ckey, str(engine)[:40], qnorm, payload, int(result_count or 0), now, now),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    vault_storage.put_cached_call(DB_PATH, engine, response_dict, result_count, *parts, lock=_DB_LOCK)
 
 
 def get_call_cache_stats():
     """Retourne les statistiques détaillées du cache d'appels externes par moteur."""
     init_db()
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            rows = conn.execute(
-                "SELECT engine, COUNT(*) AS calls, COALESCE(SUM(hit_count), 0) AS hits FROM external_call_cache GROUP BY engine"
-            ).fetchall()
-            by_engine = {r["engine"]: {"calls": r["calls"], "hits": r["hits"]} for r in rows}
-            total_calls = sum(v["calls"] for v in by_engine.values())
-            total_hits = sum(v["hits"] for v in by_engine.values())
-            return {"ok": True, "total_calls": total_calls, "total_hits": total_hits, "by_engine": by_engine}
-        finally:
-            conn.close()
+    return vault_storage.get_call_cache_stats(DB_PATH, lock=_DB_LOCK)
 
 
 def clear_call_cache(engine=""):
     """Vide le cache d'appels externes (globalement ou pour un moteur spécifique)."""
     init_db()
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            if engine:
-                cur = conn.execute("DELETE FROM external_call_cache WHERE engine = ?", (engine,))
-            else:
-                cur = conn.execute("DELETE FROM external_call_cache")
-            conn.commit()
-            return {"ok": True, "deleted": cur.rowcount}
-        finally:
-            conn.close()
+    return vault_storage.clear_call_cache(DB_PATH, engine=engine, lock=_DB_LOCK)
 
 
 def get_archive_content(arch_id, mode="text"):
@@ -2304,102 +2222,33 @@ def get_extracted_entities(inv_id, finding_id=None, limit=200):
 
 
 def enqueue_pivot(inv_id, entity_type, entity_raw, entity_norm="", source_finding_id="", priority_score=0.50, depth=1):
-    init_db()
-    norm = (entity_norm or str(entity_raw or "")).strip().lower()
-    if not inv_id or not entity_type or not norm:
-        return {"ok": False, "enqueued": False}
-    # Ne jamais remettre en file un terme ou domaine déjà refusé par l'utilisateur
-    if is_rejected_value(inv_id, entity_raw):
+    # Ne jamais remettre en file un terme ou domaine déjà refusé par l'utilisateur (logique métier)
+    if inv_id and is_rejected_value(inv_id, entity_raw):
         return {"ok": True, "enqueued": False, "rejected": True}
-    now = _utc_now_iso()
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            cur = conn.execute(
-                """
-                INSERT OR IGNORE INTO pivot_queue
-                (inv_id, entity_type, entity_raw, entity_norm, source_finding_id, priority_score, depth, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-                """,
-                (inv_id, str(entity_type), str(entity_raw), norm, str(source_finding_id or ""), float(priority_score), int(depth), now, now),
-            )
-            conn.commit()
-            row = conn.execute(
-                "SELECT * FROM pivot_queue WHERE inv_id = ? AND entity_type = ? AND entity_norm = ?",
-                (inv_id, str(entity_type), norm),
-            ).fetchone()
-            return {"ok": True, "enqueued": cur.rowcount > 0, "item": dict(row) if row else None}
-        finally:
-            conn.close()
+    # LOT 5 : stockage délégué à vault_storage
+    return vault_storage.enqueue_pivot(
+        DB_PATH, inv_id, entity_type, entity_raw, entity_norm=entity_norm,
+        source_finding_id=source_finding_id, priority_score=priority_score, depth=depth, lock=_DB_LOCK,
+    )
 
 
 def list_pivot_queue(inv_id, status=None, limit=100):
     init_db()
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM pivot_queue WHERE inv_id = ? AND status = ? ORDER BY priority_score DESC, id ASC LIMIT ?",
-                    (inv_id, str(status), int(limit)),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM pivot_queue WHERE inv_id = ? ORDER BY priority_score DESC, id ASC LIMIT ?",
-                    (inv_id, int(limit)),
-                ).fetchall()
-            return [dict(r) for r in rows]
-        finally:
-            conn.close()
+    return vault_storage.list_pivot_queue(DB_PATH, inv_id, status=status, limit=limit, lock=_DB_LOCK)
 
 
 def update_pivot_status(pivot_id, status, connectors_run=None, findings_produced=0, error_msg=""):
     init_db()
-    now = _utc_now_iso()
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            conn.execute(
-                """
-                UPDATE pivot_queue
-                SET status = ?, connectors_run = ?, findings_produced = ?, error_msg = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    str(status),
-                    json.dumps(connectors_run or [], ensure_ascii=False),
-                    int(findings_produced or 0),
-                    str(error_msg or "")[:300],
-                    now,
-                    int(pivot_id),
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    return vault_storage.update_pivot_status(
+        DB_PATH, pivot_id, status, connectors_run=connectors_run,
+        findings_produced=findings_produced, error_msg=error_msg, lock=_DB_LOCK,
+    )
 
 
 def skip_pivots_for_finding(inv_id, finding_id):
     """Passe en status='skipped' les entrées pending de pivot_queue issues exclusivement de finding_id."""
     init_db()
-    if not inv_id or not finding_id:
-        return 0
-    now = _utc_now_iso()
-    with _DB_LOCK:
-        conn = _connect()
-        try:
-            cur = conn.execute(
-                """
-                UPDATE pivot_queue
-                SET status = 'skipped', updated_at = ?
-                WHERE inv_id = ? AND source_finding_id = ? AND status = 'pending'
-                """,
-                (now, inv_id, finding_id),
-            )
-            conn.commit()
-            return cur.rowcount
-        finally:
-            conn.close()
+    return vault_storage.skip_pivots_for_finding(DB_PATH, inv_id, finding_id, lock=_DB_LOCK)
 
 
 def add_extracted_from_relation(inv_id, src_finding_id, dst_finding_id, evidence="", confidence=0.85):
