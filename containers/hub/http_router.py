@@ -79,6 +79,57 @@ def dispatch_post(handler, parsed, body) -> bool:
     return _dispatch(handler, parsed, body)
 
 
+def _safe_send_json(handler, payload, status):
+    try:
+        handler._send_json(payload, status=status)
+    except Exception:
+        pass
+
+
+def _log_http_error(method, path, exc):
+    try:
+        from app import log_activity
+        log_activity("http", f"Erreur interne {method} {path} : {exc}", level="error")
+    except Exception:
+        try:
+            print(f"[osint-hub] Erreur interne {method} {path} : {exc}", flush=True)
+        except Exception:
+            pass
+
+
+def handle_get_safe(handler):
+    """do_GET avec garde-fou global : AUCUNE erreur de route ne coupe la connexion
+    sans réponse JSON 500 (sinon l'UI perdrait la recherche en cours)."""
+    import urllib.parse
+    try:
+        parsed = urllib.parse.urlparse(handler.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+        if dispatch_get(handler, parsed, qs):
+            return
+        _safe_send_json(handler, {"error": "Not found"}, 404)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    except Exception as exc:
+        _log_http_error("GET", handler.path, exc)
+        _safe_send_json(handler, {"ok": False, "error": f"Erreur interne : {exc}"}, 500)
+
+
+def handle_post_safe(handler):
+    """do_POST avec garde-fou global : réponse JSON 500 garantie à chaque requête POST."""
+    import urllib.parse
+    try:
+        parsed = urllib.parse.urlparse(handler.path)
+        body = handler._read_json_body()
+        if dispatch_post(handler, parsed, body):
+            return
+        _safe_send_json(handler, {"error": "Not found"}, 404)
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    except Exception as exc:
+        _log_http_error("POST", handler.path, exc)
+        _safe_send_json(handler, {"ok": False, "error": f"Erreur interne : {exc}"}, 500)
+
+
 def handle_export_investigation(handler, inv_id: str, fmt: str, load_investigations_fn, vault_mod) -> None:
     """Exporte un dossier scellé au format JSON ou Markdown."""
     items = load_investigations_fn()

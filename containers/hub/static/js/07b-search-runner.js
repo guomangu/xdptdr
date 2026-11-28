@@ -83,6 +83,11 @@ async function fluxComplete() {
       return;
     }
     if (!res.ok) { toast(res.error || 'Erreur lors de la recherche.'); pushCmdLog(`[WARN] ${res.error || 'erreur'}`); return; }
+    // Erreurs isolées côté serveur : la recherche a continué malgré tout (dossier sauvegardé)
+    if (Array.isArray(res.errors) && res.errors.length) {
+      pushCmdLog(`[WARN] ${res.errors.length} erreur(s) isolée(s), recherche poursuivie : ${res.errors.join(' | ')}`);
+      toast(`Recherche poursuivie malgré ${res.errors.length} erreur(s) isolée(s) — voir le journal.`);
+    }
     const inv = res.investigation || {};
     const isDelta = !!res.delta;
     HubState.invId = inv.id || HubState.invId;
@@ -263,7 +268,7 @@ function renderSearchStatus() {
       const el = document.getElementById('search-elapsed');
       if (el && r.startedAt) el.textContent = Math.max(0, Math.round((Date.now() - r.startedAt) / 1000)) + 's';
     };
-    b.innerHTML = `<span class="spinner">⏳</span><strong>Recherche en cours</strong><span class="ss-target">« ${esc(r.target)} »</span><span class="badge b-info">1 recherche max à la fois</span><span class="muted">depuis <span id="search-elapsed">0s</span></span>`;
+    b.innerHTML = `<span class="spinner">⏳</span><strong>Recherche en cours</strong><span class="ss-target">« ${esc(r.target)} »</span><span class="badge b-info">1 recherche max à la fois</span><span class="muted">depuis <span id="search-elapsed">0s</span></span><button type="button" class="sec sm" onclick="saveDossierNow()" title="Sauvegarder un dossier maintenant (reprise plus tard)">💾 Sauvegarder le dossier</button>`;
     paint();
     registerTimer('searchStatus', paint, 1000);
     if (btn) { btn.disabled = true; btn.textContent = 'Recherche en cours…'; }
@@ -272,10 +277,47 @@ function renderSearchStatus() {
     if (lc) lc.classList.add('open');
     const meta = document.getElementById('live-scan-meta');
     if (meta) meta.textContent = `Cible : ${r.target}`;
+    const stopBtn = document.getElementById('btn-stop-live-scan');
+    if (stopBtn && !currentLinkedSfId) { stopBtn.disabled = false; stopBtn.textContent = '⏹️ Arrêter la recherche'; }
   } else {
     b.style.display = 'none';
     b.innerHTML = '';
     if (btn) { btn.disabled = false; btn.textContent = 'Rechercher'; }
+    // État inactif explicite : le bouton stop indique qu'aucune recherche n'est active
+    if (typeof renderStopIdle === 'function') renderStopIdle();
+    else {
+      const stopBtn = document.getElementById('btn-stop-live-scan');
+      if (stopBtn && !currentLinkedSfId) { stopBtn.disabled = true; stopBtn.textContent = '⏹️ Aucune recherche active'; }
+    }
+  }
+}
+
+// Sauvegarde un dossier À LA VOLÉE (bouton 💾 pendant ou hors recherche)
+async function saveDossierNow() {
+  const target = fluxComposeTarget() || HubState.invTarget || (HubState.searchRunning && HubState.searchRunning.target) || '';
+  try {
+    const res = await api('/api/investigations/save-now', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({target, inv_id: HubState.invId || '', name: ''})
+    });
+    if (res && res.ok && res.investigation) {
+      if (!HubState.invId) {
+        HubState.invId = res.investigation.id;
+        HubState.invTarget = res.investigation.target || target;
+        _activeInv = {id: HubState.invId, target: HubState.invTarget};
+        if (typeof updateFluxInvLabel === 'function') updateFluxInvLabel();
+        if (typeof loadRailDossiers === 'function') loadRailDossiers();
+      }
+      toast(`Dossier #${res.investigation.id} sauvegardé — reprenable plus tard${res.created ? ' (créé à la volée)' : ''}.`);
+      pushCmdLog(`save-now -> dossier ${res.investigation.id} (${res.created ? 'créé' : 'mis à jour'})`);
+    } else {
+      toast((res && res.error) || 'Sauvegarde impossible pour le moment.');
+      pushCmdLog(`[WARN] save-now : ${(res && res.error) || 'erreur inconnue'}`);
+    }
+  } catch (e) {
+    pushCmdLog(`[WARN] save-now : ${(e && e.message) || e}`);
+    toast('Erreur réseau lors de la sauvegarde — réessayez.');
   }
 }
 

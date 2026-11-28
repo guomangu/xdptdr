@@ -33,6 +33,15 @@ Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree
 - **MCP validated-only** (§10.2) : `osint_search_vault` / `osint_get_tree` ne propagent par défaut que les preuves validées (stats globales conservées), bypass `include_unvalidated=true`.
 - **Socmint zero_touch** (§7) : `signatures_lite.json` marqué `zero_touch: true`, URLs à risque (reset/OTP/mot de passe) formellement interdites, dhash64 + double hash d'avatar + histogramme horaire (fuseau estimé).
 
+## Fiabilité & reprise (corrections UX)
+
+- **Garde-fou HTTP global** : `do_GET/do_POST` → `http_router.handle_get_safe/handle_post_safe` — toute erreur de route renvoie un **JSON 500 propre** (jamais de connexion coupée qui « tue » la recherche en cours, ex. erreur darkweb).
+- **Recherche tolérante aux erreurs** : chaque étape de `/api/investigate` est isolée (champ `errors` dans la réponse, résultats partiels conservés) et le **dossier est persisté dès le départ** — plus besoin de tout recommencer depuis le début après une erreur.
+- **Refus persistés** : termes/domaines refusés (`rejected_items`) réappliqués à chaque relance (insert direct en `rejected`) ; la synchro auto de l'UI ne réintègre jamais un refus sans clic explicite.
+- **Pause / reprise / arrêt** de l'Auto-Pivot (`/api/investigate/autopivot/pause|resume|stop`, boutons ⏸️/▶️/⏹️) ; le bouton d'arrêt affiche désormais « ⏹️ Aucune recherche active » quand rien ne tourne.
+- **Dossier à la volée** : bouton **💾 Dossier** → `POST /api/investigations/save-now` (sauvegarde reprenable à tout moment).
+- **Pastille « Stack x/N » profil-aware** : `STACK_PROFILE` exposé par `/api/health` ; en profil `light`, SpiderFoot/ArchiveBox arrêtés ne comptent plus comme une erreur (`Stack 1/1 (light)`).
+
 ## Démarrage rapide (1 seule commande)
 
 ```bash

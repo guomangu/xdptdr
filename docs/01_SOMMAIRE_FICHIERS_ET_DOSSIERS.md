@@ -145,7 +145,8 @@ osint/
 │   │   ├── test_facades.py                          # §2 Sprint 1 : façades de ré-exportation (routes/, vault_*.py, tree_*.py, taxonomy_rules.json)
 │   │   ├── test_v2_triage_warnings.py               # Spec V2 §1/§2 : warning_lists, colonnes triage, triage_service, routes /api/vault/triage/*
 │   │   ├── test_v2_passive_pipeline.py              # Spec V2 §3-§8 : dorks SearXNG, DoH SPF/tokens/MX, breaker crt.sh->certspotter, RIPEstat, RDAP, registres légaux, Wayback fichiers oubliés, pipeline passif, socmint zero_touch, darkweb ETH/mmh3/PGP
-│   │   └── test_v2_correlation_mcp.py               # Spec V2 §10 : arêtes CORRELATED_BY_ARTIFACT + filtre MCP validated-only
+│   │   ├── test_v2_correlation_mcp.py               # Spec V2 §10 : arêtes CORRELATED_BY_ARTIFACT + filtre MCP validated-only
+│   │   └── test_reliability_fixes.py                # Fiabilité : garde-fou HTTP 500, étapes isolées + dossier précoce, refus persistés à la relance, save-now, pause/reprise auto-pivot, health isolé + stack_profile
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations

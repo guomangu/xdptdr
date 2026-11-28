@@ -25,13 +25,20 @@ function _normTier(tier) {
 }
 
 
-function fluxAddToken(token, tier, kind, meta = null) {
+function fluxAddToken(token, tier, kind, meta = null, explicit = false) {
   token = String(token || '').trim();
   if (!token) return;
   const normTier = _normTier(tier);
   const existing = HubState.tokens.find(t => t.token.toLowerCase() === token.toLowerCase());
   if (existing) {
     if (existing.mode === 'exclude') {
+      // Fix fiabilité : une synchro AUTOMATIQUE de recherche ne doit JAMAIS
+      // « revalider » une information refusée (elle reste dans l'Arbre Refusé).
+      // Seul un clic explicite de l'opérateur (explicit=true) la réintègre.
+      if (!explicit) {
+        toast(`« ${token} » conservé dans l'Arbre Refusé (refus persisté).`);
+        return;
+      }
       existing.mode = 'required';
       if (meta && meta.sourceUrl) existing.sourceUrl = meta.sourceUrl;
       if (meta && meta.sourceHost) existing.sourceHost = meta.sourceHost;
@@ -100,7 +107,7 @@ function fluxAddInputToken() {
     const clean = part.replace(/^[-+~]/, '').replace(/^["']|["']$/g, '');
     const kind = fluxInferKind(clean);
     const tier = (kind === 'email' || kind === 'phone' || kind === 'siren' || kind === 'siret' || kind === 'domain' || kind === 'ip' || kind === 'handle') ? 'unique' : (kind === 'date' || kind === 'postal' || kind === 'person' ? 'rare' : 'common');
-    fluxAddToken(clean, tier, kind, {sourceUrl, citation: citation || 'Information initiale fournie', origin: 'initial'});
+    fluxAddToken(clean, tier, kind, {sourceUrl, citation: citation || 'Information initiale fournie', origin: 'initial'}, true);
   });
   inp.value = '';
   if (srcInp) srcInp.value = '';
@@ -241,7 +248,7 @@ function fluxPickSuggestion(term) {
   const inp = document.getElementById('flux-input');
   const box = document.getElementById('flux-autocomplete');
   if (box) { box.style.display = 'none'; box.innerHTML = ''; }
-  fluxAddToken(term, 'rare');
+  fluxAddToken(term, 'rare', null, null, true);
   if (inp) { inp.value = ''; inp.focus(); }
 }
 
@@ -259,15 +266,15 @@ async function fluxParsePreview() {
     const mm = modeMap[resv.mode] || ['b-info', resv.mode];
     const tt = p.tiered_tokens || {unique: [], rare: [], common: [], characteristics: []};
     const pills = [
-      ...(tt.unique || []).map(x => `<button type="button" class="hint-pill" title="Unique — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','unique')">🔑 ${esc(x.value)}</button>`),
-      ...(tt.rare || []).map(x => `<button type="button" class="hint-pill" title="Rare — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','rare')">💎 ${esc(x.value)}</button>`),
-      ...(tt.common || []).map(x => `<button type="button" class="hint-pill" title="Commun — cliquer pour ajouter (clic sur la pilule = exclure)" onclick="fluxAddToken('${esc(x.value)}','common')">🏷️ ${esc(x.value)}</button>`),
+      ...(tt.unique || []).map(x => `<button type="button" class="hint-pill" title="Unique — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','unique',null,null,true)">🔑 ${esc(x.value)}</button>`),
+      ...(tt.rare || []).map(x => `<button type="button" class="hint-pill" title="Rare — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','rare',null,null,true)">💎 ${esc(x.value)}</button>`),
+      ...(tt.common || []).map(x => `<button type="button" class="hint-pill" title="Commun — cliquer pour ajouter (clic sur la pilule = exclure)" onclick="fluxAddToken('${esc(x.value)}','common',null,null,true)">🏷️ ${esc(x.value)}</button>`),
       ...(tt.characteristics || []).slice(0, 4).map(x => `<span class="hint-pill" style="border-style:dashed;cursor:default;">🧩 ${esc(x.value)}</span>`),
     ].join('');
     const conns = ((p.execution_plan || {}).connectors_to_run || []).join(', ');
     const expansions = p.term_expansions || [];
     const expPills = expansions.slice(0, 5).map(e =>
-      `<button type="button" class="hint-pill" title="Expansion apprise par la boucle de termes — cliquer pour ajouter" onclick="fluxAddToken('${esc(e)}','rare')">➕ ${esc(e)}</button>`
+      `<button type="button" class="hint-pill" title="Expansion apprise par la boucle de termes — cliquer pour ajouter" onclick="fluxAddToken('${esc(e)}','rare',null,null,true)">➕ ${esc(e)}</button>`
     ).join('');
     box.style.display = 'flex';
     box.innerHTML = `<span class="badge ${mm[0]}">${mm[1]} · R_Q ${Math.round((resv.score || 0) * 100)}%</span>

@@ -123,16 +123,22 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         if not query:
             handler._send_json({"ok": False, "error": "Paramètre 'query' ou 'onion_url' requis."}, status=400)
             return True
-        # LOT 2 : micro-service darkweb autonome d'abord (zéro clé API), repli Ahmia local
-        res = darkweb.search_darkweb_service(
-            query, inv_id=inv_id, target=target, force_refresh=force_refresh,
-            sse_publish=(lambda i, e, d: sse_bus.publish(i, e, d)) if inv_id else None,
-        )
-        if res is None:
-            res = darkweb.search_ahmia_passive(
+        # LOT 2 : micro-service darkweb autonome d'abord (zéro clé API), repli Ahmia local.
+        # Tolérance : une erreur darkweb renvoie un JSON d'erreur propre (jamais de
+        # connexion coupée) — la recherche en cours n'est JAMAIS interrompue par ça.
+        try:
+            res = darkweb.search_darkweb_service(
                 query, inv_id=inv_id, target=target, force_refresh=force_refresh,
-                fallback_searxng_fn=lambda q_fb: A.searxng_search(q_fb, categories="general"),
+                sse_publish=(lambda i, e, d: sse_bus.publish(i, e, d)) if inv_id else None,
             )
+            if res is None:
+                res = darkweb.search_ahmia_passive(
+                    query, inv_id=inv_id, target=target, force_refresh=force_refresh,
+                    fallback_searxng_fn=lambda q_fb: A.searxng_search(q_fb, categories="general"),
+                )
+        except Exception as exc:
+            A.log_activity("darkweb", f"Erreur Dark Web isolée pour '{query}' : {exc}", level="error")
+            res = {"ok": False, "error": f"darkweb indisponible : {exc}", "results": [], "engine": "darkweb-service"}
         A.log_activity(
             "darkweb",
             f"Recherche Dark Web ({res.get('engine', 'ahmia')}) pour '{query}' : {len(res.get('results') or [])} résultat(s)"

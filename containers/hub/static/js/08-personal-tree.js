@@ -197,7 +197,7 @@ function triageValidate(regId) {
     sourceHost: bs.host || '',
     citation: info.citation || bs.snippet || bs.title || '',
     origin: 'triaged',
-  });
+  }, true);
   if (HubState.invId && bs.findingId && typeof dispatchAsyncAction === 'function') {
     dispatchAsyncAction('triage_set', {finding_id: bs.findingId, triage_state: 'validated'}, {targetBlock: 'bloc-2-triage'});
   }

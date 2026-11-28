@@ -51,6 +51,16 @@ def store_findings(inv_id, target, items):
                 # Spec V2 §1.1 : vérification warning_lists AVANT insertion dans le coffre
                 item = warning_matcher.enrich_item(item)
                 custom_tags = item.get("tags")
+                # Fix fiabilité : un item correspondant à un refus persisté (terme ou domaine
+                # racine refusé) est inséré DIRECTEMENT en 'rejected' — une relance de
+                # recherche ne le re-propose jamais comme « validé ».
+                if inv_id:
+                    try:
+                        if (is_rejected_value(inv_id, url) or is_rejected_value(inv_id, value)
+                                or is_rejected_value(inv_id, title)):
+                            item["triage_status"] = "rejected"
+                    except Exception:
+                        pass
                 observed_at = str(item.get("observed_at", "") or "").strip() or now
                 _learn_blobs.append(f"{title} {snippet} {value}")
 
@@ -130,6 +140,11 @@ def store_findings(inv_id, target, items):
                 if cur.rowcount > 0:
                     inserted += 1
                     actual_fid = fid
+                    if str(item.get("triage_status") or "") == "rejected":
+                        conn.execute(
+                            "UPDATE findings SET triage_state = 'rejected', family = 'family:noise', confidence = 0.0 WHERE id = ?",
+                            (fid,),
+                        )
                     fts_tags_tokens = " ".join(tags + [family])
                     fts_content = " ".join([value, url, snippet, fts_tags_tokens, engine, external_uid])
                     conn.execute(

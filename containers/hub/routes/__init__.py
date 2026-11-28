@@ -20,8 +20,9 @@ def _modules(names):
     for name in names:
         try:
             out.append(importlib.import_module(f"routes.{name}"))
-        except Exception:
-            continue
+        except Exception as exc:
+            # Un module de routes qui ne s'importe pas doit être VISIBLE (pas un 404 silencieux)
+            print(f"[osint-hub] ERREUR import routes.{name} : {exc}", flush=True)
     return out
 
 

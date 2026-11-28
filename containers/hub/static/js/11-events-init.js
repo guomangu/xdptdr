@@ -94,7 +94,7 @@ function fluxDelegatedClick(e) {
   } else if (action === 'enrich-result') {
     if (data) fluxEnrichResult(data, el);
   } else if (action === 'add-token') {
-    fluxAddToken(el.getAttribute('data-token'), el.getAttribute('data-tier') || 'common', el.getAttribute('data-kind') || '');
+    fluxAddToken(el.getAttribute('data-token'), el.getAttribute('data-tier') || 'common', el.getAttribute('data-kind') || '', null, true);
   } else if (action === 'refuse-token') {
     fluxRefuseValue(el.getAttribute('data-token'), el.getAttribute('data-kind') || '');
   } else if (action === 'refuse-card') {
@@ -125,7 +125,7 @@ function fluxDelegatedClick(e) {
   } else if (action === 'term-pick') {
     // Clic sur un terme du navigateur « Organiser par » : ajout à la barre + confirmation (boucle)
     if (data && data.term) {
-      fluxAddToken(data.term, 'common');
+      fluxAddToken(data.term, 'common', null, null, true);
       fluxConfirmTerm(data.term, data.expansion || '', data.kind || '', data.label || '');
       toast(`Terme « ${data.term} » ajouté à la recherche et confirmé pour le profil.`);
     }
@@ -302,6 +302,8 @@ if (NAV_STATE.activeInvId) {
 refreshHealth();
 reattachRunningScan();
 reattachInvestigation();
+_safeInit(renderSearchStatus);           // état du bouton stop / bannière recherche (idle explicite)
+_safeInit(() => renderStopIdle && renderStopIdle());
 loadRailDossiers();
 connectControlStream();
 registerTimer('health', refreshHealth, 15000);

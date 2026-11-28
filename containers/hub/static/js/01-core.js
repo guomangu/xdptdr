@@ -413,7 +413,7 @@ function fluxSetKind(kind) {
       renderTokenChips();
       fluxConfirmTerm(existing.token, '', kind, existing.label);
     } else {
-      fluxAddToken(p.token, p.tier || 'common', kind);
+      fluxAddToken(p.token, p.tier || 'common', kind, null, true);
     }
     toast(`Information « ${p.token} » typée ${fluxKindLabel(kind)}`);
   }

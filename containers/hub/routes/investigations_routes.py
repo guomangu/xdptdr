@@ -162,6 +162,29 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             return True
         handler._send_json(A.stop_autopivot(inv_id))
         return True
+    if parsed.path == "/api/investigate/autopivot/pause":
+        inv_id = str(body.get("inv_id", "")).strip()
+        if not inv_id:
+            handler._send_json({"ok": False, "error": "inv_id requis."}, status=400)
+            return True
+        handler._send_json(A.pause_autopivot(inv_id))
+        return True
+    if parsed.path == "/api/investigate/autopivot/resume":
+        inv_id = str(body.get("inv_id", "")).strip()
+        if not inv_id:
+            handler._send_json({"ok": False, "error": "inv_id requis."}, status=400)
+            return True
+        handler._send_json(A.resume_autopivot(inv_id))
+        return True
+    if parsed.path == "/api/investigations/save-now":
+        # Sauvegarde un dossier À LA VOLÉE (bouton pendant une recherche en cours)
+        res = A.save_investigation_now(
+            target=str(body.get("target", "")).strip(),
+            inv_id=str(body.get("inv_id", "")).strip(),
+            name=str(body.get("name", "")).strip(),
+        )
+        handler._send_json(res)
+        return True
     if parsed.path == "/api/pivot/zero-key":
         inv_id = str(body.get("inv_id", "")).strip()
         entity_type = str(body.get("entity_type", "type:keyword")).strip()

@@ -388,6 +388,10 @@ def log_activity(component, message, level="info"):
             del _ACTIVITY_LOG[:-50]
 
 PUBLIC_SENTINEL_PORT = os.environ.get("SENTINEL_PORT", "3845")
+# Profil de démarrage de la stack (light = cœur léger ; full = + SpiderFoot/ArchiveBox/Portainer)
+# Passé par compose.yml au conteneur hub : permet à l'UI de ne PAS compter comme erreur
+# les services lourds volontairement arrêtés en profil light (pastille « Stack x/3 »).
+STACK_PROFILE = os.environ.get("STACK_PROFILE", "light").strip().lower() or "light"
 PUBLIC_SPIDERFOOT_PORT = os.environ.get("SPIDERFOOT_PORT", "5001")
 PUBLIC_SEARXNG_PORT = os.environ.get("SEARXNG_PORT", "8080")
 PUBLIC_ARCHIVEBOX_PORT = os.environ.get("ARCHIVEBOX_PORT", "8000")
@@ -464,6 +468,68 @@ def save_investigations(items):
             encoding="utf-8",
         )
         os.replace(tmp_file, INVESTIGATIONS_FILE)
+
+
+def _upsert_investigation(inv):
+    """Insère ou remplace (même id) un dossier dans investigations.json — jamais de doublon."""
+    items = load_investigations()
+    for i, it in enumerate(items):
+        if isinstance(it, dict) and it.get("id") == (inv or {}).get("id"):
+            items[i] = inv
+            save_investigations(items[:100])
+            return
+    items.insert(0, inv)
+    save_investigations(items[:100])
+
+
+def save_investigation_now(target="", inv_id="", name=""):
+    """
+    Sauvegarde un dossier À LA VOLÉE (bouton « Sauvegarder le dossier » pendant une
+    recherche) : réutilise le dossier courant si inv_id existe, sinon en crée un
+    immédiatement afin de pouvoir reprendre la recherche plus tard.
+    """
+    target = str(target or "").strip()
+    inv_id = str(inv_id or "").strip()
+    name = str(name or "").strip()
+    if not target:
+        st = investigate_status()
+        if st.get("running"):
+            target = str(st.get("target") or "")
+            inv_id = inv_id or str(st.get("inv_id") or "")
+    items = load_investigations()
+    if inv_id:
+        for it in items:
+            if isinstance(it, dict) and it.get("id") == inv_id:
+                it["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+                it["saved_now"] = True
+                if target and not it.get("target"):
+                    it["target"] = target
+                save_investigations(items[:100])
+                return {"ok": True, "created": False, "investigation": it}
+    new_id = inv_id or uuid.uuid4().hex[:12]
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    inv = {
+        "id": new_id,
+        "name": name or (f"OSINT - {target}" if target else "Sauvegarde de recherche en cours"),
+        "target": target,
+        "target_type": detect_target_type(target) if target else "keyword",
+        "created_at": now,
+        "updated_at": now,
+        "saved_now": True,
+        "searxng_queries": [],
+        "searxng_count": 0,
+        "searxng_results": [],
+        "entities": {},
+        "notes": "",
+    }
+    _upsert_investigation(inv)
+    if target:
+        try:
+            vault.store_findings(new_id, target, [])  # crée le nœud racine du dossier
+        except Exception:
+            pass
+    log_activity("investigate", f"Dossier #{new_id} sauvegardé à la volée ('{target or 'recherche en cours'}') — reprenable plus tard.")
+    return {"ok": True, "created": True, "investigation": inv}
 
 
 def detect_target_type(target):
@@ -887,21 +953,36 @@ def sf_auto_configure_searxng():
     }
 
 
+def _safe_probe(fn, fallback):
+    """Sonde jamais bloquante : une erreur d'un service ne fait jamais échouer /api/health."""
+    try:
+        return fn()
+    except Exception:
+        return fallback
+
+
 def get_global_health():
-    sentinel = http_json(f"{SENTINEL_URL}/api/status", timeout=5)
-    sf = http_request(f"{SPIDERFOOT_URL}/scanlist", timeout=4)
-    searx = http_request(f"{SEARXNG_URL}/", timeout=4)
-    abox = http_request(f"{ARCHIVEBOX_URL}/", timeout=4)
-    socmint = http_json(f"{SOCMINT_URL}/health", timeout=1.5)
-    renderer = http_json(f"{RENDERER_URL}/health", timeout=1.5)
-    forensics = http_json(f"{FORENSICS_URL}/health", timeout=1.5)
-    tor_st = darkweb.check_tor_socks(timeout=1.0)
-    darkweb_svc = darkweb.darkweb_service_health()
-    netrecon = http_json(f"{NETRECON_URL}/health", timeout=1.5)
+    # Chaque sonde est isolée : un service en panne (ou un timeout) ne doit jamais
+    # faire échouer l'endpoint de santé entier (sinon l'UI affiche une erreur globale).
+    sentinel = _safe_probe(lambda: http_json(f"{SENTINEL_URL}/api/status", timeout=5), {"ok": False})
+    sf = _safe_probe(lambda: http_request(f"{SPIDERFOOT_URL}/scanlist", timeout=4), {"ok": False})
+    searx = _safe_probe(lambda: http_request(f"{SEARXNG_URL}/", timeout=4), {"ok": False})
+    abox = _safe_probe(lambda: http_request(f"{ARCHIVEBOX_URL}/", timeout=4), {"ok": False})
+    socmint = _safe_probe(lambda: http_json(f"{SOCMINT_URL}/health", timeout=1.5), {"ok": False})
+    renderer = _safe_probe(lambda: http_json(f"{RENDERER_URL}/health", timeout=1.5), {"ok": False})
+    forensics = _safe_probe(lambda: http_json(f"{FORENSICS_URL}/health", timeout=1.5), {"ok": False})
+    tor_st = _safe_probe(lambda: darkweb.check_tor_socks(timeout=1.0), {"up": False})
+    darkweb_svc = _safe_probe(lambda: darkweb.darkweb_service_health(), {"up": False})
+    netrecon = _safe_probe(lambda: http_json(f"{NETRECON_URL}/health", timeout=1.5), {"ok": False})
+    try:
+        vault_stats = vault.get_vault_stats()
+    except Exception:
+        vault_stats = {"findings": 0, "archives": 0, "relations": 0}
 
     sentinel_data = sentinel["json"] if sentinel["ok"] and isinstance(sentinel["json"], dict) else {}
     return {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "stack_profile": STACK_PROFILE,
         "ports": {
             "hub": HUB_PORT,
             "sentinel": PUBLIC_SENTINEL_PORT,
@@ -910,7 +991,7 @@ def get_global_health():
             "archivebox": PUBLIC_ARCHIVEBOX_PORT,
             "portainer": PUBLIC_PORTAINER_PORT,
         },
-        "vault": vault.get_vault_stats(),
+        "vault": vault_stats,
         "services": {
             "sentinel": {
                 "up": sentinel["ok"],
@@ -1786,8 +1867,36 @@ def stop_autopivot(inv_id):
         if not st or not st.get("running"):
             return {"ok": True, "already_stopped": True, "status": st or {"inv_id": inv_id, "running": False}}
         st["stop_requested"] = True
+        gate = st.get("pause_gate")
+        if gate is not None:
+            gate.set()  # réveille un worker en pause pour qu'il constate l'arrêt
         st["log"].append("⏹️ Arrêt gracieux demandé par l'opérateur...")
         return {"ok": True, "stopping": True, "status": st}
+
+
+def pause_autopivot(inv_id):
+    """Met l'auto-pivot en pause (reprend exactement où il s'était arrêté)."""
+    with _AUTOPIVOT_LOCK:
+        st = _AUTOPIVOT_STATE.get(inv_id)
+        if not st or not st.get("running"):
+            return {"ok": True, "already_stopped": True, "status": st or {"inv_id": inv_id, "running": False}}
+        st["paused"] = True
+        st["log"].append("⏸️ Pause demandée — l'auto-pivot reprendra au prochain niveau/pivot.")
+        return {"ok": True, "paused": True, "status": st}
+
+
+def resume_autopivot(inv_id):
+    """Reprend un auto-pivot en pause (les pivots déjà faits ne sont jamais refaits)."""
+    with _AUTOPIVOT_LOCK:
+        st = _AUTOPIVOT_STATE.get(inv_id)
+        if not st or not st.get("running"):
+            return {"ok": False, "error": "Aucun auto-pivot en cours.", "status": st or {"inv_id": inv_id, "running": False}}
+        st["paused"] = False
+        gate = st.get("pause_gate")
+        if gate is not None:
+            gate.set()
+        st["log"].append("▶️ Reprise de l'auto-pivot.")
+        return {"ok": True, "paused": False, "status": st}
 
 
 def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
@@ -1811,6 +1920,8 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
             "inv_id": inv_id,
             "running": True,
             "stop_requested": False,
+            "paused": False,
+            "pause_gate": threading.Event(),
             "current_level": 0,
             "max_depth": max_depth,
             "max_pivots_per_level": max_pivots,
@@ -1836,6 +1947,14 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
             inv_target = (inv_obj or {}).get("target", "")
 
             for level in range(1, max_depth + 1):
+                # Pause opérateur : on attend sans consommer de requêtes externes
+                while state.get("paused") and not state.get("stop_requested"):
+                    gate = state.get("pause_gate")
+                    if gate is not None:
+                        gate.wait(timeout=1.0)
+                        gate.clear()
+                    else:
+                        time.sleep(1.0)
                 if state.get("stop_requested"):
                     _append_log("⏹️ Auto-Pivot interrompu proprement.")
                     break
@@ -1863,6 +1982,13 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
                 level_added = 0
 
                 for cand in batch:
+                    while state.get("paused") and not state.get("stop_requested"):
+                        gate = state.get("pause_gate")
+                        if gate is not None:
+                            gate.wait(timeout=1.0)
+                            gate.clear()
+                        else:
+                            time.sleep(1.0)
                     if state.get("stop_requested"):
                         break
                     entity = cand["entity"]
@@ -2026,20 +2152,54 @@ def perform_investigation(
     health = get_global_health()
     vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
 
-    if run_searx:
-        if incremental and append_tokens:
-            searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
+    # Tolérance aux erreurs : chaque étape est isolée, une erreur n'abandonne plus
+    # toute la recherche (les résultats partiels + le dossier restent sauvegardés).
+    step_errors = []
+    try:
+        if run_searx:
+            if incremental and append_tokens:
+                searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
+            else:
+                searx_res = run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
         else:
-            searx_res = run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
-    else:
+            searx_res = None
+    except Exception as exc:
+        step_errors.append(f"searxng: {exc}")
+        log_activity("searxng", f"Erreur SearXNG isolée (poursuite sans) : {exc}", level="error")
         searx_res = None
-    sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
+    try:
+        sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
+    except Exception as exc:
+        step_errors.append(f"spiderfoot: {exc}")
+        log_activity("spiderfoot", f"Erreur SpiderFoot isolée (poursuite sans) : {exc}", level="error")
+        sf_res = {"ok": False, "error": str(exc)}
 
     if not incremental:
         inv_id = uuid.uuid4().hex[:12]
+        # Dossier persisté IMMÉDIATEMENT : un crash en cours de recherche ne perd
+        # plus le dossier (il reste rechargeable/reprenable via ce inv_id).
+        _upsert_investigation({
+            "id": inv_id,
+            "name": name,
+            "target": target,
+            "target_type": ttype,
+            "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "vpn_ip": vpn_ip,
+            "dork_preset": preset,
+            "sf_usecase": sf_usecase if run_sf else None,
+            "searxng_queries": [],
+            "searxng_count": 0,
+            "searxng_results": [],
+            "entities": {},
+            "notes": "",
+            "saved_early": True,
+        })
     elif append_tokens:
         # Faire évoluer la cible racine du dossier pour intégrer les nouveaux tags comme qualificateurs
-        vault.extend_investigation_root_target(inv_id, target)
+        try:
+            vault.extend_investigation_root_target(inv_id, target)
+        except Exception as exc:
+            step_errors.append(f"root_target: {exc}")
     # Boucle d'auto-enrichissement : la requête saisie alimente aussi l'index des termes
     # (ex. « colmar 68000 » apprend 68000 -> colmar -> haut-rhin) — rattachée au dossier
     # courant pour apparaître dans « Organiser par : ».
@@ -2051,13 +2211,17 @@ def perform_investigation(
     if searx_res and searx_res.get("results"):
         to_store = []
         for r in searx_res["results"][:150]:
-            cl = taxonomy.classify_and_tag(
-                title=r.get("title", ""),
-                url=r.get("url", ""),
-                snippet=r.get("content", ""),
-                source="searxng",
-                target_spec=target_spec,
-            )
+            try:
+                cl = taxonomy.classify_and_tag(
+                    title=r.get("title", ""),
+                    url=r.get("url", ""),
+                    snippet=r.get("content", ""),
+                    source="searxng",
+                    target_spec=target_spec,
+                )
+            except Exception as exc:
+                step_errors.append(f"classify: {exc}")
+                continue
             r_copy = dict(r)
             r_copy["category"] = cl["category"]
             r_copy["tags"] = cl["tags"]
@@ -2086,42 +2250,58 @@ def perform_investigation(
         classified_results.sort(
             key=lambda x: (-float(x.get("anchor_score") or 0.0), -len(x.get("matched_qualifiers") or ()))
         )
-        stored_new = vault.store_findings(inv_id, target, to_store)
+        try:
+            stored_new = vault.store_findings(inv_id, target, to_store)
+        except Exception as exc:
+            step_errors.append(f"store_findings: {exc}")
+            log_activity("vault", f"Erreur stockage isolée (poursuite) : {exc}", level="error")
         if auto_archive:
             # Anti-gaspillage d'archives scellées : seules les cibles directes (S_anchor >= 0.85) sont archivées
-            high_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.85]
-            vault.archive_batch_async(high_signal[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+            try:
+                high_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.85]
+                vault.archive_batch_async(high_signal[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+            except Exception as exc:
+                step_errors.append(f"archive: {exc}")
         if auto_forensics:
-            docs_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.70]
-            run_auto_forensics_async(docs_signal or classified_results, inv_id=inv_id, target=target)
+            try:
+                docs_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.70]
+                run_auto_forensics_async(docs_signal or classified_results, inv_id=inv_id, target=target)
+            except Exception as exc:
+                step_errors.append(f"forensics: {exc}")
 
     # Audit Web-Check passif automatique si la cible (ou un domaine extrait) est un domaine
-    if ttype == "domain":
-        vault._run_webcheck_async(target_spec["core_entity"], inv_id, target)
-        log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target_spec['core_entity']}")
-    elif target_spec["domains"]:
-        vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
+    try:
+        if ttype == "domain":
+            vault._run_webcheck_async(target_spec["core_entity"], inv_id, target)
+            log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target_spec['core_entity']}")
+        elif target_spec["domains"]:
+            vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
+    except Exception as exc:
+        step_errors.append(f"webcheck: {exc}")
 
     # Enrichissements asynchrones (SOCMINT Maigret/Holehe + Gravatar + Open Data + GitHub API)
-    if ttype in ("username", "email"):
-        run_socmint_async(target_spec["core_entity"], inv_id)
-        if ttype == "email":
-            threading.Thread(
-                target=enrich_email_gravatar,
-                args=(target_spec["core_entity"], inv_id, target),
-                daemon=True,
-            ).start()
-    for em in target_spec["emails"][:2]:
-        if em != target_spec["core_entity"]:
-            run_socmint_async(em, inv_id)
-            threading.Thread(target=enrich_email_gravatar, args=(em, inv_id, target), daemon=True).start()
-    for handle in target_spec["usernames"][:2]:
-        if handle != target_spec["core_entity"]:
-            run_socmint_async(handle, inv_id)
-    if ttype == "person":
-        run_person_enrichments_async(target_spec, inv_id)
-    run_github_enrichment_async(target_spec["core_entity"], inv_id)
-    run_deep_sources_async(target_spec, inv_id, classified_results)
+    try:
+        if ttype in ("username", "email"):
+            run_socmint_async(target_spec["core_entity"], inv_id)
+            if ttype == "email":
+                threading.Thread(
+                    target=enrich_email_gravatar,
+                    args=(target_spec["core_entity"], inv_id, target),
+                    daemon=True,
+                ).start()
+        for em in target_spec["emails"][:2]:
+            if em != target_spec["core_entity"]:
+                run_socmint_async(em, inv_id)
+                threading.Thread(target=enrich_email_gravatar, args=(em, inv_id, target), daemon=True).start()
+        for handle in target_spec["usernames"][:2]:
+            if handle != target_spec["core_entity"]:
+                run_socmint_async(handle, inv_id)
+        if ttype == "person":
+            run_person_enrichments_async(target_spec, inv_id)
+        run_github_enrichment_async(target_spec["core_entity"], inv_id)
+        run_deep_sources_async(target_spec, inv_id, classified_results)
+    except Exception as exc:
+        step_errors.append(f"enrichissements: {exc}")
 
     if incremental and existing_inv is not None:
         # Mode incrémental : on réutilise le dossier existant (fusion, pas de nouveau dossier)
@@ -2142,9 +2322,9 @@ def perform_investigation(
         for tok in append_tokens:
             if tok not in inv["appended_tokens"]:
                 inv["appended_tokens"].append(tok)
-        items = load_investigations()
-        items = [inv if (isinstance(it, dict) and it.get("id") == inv_id) else it for it in items]
-        save_investigations(items[:100])
+        inv.pop("saved_early", None)
+        inv["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        _upsert_investigation(inv)
     else:
         inv = {
             "id": inv_id,
@@ -2169,43 +2349,60 @@ def perform_investigation(
             "notes": "",
         }
 
-        items = load_investigations()
-        items.insert(0, inv)
-        save_investigations(items[:100])
+        inv.pop("saved_early", None)
+        inv["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        _upsert_investigation(inv)
 
     delta_info = None
     if incremental:
         # Re-scoring complet du dossier existant (S_graph, S_corr, familles, clusters) avec les nouveaux tags
-        reclass = vault.reclassify_investigation(inv_id=inv_id)
-        delta_info = {
-            "inv_id": inv_id,
-            "append_tokens": append_tokens,
-            "new_findings": stored_new,
-            "queries": searx_res.get("queries", []) if searx_res else [],
-            "reclassified": reclass.get("reclassified", 0),
-        }
-        log_activity("taxonomy", f"Reclassification post-delta ({reclass.get('reclassified', 0)} découvertes) sur inv {inv_id}")
+        try:
+            reclass = vault.reclassify_investigation(inv_id=inv_id)
+            delta_info = {
+                "inv_id": inv_id,
+                "append_tokens": append_tokens,
+                "new_findings": stored_new,
+                "queries": searx_res.get("queries", []) if searx_res else [],
+                "reclassified": reclass.get("reclassified", 0),
+            }
+            log_activity("taxonomy", f"Reclassification post-delta ({reclass.get('reclassified', 0)} découvertes) sur inv {inv_id}")
+        except Exception as exc:
+            step_errors.append(f"reclassify: {exc}")
 
-    tree_res = vault.get_vault_tree(inv_id=inv_id) if (classified_results or incremental) else {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
+    try:
+        tree_res = vault.get_vault_tree(inv_id=inv_id) if (classified_results or incremental) else {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
+    except Exception as exc:
+        step_errors.append(f"tree: {exc}")
+        tree_res = {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
 
     # Lancement automatique de l'Auto-Pivot récursif multi-niveaux si configuré (> 0)
     ap_depth = max(0, min(5, int(autopivot_depth or 0)))
     ap_res = None
     if ap_depth > 0 and classified_results:
-        ap_res = start_autopivot(inv_id, max_depth=ap_depth, max_pivots=5, min_confidence=0.55)
-        log_activity("autopivot", f"Auto-Pivot récursif automatique lancé ({ap_depth} niveaux) sur '{target_spec['core_entity']}'")
+        try:
+            ap_res = start_autopivot(inv_id, max_depth=ap_depth, max_pivots=5, min_confidence=0.55)
+            log_activity("autopivot", f"Auto-Pivot récursif automatique lancé ({ap_depth} niveaux) sur '{target_spec['core_entity']}'")
+        except Exception as exc:
+            step_errors.append(f"autopivot: {exc}")
+
+    try:
+        correlations = vault.get_critical_correlations(inv_id=inv_id)
+    except Exception as exc:
+        step_errors.append(f"correlations: {exc}")
+        correlations = []
 
     return {
         "ok": True,
         "investigation": inv,
         "searxng": searx_res,
         "spiderfoot": sf_res,
-        "correlations": vault.get_critical_correlations(inv_id=inv_id),
+        "correlations": correlations,
         "tree": tree_res,
         "autopivot": ap_res,
         "auto_archiving": bool(auto_archive and classified_results),
         "delta": delta_info,
         "incremental": incremental,
+        "errors": step_errors,
     }
 
 
@@ -2220,6 +2417,16 @@ def run_deep_sources_async(target_spec, inv_id, classified_results=None):
       - Pastes publics (GitHub Gists)
     """
     def _worker():
+        # Garde-fou global : une source deep web en panne n'interrompt jamais le worker
+        try:
+            _worker_inner()
+        except Exception as exc:
+            try:
+                log_activity("deep_sources", f"Erreur deep web isolée : {exc}", level="error")
+            except Exception:
+                pass
+
+    def _worker_inner():
         core = target_spec.get("core_entity", "")
         kind = target_spec.get("kind", "keyword")
         total_added = 0
@@ -2315,33 +2522,52 @@ def run_zero_key_pivot(inv_id, entity_type, entity_value, max_depth=3, core_enti
     max_depth = max(1, min(pivot_playbooks.ZERO_KEY_MAX_DEPTH, int(max_depth or 3)))
     while queue:
         et, val, depth = queue.pop(0)
-        plan = pivot_playbooks.plan_zero_key_auto_pivot(et, val, depth=depth, seen=seen, core_entity=core_entity or val)
+        try:
+            plan = pivot_playbooks.plan_zero_key_auto_pivot(et, val, depth=depth, seen=seen, core_entity=core_entity or val)
+        except Exception as exc:
+            executed.append({"entity_type": et, "entity_norm": val, "depth": depth, "error": str(exc)})
+            continue
         if plan["skipped"]:
             continue
         seen.add((plan["entity_type"], plan["entity_norm"]))
         otype = plan["entity_type"].replace("type:", "")
 
         def _kl(src, v, _otype=otype, _val=val):
-            return keyless_providers.enrich_observable(
-                _otype, _val, inv_id=inv_id, target=core_entity or _val, sources=[src]
-            ).get("results", [])
+            try:
+                return keyless_providers.enrich_observable(
+                    _otype, _val, inv_id=inv_id, target=core_entity or _val, sources=[src]
+                ).get("results", []) or []
+            except Exception:
+                return []
 
         def _dw(q, _val=val):
-            r = darkweb.search_darkweb_service(q, inv_id=inv_id, target=_val)
-            return (r or {}).get("results", [])
+            # Un moteur darkweb en panne ne doit JAMAIS tuer le pivot en cours
+            try:
+                r = darkweb.search_darkweb_service(q, inv_id=inv_id, target=_val)
+                return (r or {}).get("results", []) or []
+            except Exception as exc:
+                log_activity("darkweb", f"Erreur darkweb isolée pendant le pivot '{q}' : {exc}", level="error")
+                return []
 
         def _soc(mode, v, _inv=inv_id):
-            path = "/enum/username" if mode == "enum_username" else "/enum/email"
-            key = "username" if mode == "enum_username" else "email"
-            payload = {key: v}
-            if _inv:
-                payload["callback_url"] = f"http://127.0.0.1:{HUB_PORT}/api/socmint/callback?inv_id={urllib.parse.quote(_inv)}"
-            r = http_json(f"{SOCMINT_URL}{path}", method="POST", data=payload, timeout=60)
-            if r.get("ok") and isinstance(r.get("json"), dict):
-                return r["json"].get("results", []) or []
+            try:
+                path = "/enum/username" if mode == "enum_username" else "/enum/email"
+                key = "username" if mode == "enum_username" else "email"
+                payload = {key: v}
+                if _inv:
+                    payload["callback_url"] = f"http://127.0.0.1:{HUB_PORT}/api/socmint/callback?inv_id={urllib.parse.quote(_inv)}"
+                r = http_json(f"{SOCMINT_URL}{path}", method="POST", data=payload, timeout=60)
+                if r.get("ok") and isinstance(r.get("json"), dict):
+                    return r["json"].get("results", []) or []
+            except Exception:
+                pass
             return []
 
-        res = pivot_playbooks.execute_zero_key_auto_pivot(plan, keyless_fn=_kl, darkweb_fn=_dw, socmint_fn=_soc)
+        try:
+            res = pivot_playbooks.execute_zero_key_auto_pivot(plan, keyless_fn=_kl, darkweb_fn=_dw, socmint_fn=_soc)
+        except Exception as exc:
+            executed.append({"entity_type": et, "entity_norm": val, "depth": depth, "error": str(exc)})
+            continue
         total += int(res.get("findings_produced", 0))
         executed.append({
             "entity_type": plan["entity_type"], "entity_norm": plan["entity_norm"],
@@ -2349,10 +2575,13 @@ def run_zero_key_pivot(inv_id, entity_type, entity_value, max_depth=3, core_enti
             "findings_produced": res.get("findings_produced", 0), "errors": res.get("errors", []),
         })
         if inv_id:
-            for nt, nv in res.get("next_observables", [])[:10]:
-                if depth + 1 <= max_depth:
-                    vault.enqueue_pivot(inv_id, nt, nv, depth=depth + 1, priority_score=0.8)
-                    queue.append((nt, nv, depth + 1))
+            try:
+                for nt, nv in res.get("next_observables", [])[:10]:
+                    if depth + 1 <= max_depth:
+                        vault.enqueue_pivot(inv_id, nt, nv, depth=depth + 1, priority_score=0.8)
+                        queue.append((nt, nv, depth + 1))
+            except Exception as exc:
+                executed.append({"entity_type": et, "entity_norm": val, "depth": depth, "error": f"enqueue: {exc}"})
     return {
         "ok": True,
         "playbook": pivot_playbooks.ZERO_KEY_AUTO_PIVOT["name"],
@@ -2623,18 +2852,12 @@ class HubHandler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        qs = urllib.parse.parse_qs(parsed.query)
-        if http_router.dispatch_get(self, parsed, qs):
-            return
-        self._send_json({"error": "Not found"}, status=404)
+        # Délègue à http_router.dispatch_get via handle_get_safe (garde-fou : JSON 500 garanti)
+        http_router.handle_get_safe(self)
 
     def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        body = self._read_json_body()
-        if http_router.dispatch_post(self, parsed, body):
-            return
-        self._send_json({"error": "Not found"}, status=404)
+        # Délègue à http_router.dispatch_post via handle_post_safe (garde-fou : JSON 500 garanti)
+        http_router.handle_post_safe(self)
 
     def log_message(self, fmt, *args):
         print(f"[osint-hub] {self.address_string()} - {fmt % args}", flush=True)

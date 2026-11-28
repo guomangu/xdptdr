@@ -147,6 +147,7 @@ services:
     environment:
       - HUB_PORT=8090
       - HUB_DATA_DIR=/data
+      - STACK_PROFILE=${STACK_PROFILE:-light}
       - SENTINEL_PORT=${SENTINEL_PORT:-3845}
       - SPIDERFOOT_PORT=${SPIDERFOOT_PORT:-5001}
       - SEARXNG_PORT=${SEARXNG_PORT:-8080}

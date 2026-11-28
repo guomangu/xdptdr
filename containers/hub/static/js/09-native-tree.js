@@ -150,7 +150,7 @@ async function fluxPivotInfo(token, kind) {
     window.scrollTo({top: 0, behavior: 'smooth'});
     return;
   }
-  fluxAddToken(token, 'rare', kind || fluxInferKind(token));
+  fluxAddToken(token, 'rare', kind || fluxInferKind(token), null, true);
   fluxConfirmTerm(token, '', kind || '', '');
   toast(`Pivot sur « ${token} » — information ajoutée aux recherchées.`);
   await fluxComplete();

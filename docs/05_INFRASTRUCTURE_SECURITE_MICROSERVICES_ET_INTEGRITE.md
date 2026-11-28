@@ -44,6 +44,7 @@ Ces 4 conteneurs tournent dans `network_mode: "service:sentinel-dvpn"`, **sans p
 ## 2bis. Profils Compose (LOT 6)
 
 - `spiderfoot`, `archivebox` et `portainer` portent `profiles: ["full"]` : le démarrage standard (`./osint-stack.sh`) ne lance que le **cœur léger** (hub, sentinel, searxng, darkweb, socmint, renderer, forensics, tor, netrecon). `./osint-stack.sh up full` ou `STACK_PROFILE=full` ajoute les services lourds.
+- `STACK_PROFILE` est aussi passée au conteneur `osint-hub` (env `compose.yml`) et exposée par `GET /api/health` (`stack_profile`) : la pastille UI « Stack x/N » ne compte comme attendus que les services du profil actif (en `light`, SpiderFoot/ArchiveBox arrêtés ne sont **pas** une erreur → `Stack 1/1 (light)`).
 - **Aucun port interne** (`darkweb:8094`, `socmint:8091`, `renderer:8092`, `forensics:8093`, `netrecon:8095`, `tor:9050/9051`) n'est publié sur l'hôte ; seuls les ports opérateur de `sentinel-dvpn` sont publiés sur `127.0.0.1`.
 - LOT 6 : `renderer` monte `./hub-data:/data` (snapshots SingleFile) et `forensics` monte `./hub-data:/data:ro` (lecture des snapshots).
 

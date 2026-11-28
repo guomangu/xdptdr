@@ -10,14 +10,20 @@ async function refreshHealth() {
 
     const v = h.vault || {findings: 0, archives: 0, relations: 0};
     const microUp = [s.socmint && s.socmint.up, s.renderer && s.renderer.up, s.forensics && s.forensics.up, s.tor && s.tor.up].filter(Boolean).length;
-    const coreUp = [s.spiderfoot && s.spiderfoot.up, s.searxng && s.searxng.up, s.archivebox && s.archivebox.up].filter(Boolean).length;
-    const coreTitle = `SpiderFoot: ${s.spiderfoot.up ? 'ON' : 'OFF'} | SearXNG: ${s.searxng.up ? 'ON' : 'OFF'} | ArchiveBox: ${s.archivebox && s.archivebox.up ? 'ON' : 'OFF'}`;
+    // Profil-aware : en profil « light », SpiderFoot/ArchiveBox sont volontairement OFF
+    // (profil « full ») — ils ne doivent PAS compter comme une erreur « Stack 1/3 ».
+    const profile = (h.stack_profile || 'light');
+    const coreKeys = profile === 'full' ? ['spiderfoot', 'searxng', 'archivebox'] : ['searxng'];
+    const coreTotal = coreKeys.length;
+    const coreUp = coreKeys.filter(k => s[k] && s[k].up).length;
+    const optNote = ['spiderfoot', 'archivebox'].map(k => `${k === 'spiderfoot' ? 'SpiderFoot' : 'ArchiveBox'}: ${s[k] && s[k].up ? 'ON' : 'OFF (profil full)'}`).join(' | ');
+    const coreTitle = `SearXNG: ${s.searxng.up ? 'ON' : 'OFF'} | ${optNote} — profil ${profile}`;
     const microTitle = `SOCMINT: ${s.socmint && s.socmint.up ? 'ON' : 'OFF'} | Renderer: ${s.renderer && s.renderer.up ? 'ON' : 'OFF'} | Forensics: ${s.forensics && s.forensics.up ? 'ON' : 'OFF'} | Tor-over-VPN: ${s.tor && s.tor.up ? 'ON' : 'OFF'}`;
     document.getElementById('status-bar').innerHTML = `
       <span class="pill" title="Sentinel / Auto-VPN"><span class="dot ${vpnUp ? 'ok' : 'err'}"></span> VPN ${vpnUp ? 'ACTIF' : 'OFF'}</span>
       <span class="pill" title="Kill Switch iptables"><span class="dot ${ksActive ? 'ok' : 'err'}"></span> KS ${ksActive ? 'ON' : 'OFF'}</span>
       <span class="pill" title="IP publique sortante">${esc(ipText)}</span>
-      <span class="pill" title="${coreTitle}"><span class="dot ${coreUp === 3 ? 'ok' : 'warn'}"></span> Stack ${coreUp}/3</span>
+      <span class="pill" title="${coreTitle}"><span class="dot ${coreUp === coreTotal ? 'ok' : 'warn'}"></span> Stack ${coreUp}/${coreTotal}${profile === 'light' ? ' (light)' : ''}</span>
       <span class="pill" title="${microTitle}"><span class="dot ${microUp === 4 ? 'ok' : (microUp > 0 ? 'warn' : 'err')}"></span> Micro ${microUp}/4</span>
       <span class="pill" title="Coffre OSINT : ${v.findings} découvertes, ${v.relations || 0} relations, ${v.archives} archives, ${v.cached_calls || 0} appels en cache">${v.findings} infos · ${v.archives} arch.</span>
     `;
@@ -89,6 +95,18 @@ function stopLiveScanMonitor() {
   _liveScanTimer = null;
 }
 
+// État inactif explicite du bouton d'arrêt : au lieu d'un « Arrêter » grisé ambigu,
+// on affiche clairement qu'aucune recherche n'est active.
+function renderStopIdle(force) {
+  const stopBtn = document.getElementById('btn-stop-live-scan');
+  if (!stopBtn) return;
+  if (force || !currentLinkedSfId) {
+    stopBtn.disabled = true;
+    stopBtn.textContent = '⏹️ Aucune recherche active';
+    stopBtn.title = 'Aucune recherche ni scan en cours — cliquez sur « Rechercher » pour démarrer';
+  }
+}
+
 function startLiveScanMonitor(scanId, target) {
   stopLiveScanMonitor();
   _liveScanStartMs = Date.now();
@@ -130,8 +148,7 @@ async function pollLiveScan(scanId) {
       stopBtn.textContent = '⏹️ Arrêter / Détacher';
     } else if (st === 'FINISHED' || st === 'ABORTED' || st === 'ERROR-FAILED') {
       stopLiveScanMonitor();
-      stopBtn.disabled = true;
-      stopBtn.textContent = '⏹️ Arrêter le scan';
+      renderStopIdle(true);
       refreshLinkedSf();
       if (st === 'FINISHED' && _activeInv) {
         syncSfToVault(scanId, _activeInv.id, _activeInv.target, true);
@@ -181,9 +198,8 @@ async function stopLiveScan() {
   } catch (err) {
     pushCmdLog(`[WARN] Erreur réseau lors de l'arrêt : ${err.message || err}`);
   } finally {
-    stopBtn.disabled = true;
-    stopBtn.textContent = '⏹️ Arrêter le scan';
-    document.getElementById('live-scan-meta').textContent = `Scan ${scanId} arrêté · En attente d'une nouvelle investigation`;
+    renderStopIdle();
+    document.getElementById('live-scan-meta').textContent = `Scan ${scanId} arrêté · Aucune recherche active — en attente d'une nouvelle investigation`;
     const banner = document.getElementById('bg-scan-banner');
     if (banner) banner.style.display = 'none';
   }

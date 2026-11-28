@@ -206,6 +206,34 @@ async function stopAutoPivot(invId) {
   if (res.ok) toast('Arrêt gracieux de l\'Auto-Pivot demandé.');
 }
 
+async function pauseAutoPivot(invId) {
+  if (!invId) return;
+  try {
+    const res = await api('/api/investigate/autopivot/pause', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({inv_id: invId})
+    });
+    if (res.ok && res.paused) toast('⏸️ Auto-Pivot mis en pause — aucune requête externe pendant la pause.');
+    else if (res.ok) toast('Aucun auto-pivot en cours à mettre en pause.');
+  } catch (e) { toast('Erreur réseau (pause) : ' + (e.message || e)); }
+  pollAutoPivot(invId);
+}
+
+async function resumeAutoPivot(invId) {
+  if (!invId) return;
+  try {
+    const res = await api('/api/investigate/autopivot/resume', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({inv_id: invId})
+    });
+    if (res.ok) toast('▶️ Auto-Pivot repris (les pivots déjà faits ne sont pas refaits).');
+    else toast((res && res.error) || 'Reprise impossible.');
+  } catch (e) { toast('Erreur réseau (reprise) : ' + (e.message || e)); }
+  pollAutoPivot(invId);
+}
+
 async function pollAutoPivot(invId) {
   const res = await api('/api/investigate/autopivot/status?inv_id=' + encodeURIComponent(invId));
   const st = res.status || {};
@@ -219,11 +247,16 @@ async function pollAutoPivot(invId) {
       bar.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div>
-            <span class="badge b-info">🔄 AUTO-PIVOT RÉCURSIF · NIVEAU ${st.current_level || 1}/${st.max_depth || 2}</span>
+            <span class="badge ${st.paused ? 'b-warn' : 'b-info'}">${st.paused ? '⏸️ AUTO-PIVOT EN PAUSE' : '🔄 AUTO-PIVOT RÉCURSIF'} · NIVEAU ${st.current_level || 1}/${st.max_depth || 2}</span>
             <strong style="margin-left:8px;">${esc(st.current_entity || 'Analyse des entités prioritaires...')}</strong>
             <span class="muted" style="margin-left:8px;">${pivotsCount} pivot(s) · +${added} découverte(s)</span>
           </div>
-          <button class="danger sm" onclick="stopAutoPivot('${esc(invId)}')">⏹️ Stopper Auto-Pivot</button>
+          <div class="row" style="gap:6px;">
+            ${st.paused
+              ? `<button class="sec sm" onclick="resumeAutoPivot('${esc(invId)}')">▶️ Reprendre</button>`
+              : `<button class="sec sm" onclick="pauseAutoPivot('${esc(invId)}')" title="Met en pause sans arrêter : aucune requête externe pendant la pause">⏸️ Pause</button>`}
+            <button class="danger sm" onclick="stopAutoPivot('${esc(invId)}')">⏹️ Stopper Auto-Pivot</button>
+          </div>
         </div>
       `;
     } else {

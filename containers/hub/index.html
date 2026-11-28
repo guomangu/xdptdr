@@ -78,6 +78,7 @@
         <input type="text" id="flux-input" autocomplete="off" placeholder="Ajouter une information au profil : nom complet, e-mail, @pseudo, lieu, CP, date, SIREN… ( / )" oninput="scheduleFluxParse()" onkeydown="if(event.key==='Enter'){event.preventDefault();fluxInputEnter();} if(event.key==='ArrowDown'){event.preventDefault();fluxAcNav(1);} if(event.key==='ArrowUp'){event.preventDefault();fluxAcNav(-1);}">
         <button type="button" class="sec sm" onclick="fluxAddInputToken()" title="Ajouter cette information à l'Arbre Personnel Validé">+ Ajouter</button>
         <button type="button" id="btn-flux-complete" onclick="fluxComplete()" title="Lancer la recherche et pivoter sur toutes les N informations initiales (1 recherche max à la fois)">Rechercher</button>
+        <button type="button" class="sec sm" id="btn-save-dossier" onclick="saveDossierNow()" title="Sauvegarder un dossier à la volée maintenant (reprise plus tard, même si la recherche plante)">💾 Dossier</button>
         <div id="flux-autocomplete" class="flux-autocomplete" style="display:none;"></div>
       </div>
 
