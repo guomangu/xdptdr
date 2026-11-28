@@ -168,6 +168,60 @@
     width: 100%; background: #0b1220; border: 1px solid var(--border); color: var(--text);
     padding: 8px 10px; border-radius: 8px; font-size: 0.86rem; margin-top: 4px;
   }
+
+  /* Arbre Récursif Multi-Paliers & Taxonomie Bi-Axiale */
+  .view-toggle { display: inline-flex; background: #0b1220; border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+  .view-toggle button { background: transparent; color: var(--muted); padding: 4px 10px; font-size: 0.78rem; border-radius: 6px; font-weight: 600; }
+  .view-toggle button.active { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #0b1120; font-weight: 700; }
+
+  .tax-bar { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; padding: 10px 12px; background: #0b1220; border: 1px solid var(--border); border-radius: 10px; }
+  .tax-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .tax-row-label { font-size: 0.74rem; color: var(--muted); font-weight: 700; text-transform: uppercase; min-width: 72px; }
+  .tax-pill {
+    display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
+    border-radius: 999px; font-size: 0.76rem; font-weight: 600; cursor: pointer;
+    background: var(--card); color: var(--text); border: 1px solid var(--border); transition: 0.12s;
+  }
+  .tax-pill:hover { border-color: var(--accent); }
+  .tax-pill.active { background: rgba(56,189,248,0.22); border-color: var(--accent); color: var(--accent); }
+  .tax-pill .cnt { opacity: 0.75; font-family: monospace; font-size: 0.72rem; }
+
+  .signal-bar-wrap { margin-bottom: 12px; }
+  .signal-bar { display: flex; height: 7px; border-radius: 999px; overflow: hidden; background: #0b1220; border: 1px solid var(--border); }
+  .signal-seg-direct { background: #22c55e; }
+  .signal-seg-eco { background: #38bdf8; }
+  .signal-seg-hom { background: #f59e0b; }
+  .signal-seg-noise { background: #64748b; }
+  .signal-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 0.76rem; color: var(--muted); align-items: center; justify-content: space-between; }
+
+  .tree-node { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 10px; background: #0d1527; overflow: hidden; }
+  .tree-node.family-direct { border-left: 3px solid var(--ok); }
+  .tree-node.family-ecosystem { border-left: 3px solid var(--accent); }
+  .tree-node.family-homonym { border-left: 3px solid var(--warn); background: rgba(245, 158, 11, 0.04); }
+  .tree-node.family-noise { border-left: 3px solid #64748b; background: rgba(100, 116, 139, 0.05); }
+
+  .tree-hdr {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 9px 12px; cursor: pointer; user-select: none;
+    background: rgba(255,255,255,0.02); transition: background 0.12s;
+  }
+  .tree-hdr:hover { background: rgba(56,189,248,0.07); }
+  .tree-hdr-left { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
+  .tree-caret { display: inline-block; width: 14px; font-size: 0.78rem; color: var(--accent); transition: transform 0.14s; }
+  .tree-node.open > .tree-hdr .tree-caret { transform: rotate(90deg); }
+  .tree-lvl {
+    font-family: monospace; font-size: 0.7rem; font-weight: 700; padding: 1px 6px;
+    border-radius: 5px; background: #1e293b; color: var(--accent); border: 1px solid var(--border);
+  }
+  .tree-label { font-weight: 600; font-size: 0.89rem; color: var(--text); word-break: break-word; }
+  .tree-compact-hint { font-size: 0.79rem; color: var(--muted); font-style: italic; }
+  .tree-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .tree-body { display: none; padding: 8px 10px 10px 16px; border-top: 1px solid rgba(255,255,255,0.05); }
+  .tree-node.open > .tree-body { display: block; }
+  .tree-tag-mini {
+    font-family: monospace; font-size: 0.69rem; padding: 1px 6px; border-radius: 4px;
+    background: rgba(129,140,248,0.14); color: #c7d2fe; border: 1px solid rgba(129,140,248,0.28);
+  }
 </style>
 </head>
 <body>
@@ -204,14 +258,15 @@
         <span>Lancer une investigation unifiée (SearXNG + SpiderFoot)</span>
         <span class="muted" id="search-vpn-hint">Tunnel VPN en cours de vérification...</span>
       </h2>
-      <div class="row" style="margin-bottom: 12px;">
-        <input type="text" id="target-input" class="grow" placeholder="Cible OSINT : domaine (exemple.com), e-mail, IP, pseudonyme, organisation...">
+      <div class="row" style="margin-bottom: 10px;">
+        <input type="text" id="target-input" class="grow" placeholder="Cible OSINT simple ou composée : ex. guillaume anguenot 1998 developpeur web colmar · domaine, e-mail, IP, @pseudo..." oninput="scheduleTargetParsePreview()" onkeydown="if(event.key==='Enter') launchInvestigation()">
         <input type="text" id="name-input" style="min-width: 200px;" placeholder="Nom du dossier (optionnel)">
         <button id="btn-launch" onclick="launchInvestigation()">🚀 Lancer l'investigation</button>
       </div>
+      <div id="target-parse-preview" style="display:none; margin-bottom:12px; padding:8px 12px; background:#0b1220; border:1px solid var(--border); border-radius:8px; font-size:0.8rem;"></div>
       <div class="row" style="gap: 14px;">
         <label class="chk"><input type="checkbox" id="chk-searx" checked> 🔍 SearXNG (Meta-recherche &amp; Dorks)</label>
-        <select id="dork-preset" title="Préréglage OSINT Dorks">
+        <select id="dork-preset" title="Préréglage OSINT Dorks" onchange="scheduleTargetParsePreview()">
           <option value="general">Dork : Recherche générale</option>
           <option value="all_dorks">Dork : Pack complet automatique (Web + Docs + Sous-domaines + Fuites)</option>
           <option value="docs">Dork : Documents sensibles (PDF, DOCX, XLSX)</option>
@@ -231,6 +286,9 @@
         <label class="chk"><input type="checkbox" id="chk-auto-archive" checked> 📦 Archiver auto Top 5</label>
         <label class="chk"><input type="checkbox" id="chk-auto-forensics" checked> 🔬 Forensics auto Top 3 PDF</label>
       </div>
+
+      <!-- Bannière discrète si un scan SpiderFoot d'une session précédente tourne encore -->
+      <div id="bg-scan-banner" style="display:none; margin-top:12px; padding:9px 12px; background:#0b1220; border:1px solid var(--warn); border-radius:8px; font-size:0.84rem;"></div>
 
       <!-- Console évolutive des 10 dernières actions (intégrée dans la div d'investigation) -->
       <div id="live-scan-console" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
@@ -254,16 +312,24 @@
             <h2>
               <span>🔍 Résultats classés automatiquement (<span id="res-count">0</span>)</span>
               <div class="row">
+                <div class="view-toggle" id="search-view-toggle">
+                  <button type="button" class="active" data-mode="tree" onclick="setSearchViewMode('tree')">🌲 Arbre</button>
+                  <button type="button" data-mode="list" onclick="setSearchViewMode('list')">📋 Liste</button>
+                </div>
                 <button class="sm" id="btn-autopivot" onclick="triggerAutoPivot(_activeInv ? _activeInv.id : '')">🔄 Auto-Pivot (+1)</button>
+                <button class="sec sm" onclick="reclassifyInv(_activeInv ? _activeInv.id : '', 'search')">⚡ Reclassifier</button>
                 <button class="sec sm" onclick="openGraphForInv(_activeInv ? _activeInv.id : '')">🕸️ Graphe</button>
                 <button class="sec sm" onclick="openVaultForInv(_activeInv ? _activeInv.id : '')">📚 Coffre</button>
                 <button class="sec sm" onclick="runWebCheckPrompt(_activeInv ? _activeInv.target : '')">🌐 Web-Check</button>
                 <span id="res-queries" class="muted"></span>
               </div>
             </h2>
+            <div id="search-tax-bar" class="tax-bar" style="display:none;"></div>
+            <div id="search-signal-bar"></div>
             <div id="res-cat-filters" class="chips" style="margin-bottom:12px;"></div>
             <div id="searx-errors"></div>
-            <div id="searx-results"></div>
+            <div id="searx-tree-view"></div>
+            <div id="searx-results" style="display:none;"></div>
           </div>
         </div>
 
@@ -292,25 +358,45 @@
       <h2>
         <span>📚 Coffre OSINT — Recherche Plein-Texte Hors-Ligne (SQLite FTS5)</span>
         <div class="row">
+          <div class="view-toggle" id="vault-view-toggle">
+            <button type="button" class="active" data-mode="tree" onclick="setVaultViewMode('tree')">🌲 Vue Arbre Récursif</button>
+            <button type="button" data-mode="list" onclick="setVaultViewMode('list')">📋 Vue Liste</button>
+          </div>
           <select id="vault-inv-select" onchange="loadVault()" title="Filtrer par dossier">
             <option value="">🌐 Tous les dossiers</option>
           </select>
+          <select id="vault-min-split" onchange="loadVault()" title="Seuil de scission récursive (min_split)">
+            <option value="4">Seuil: 4</option>
+            <option value="6" selected>Seuil: 6</option>
+            <option value="10">Seuil: 10</option>
+            <option value="15">Seuil: 15</option>
+          </select>
+          <button class="sec sm" onclick="reclassifyInv(document.getElementById('vault-inv-select').value, 'vault')">⚡ Reclassifier</button>
           <button class="sec sm" onclick="verifyAllArchives()">🛡️ Vérifier toutes les archives</button>
           <button class="sec sm" onclick="loadVault()">Actualiser</button>
           <a id="link-ab-ext" href="http://127.0.0.1:8000" target="_blank"><button class="sec sm" type="button">Ouvrir ArchiveBox (:8000) ↗</button></a>
         </div>
       </h2>
       <div class="row" style="margin-bottom:12px;">
-        <input type="text" id="vault-q" class="grow" placeholder="Rechercher dans toutes vos découvertes classées et pages web archivées hors-ligne..." onkeydown="if(event.key==='Enter') loadVault()">
+        <input type="text" id="vault-q" class="grow" placeholder="Rechercher dans toutes vos découvertes classées, tags (type:email, domain:code_devops) et archives..." onkeydown="if(event.key==='Enter') loadVault()">
         <button onclick="loadVault()">🔎 Rechercher hors-ligne</button>
       </div>
+      <div id="vault-tax-bar" class="tax-bar" style="display:none;"></div>
       <div id="vault-cat-bar" class="chips"></div>
     </div>
 
     <div class="grid-2">
       <div class="card">
-        <h2><span>🗂️ Découvertes classées (<span id="vault-f-count">0</span>)</span></h2>
-        <div id="vault-findings-list" class="muted">Chargement...</div>
+        <h2>
+          <span>🗂️ Découvertes classées (<span id="vault-f-count">0</span>)</span>
+          <div class="row" id="vault-tree-controls">
+            <button class="sec sm" onclick="expandAllTree('vault-tree-view', true)">Tout déplier</button>
+            <button class="sec sm" onclick="expandAllTree('vault-tree-view', false)">Tout replier</button>
+          </div>
+        </h2>
+        <div id="vault-signal-bar"></div>
+        <div id="vault-tree-view" class="muted">Chargement de l'arbre récursif...</div>
+        <div id="vault-findings-list" class="muted" style="display:none;">Chargement...</div>
       </div>
 
       <div class="card">
@@ -342,6 +428,7 @@
           <select id="graph-inv-select" onchange="loadGraph()" title="Filtrer par dossier">
             <option value="">🌐 Tout le coffre (vue globale)</option>
           </select>
+          <label class="chk" title="Masquer les homonymes et le bruit lexical dans le graphe"><input type="checkbox" id="graph-signal-only" onchange="loadGraph()"> 🎯 Signal utile seul</label>
           <button class="sec sm" onclick="loadGraph()">Actualiser</button>
           <button class="sm" onclick="triggerAutoPivot(document.getElementById('graph-inv-select').value)">🔄 Auto-Pivot (+1)</button>
           <button class="sec sm" id="btn-merge-mode" onclick="toggleMergeMode()">🔗 Fusionner deux nœuds</button>
@@ -665,8 +752,52 @@ function pivotTarget(val, preset = 'general') {
   document.getElementById('target-input').value = val;
   document.getElementById('dork-preset').value = preset;
   switchTab('search');
+  scheduleTargetParsePreview();
   window.scrollTo({top: 0, behavior: 'smooth'});
   toast('Cible chargée pour pivot : ' + val);
+}
+
+let _parsePreviewTimer = null;
+const _QUAL_ICONS = {
+  email: '📧', domain: '🌐', ip: '🖥️', username: '🏷️',
+  location: '📍', role: '💼', year: '📅', postal_code: '📮', keyword: '🔎',
+};
+const _KIND_LABELS = {
+  person: '👤 Personne', domain: '🌐 Domaine', email: '📧 E-mail',
+  ip: '🖥️ IP', username: '🏷️ Pseudo', keyword: '🔎 Mot-clé',
+};
+
+function scheduleTargetParsePreview() {
+  clearTimeout(_parsePreviewTimer);
+  const q = (document.getElementById('target-input') ? document.getElementById('target-input').value.trim() : '');
+  const box = document.getElementById('target-parse-preview');
+  if (!box) return;
+  if (q.length < 3) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  _parsePreviewTimer = setTimeout(async () => {
+    try {
+      const preset = document.getElementById('dork-preset') ? document.getElementById('dork-preset').value : 'general';
+      const data = await api('/api/parse-target?q=' + encodeURIComponent(q) + '&preset=' + encodeURIComponent(preset));
+      if (!data.ok || !data.parsed) return;
+      const p = data.parsed;
+      const quals = p.qualifiers || [];
+      const pills = [
+        `<span class="badge b-ok">${_KIND_LABELS[p.kind] || p.kind} : <strong>${esc(p.core_entity)}</strong></span>`,
+        ...quals.map(x => `<span class="badge b-info">${_QUAL_ICONS[x.type] || '•'} ${esc(x.type)}: ${esc(x.value)}</span>`),
+      ].join(' ');
+      const qPreview = (p.queries_preview || []).slice(0, 2).map(s => `<code>${esc(s)}</code>`).join(' · ');
+      box.style.display = 'block';
+      box.innerHTML = `
+        <div class="row" style="gap:6px; margin-bottom:${qPreview ? '5px' : '0'};">
+          <span class="muted">Détection auto :</span> ${pills}
+        </div>
+        ${qPreview ? `<div class="muted" style="font-size:0.74rem;">Requêtes ciblées : ${qPreview} · SpiderFoot : <code>${esc(p.sf_target)}</code></div>` : ''}
+      `;
+    } catch (e) {}
+  }, 180);
 }
 
 async function refreshHealth() {
@@ -798,7 +929,7 @@ async function launchInvestigation() {
       pushCmdLog(`vault-archive --auto-top5 --target "${target}" (capture hors-ligne + SHA-256 + ArchiveBox en arrière-plan)`);
     }
 
-    renderInvestigationResult(res.investigation, res.searxng, res.spiderfoot, res.correlations || []);
+    renderInvestigationResult(res.investigation, res.searxng, res.spiderfoot, res.correlations || [], res.tree || null);
     refreshHealth();
     toast('Investigation lancée, classée et sauvegardée dans ./hub-data/.');
   } catch (err) {
@@ -821,10 +952,15 @@ const CAT_LABELS = {
 };
 let _activeInv = null;
 let _activeCatFilter = 'all';
+let _searchViewMode = 'tree';
+let _searchSelectedTags = new Set();
+let _vaultViewMode = 'tree';
+let _vaultSelectedTags = new Set();
 
-function renderInvestigationResult(inv, searx, sf, correlations = []) {
+function renderInvestigationResult(inv, searx, sf, correlations = [], treeData = null) {
   _activeInv = inv;
   _activeCatFilter = 'all';
+  _searchSelectedTags.clear();
   document.getElementById('active-investigation-area').style.display = 'block';
   renderCorrelationsBanner('search-correlations-banner', correlations);
   const results = inv.searxng_results || [];
@@ -839,6 +975,12 @@ function renderInvestigationResult(inv, searx, sf, correlations = []) {
   }
 
   renderFilteredSearxResults();
+  if (treeData && treeData.tree) {
+    _renderSearchTreePayload(treeData);
+  } else if (inv && inv.id) {
+    loadSearchTree();
+  }
+  setSearchViewMode(_searchViewMode);
 
   // Entités extraites
   const ent = inv.entities || {};
@@ -921,8 +1063,8 @@ async function pollLiveScan(scanId) {
     }
 
     if (st === 'ABORT-REQUESTED') {
-      stopBtn.disabled = true;
-      stopBtn.textContent = '⏳ Arrêt en cours...';
+      stopBtn.disabled = false;
+      stopBtn.textContent = '⏹️ Arrêter / Détacher';
     } else if (st === 'FINISHED' || st === 'ABORTED' || st === 'ERROR-FAILED') {
       stopLiveScanMonitor();
       stopBtn.disabled = true;
@@ -943,45 +1085,67 @@ async function pollLiveScan(scanId) {
 
 async function stopLiveScan() {
   if (!currentLinkedSfId) {
+    stopLiveScanMonitor();
     toast('Aucun scan actif détecté.');
     return;
   }
+  const scanId = currentLinkedSfId;
+  // Arrêter immédiatement le défilement temps réel dès le clic utilisateur
+  stopLiveScanMonitor();
+  currentLinkedSfId = null;
+
   const stopBtn = document.getElementById('btn-stop-live-scan');
   stopBtn.disabled = true;
   stopBtn.textContent = '⏳ Arrêt...';
-  pushCmdLog(`spiderfoot-stop --id ${currentLinkedSfId}`);
+  const badge = document.getElementById('live-scan-badge');
+  badge.textContent = 'ARRÊTÉ';
+  badge.className = 'badge b-warn';
+  pushCmdLog(`spiderfoot-stop --id ${scanId} (suivi console arrêté)`);
+
   try {
     const res = await api('/api/spiderfoot/stop', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({id: currentLinkedSfId})
+      body: JSON.stringify({id: scanId})
     });
     if (res.ok) {
-      pushCmdLog(`spiderfoot-stop -> ${res.message || 'ABORT-REQUESTED'}`);
-      toast(res.message || 'Arrêt du scan SpiderFoot demandé...');
+      pushCmdLog(`spiderfoot-stop -> ${res.message || 'ABORT-REQUESTED (SpiderFoot termine sa requête en cours puis stoppe)'}`);
+      toast(res.message || 'Arrêt du scan SpiderFoot demandé et console détachée.');
     } else {
-      pushCmdLog(`[WARN] Arrêt refusé : ${res.message || 'erreur inconnue'}`);
-      toast(res.message || 'Impossible d\'arrêter le scan.');
-      stopBtn.disabled = false;
-      stopBtn.textContent = '⏹️ Arrêter le scan';
+      pushCmdLog(`[WARN] Réponse SpiderFoot : ${res.message || 'scan déjà arrêté'}`);
+      toast(res.message || 'Console détachée.');
     }
   } catch (err) {
     pushCmdLog(`[WARN] Erreur réseau lors de l'arrêt : ${err.message || err}`);
-    stopBtn.disabled = false;
+  } finally {
+    stopBtn.disabled = true;
     stopBtn.textContent = '⏹️ Arrêter le scan';
+    document.getElementById('live-scan-meta').textContent = `Scan ${scanId} arrêté · En attente d'une nouvelle investigation`;
+    const banner = document.getElementById('bg-scan-banner');
+    if (banner) banner.style.display = 'none';
   }
-  setTimeout(() => pollLiveScan(currentLinkedSfId), 1000);
 }
 
 async function reattachRunningScan() {
   try {
     const data = await api('/api/spiderfoot/scans');
     if (!data.ok || !Array.isArray(data.scans)) return;
-    const running = data.scans.find(s => ['RUNNING', 'STARTING', 'ABORT-REQUESTED'].includes(String(s.status || '').toUpperCase()));
-    if (running && !currentLinkedSfId) {
-      currentLinkedSfId = running.id;
-      pushCmdLog(`reattach --scan ${running.id} --target "${running.target}" --status ${running.status}`);
-      startLiveScanMonitor(running.id, running.target);
+    // Ne jamais lancer le défilement automatiquement au chargement : proposer une bannière discrète si un ancien scan tourne
+    const running = data.scans.find(s => ['RUNNING', 'STARTING'].includes(String(s.status || '').toUpperCase()));
+    const banner = document.getElementById('bg-scan-banner');
+    if (running && !currentLinkedSfId && banner) {
+      const k = regData({id: running.id, target: running.target, name: running.name});
+      banner.style.display = 'block';
+      banner.innerHTML = `
+        <div class="row" style="justify-content:space-between;">
+          <span>⏳ Un scan SpiderFoot d'une session précédente est toujours actif : <strong>${esc(running.name)}</strong> (<code>${esc(running.target)}</code> · ${esc(running.status)})</span>
+          <div class="row">
+            <button class="sec sm" onclick="(function(d){document.getElementById('bg-scan-banner').style.display='none';currentLinkedSfId=d.id;startLiveScanMonitor(d.id,d.target);})(_actionStore.get('${k}'))">👁️ Suivre</button>
+            <button class="danger sm" onclick="(function(d){document.getElementById('bg-scan-banner').style.display='none';stopSfScan(d.id);})(_actionStore.get('${k}'))">⏹️ Arrêter</button>
+            <button class="sec sm" onclick="document.getElementById('bg-scan-banner').style.display='none'">Ignorer</button>
+          </div>
+        </div>
+      `;
     }
   } catch (e) {
     console.error(e);
@@ -1163,17 +1327,21 @@ async function loadDossiers() {
     box.innerHTML = '<p class="muted">Aucun dossier sauvegardé pour le moment. Lancez une recherche dans le premier onglet.</p>';
     return;
   }
-  box.innerHTML = items.map(inv => `
+  box.innerHTML = items.map(inv => {
+    const pq = (inv.target_parsed && Array.isArray(inv.target_parsed.qualifiers)) ? inv.target_parsed.qualifiers : [];
+    const pqHtml = pq.map(q => `<span class="tree-tag-mini">${_QUAL_ICONS[q.type] || '•'} ${esc(q.value)}</span>`).join(' ');
+    return `
     <div class="result-item">
       <div class="row" style="justify-content:space-between;">
         <div>
           <strong>${esc(inv.name)}</strong>
           <span class="badge b-info" style="margin-left:6px;">${esc(inv.target)}</span>
+          ${pqHtml ? `<span style="margin-left:6px;">${pqHtml}</span>` : ''}
           <span class="muted" style="margin-left:8px;">${esc(inv.created_at)} · IP VPN: ${esc(inv.vpn_ip)} · ${inv.searxng_count || 0} résultats SearXNG</span>
         </div>
         <div class="row">
+          <button class="sm" onclick="openVaultForInv('${esc(inv.id)}')">🌲 Arbre</button>
           <button class="sec sm" onclick="openGraphForInv('${esc(inv.id)}')">🕸️ Graphe</button>
-          <button class="sec sm" onclick="openVaultForInv('${esc(inv.id)}')">📚 Coffre</button>
           <button class="sec sm" onclick="triggerAutoPivot('${esc(inv.id)}')">🔄 Auto-Pivot</button>
           <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=md"><button class="sec sm" type="button">⬇ Markdown</button></a>
           <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=json"><button class="sec sm" type="button">⬇ JSON</button></a>
@@ -1188,7 +1356,8 @@ async function loadDossiers() {
         </div>
       </div>
     </div>
-  `).join('');
+  `;
+  }).join('');
 }
 
 async function saveNotes(id) {
@@ -1242,13 +1411,20 @@ function renderFilteredSearxResults(cat = _activeCatFilter) {
     const catLabel = CAT_LABELS[r.category || 'web'] || '🔗 Web';
     const ak = regData({url: r.url || '', title: r.title || '', invId, target});
     const hk = host ? regData(host) : '';
+    const confPct = r.confidence != null ? Math.round(r.confidence * 100) : null;
+    const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
+    const mqHtml = (r.matched_qualifiers || []).map(m => `<span class="badge b-ok">✓ ${esc(m)}</span>`).join('');
     return `
       <div class="result-item">
-        <div class="title"><a href="${esc(r.url)}" target="_blank" rel="noreferrer">${esc(r.title || r.url)}</a></div>
+        <div class="row" style="justify-content:space-between;">
+          <div class="title"><a href="${esc(r.url)}" target="_blank" rel="noreferrer">${esc(r.title || r.url)}</a></div>
+          ${confPct != null ? `<span class="badge ${confCls}">${confPct}%</span>` : ''}
+        </div>
         <div class="url">${esc(r.url)}</div>
         <div class="snippet">${esc(r.content || '')}</div>
         <div class="meta">
           <span class="badge b-ok">${catLabel}</span>
+          ${mqHtml}
           <span class="badge b-info">${esc(r.engine || (r.engines || []).join(', ') || 'searxng')}</span>
           <button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,false)})(_actionStore.get('${ak}'),this)">📦 Archiver hors-ligne</button>
           <button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,true)})(_actionStore.get('${ak}'),this)">📸 Capture Visuelle</button>
@@ -1287,8 +1463,361 @@ async function syncSfToVault(scanId, invId, target, silent = false) {
   });
   if (res.ok) {
     pushCmdLog(`vault-sync-spiderfoot --scan ${scanId} -> +${res.synced} découvertes classées`);
-    refreshHealth();
+    refreshActiveViews();
     if (!silent) toast(`${res.synced} nouvelles découvertes SpiderFoot classées dans le Coffre !`);
+  }
+}
+
+// ==============================================================================
+// Moteur UI Arbre Récursif Multi-Paliers & Filtrage Bi-Axial
+// ==============================================================================
+function setSearchViewMode(mode) {
+  _searchViewMode = mode === 'list' ? 'list' : 'tree';
+  const toggle = document.getElementById('search-view-toggle');
+  if (toggle) {
+    toggle.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.mode === _searchViewMode));
+  }
+  const treeEl = document.getElementById('searx-tree-view');
+  const listEl = document.getElementById('searx-results');
+  const catEl = document.getElementById('res-cat-filters');
+  const taxEl = document.getElementById('search-tax-bar');
+  const sigEl = document.getElementById('search-signal-bar');
+  if (treeEl) treeEl.style.display = _searchViewMode === 'tree' ? 'block' : 'none';
+  if (listEl) listEl.style.display = _searchViewMode === 'list' ? 'block' : 'none';
+  if (catEl) catEl.style.display = _searchViewMode === 'list' ? 'flex' : 'none';
+  if (sigEl) sigEl.style.display = _searchViewMode === 'tree' ? 'block' : 'none';
+  if (taxEl && _searchViewMode === 'list') taxEl.style.display = 'none';
+  if (taxEl && _searchViewMode === 'tree' && taxEl.innerHTML.trim()) taxEl.style.display = 'flex';
+}
+
+function setVaultViewMode(mode) {
+  _vaultViewMode = mode === 'list' ? 'list' : 'tree';
+  const toggle = document.getElementById('vault-view-toggle');
+  if (toggle) {
+    toggle.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.mode === _vaultViewMode));
+  }
+  const treeEl = document.getElementById('vault-tree-view');
+  const listEl = document.getElementById('vault-findings-list');
+  const ctrlEl = document.getElementById('vault-tree-controls');
+  const sigEl = document.getElementById('vault-signal-bar');
+  if (treeEl) treeEl.style.display = _vaultViewMode === 'tree' ? 'block' : 'none';
+  if (listEl) listEl.style.display = _vaultViewMode === 'list' ? 'block' : 'none';
+  if (ctrlEl) ctrlEl.style.display = _vaultViewMode === 'tree' ? 'flex' : 'none';
+  if (sigEl) sigEl.style.display = _vaultViewMode === 'tree' ? 'block' : 'none';
+}
+
+async function loadSearchTree() {
+  if (!_activeInv || !_activeInv.id) return;
+  const tagsParam = Array.from(_searchSelectedTags).join(',');
+  const [treeData, tagsData] = await Promise.all([
+    api('/api/vault/tree?inv_id=' + encodeURIComponent(_activeInv.id) + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '')),
+    api('/api/vault/tags?inv_id=' + encodeURIComponent(_activeInv.id)),
+  ]);
+  _renderSearchTreePayload(treeData, tagsData);
+}
+
+function _renderSearchTreePayload(treeData, tagsData = null) {
+  const stats = (treeData && treeData.stats) ? treeData.stats : {};
+  const labels = (treeData && treeData.labels) ? treeData.labels : {};
+  const effectiveTags = tagsData || {
+    by_domain: stats.by_domain || {},
+    by_type: stats.by_type || {},
+    labels,
+  };
+  renderBiaxialFilterBar('search-tax-bar', effectiveTags, _searchSelectedTags, 'toggleSearchTag', 'clearSearchTags');
+  renderSignalBar('search-signal-bar', stats);
+  renderRecursiveTree('searx-tree-view', (treeData && treeData.tree) || [], {
+    invId: _activeInv ? _activeInv.id : '',
+    target: _activeInv ? _activeInv.target : '',
+    context: 'search',
+  });
+}
+
+function toggleSearchTag(tag) {
+  if (_searchSelectedTags.has(tag)) _searchSelectedTags.delete(tag);
+  else _searchSelectedTags.add(tag);
+  loadSearchTree();
+}
+
+function clearSearchTags() {
+  _searchSelectedTags.clear();
+  loadSearchTree();
+}
+
+function toggleVaultTag(tag) {
+  if (_vaultSelectedTags.has(tag)) _vaultSelectedTags.delete(tag);
+  else _vaultSelectedTags.add(tag);
+  loadVault();
+}
+
+function clearVaultTags() {
+  _vaultSelectedTags.clear();
+  loadVault();
+}
+
+function renderBiaxialFilterBar(containerId, tagsData, selectedSet, toggleFnName, clearFnName) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const byDomain = tagsData.by_domain || {};
+  const byType = tagsData.by_type || {};
+  const domLabels = (tagsData.labels && tagsData.labels.domains) || {};
+  const typeLabels = (tagsData.labels && tagsData.labels.types) || {};
+  const domKeys = Object.keys(byDomain);
+  const typeKeys = Object.keys(byType);
+
+  if (!domKeys.length && !typeKeys.length) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+
+  el.style.display = 'flex';
+  const domPills = domKeys.map(k => {
+    const active = selectedSet.has(k) ? 'active' : '';
+    const lbl = domLabels[k] || k.replace('domain:', '');
+    return `<span class="tax-pill ${active}" onclick="${toggleFnName}('${esc(k)}')">${esc(lbl)} <span class="cnt">${byDomain[k]}</span></span>`;
+  }).join('');
+
+  const typePills = typeKeys.slice(0, 14).map(k => {
+    const active = selectedSet.has(k) ? 'active' : '';
+    const lbl = typeLabels[k] || k.replace('type:', '');
+    return `<span class="tax-pill ${active}" onclick="${toggleFnName}('${esc(k)}')">${esc(lbl)} <span class="cnt">${byType[k]}</span></span>`;
+  }).join('');
+
+  const clearBtn = selectedSet.size > 0
+    ? `<button class="sec sm" onclick="${clearFnName}()">✕ Réinitialiser (${selectedSet.size})</button>`
+    : '';
+
+  el.innerHTML = `
+    <div class="tax-row">
+      <span class="tax-row-label">Domaines</span>
+      ${domPills || '<span class="muted">—</span>'}
+      ${clearBtn}
+    </div>
+    <div class="tax-row">
+      <span class="tax-row-label">Types</span>
+      ${typePills || '<span class="muted">—</span>'}
+    </div>
+  `;
+}
+
+function renderSignalBar(containerId, stats) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  const total = stats.total_findings || 0;
+  if (!total) {
+    el.innerHTML = '';
+    return;
+  }
+  const bf = stats.by_family || {};
+  const d = bf['family:direct'] || 0;
+  const e = bf['family:ecosystem'] || 0;
+  const h = bf['family:homonym'] || 0;
+  const n = bf['family:noise'] || 0;
+  const pct = v => Math.round((v / total) * 100);
+  el.innerHTML = `
+    <div class="signal-bar-wrap">
+      <div class="signal-bar">
+        <div class="signal-seg-direct" style="width:${(d/total)*100}%;" title="Cible directe : ${d}"></div>
+        <div class="signal-seg-eco" style="width:${(e/total)*100}%;" title="Écosystème lié : ${e}"></div>
+        <div class="signal-seg-hom" style="width:${(h/total)*100}%;" title="Homonymes : ${h}"></div>
+        <div class="signal-seg-noise" style="width:${(n/total)*100}%;" title="Bruit lexical : ${n}"></div>
+      </div>
+      <div class="signal-legend">
+        <span>
+          <strong style="color:#22c55e;">🎯 Direct ${pct(d)}%</strong> (${d}) ·
+          <strong style="color:#38bdf8;">🔗 Écosystème ${pct(e)}%</strong> (${e}) ·
+          <strong style="color:#f59e0b;">👥 Homonymes ${pct(h)}%</strong> (${h}) ·
+          <strong style="color:#94a3b8;">🌫️ Bruit ${pct(n)}%</strong> (${n})
+        </span>
+        <span>Signal utile : <strong>${pct(d + e)}%</strong></span>
+      </div>
+    </div>
+  `;
+}
+
+function toggleTreeNode(hdrEl) {
+  const node = hdrEl.closest('.tree-node');
+  if (node) node.classList.toggle('open');
+}
+
+function expandAllTree(containerId, open) {
+  const root = document.getElementById(containerId);
+  if (!root) return;
+  root.querySelectorAll('.tree-node').forEach(n => n.classList.toggle('open', open));
+}
+
+function _findMainIdentityFindingId(treeRoots) {
+  for (const r of treeRoots || []) {
+    if (r.key === 'family:direct' || r.key === 'family:ecosystem') {
+      for (const ch of r.children || []) {
+        if (ch.primary_finding_id) return ch.primary_finding_id;
+      }
+    }
+  }
+  return '';
+}
+
+function renderRecursiveTree(containerId, treeRoots, opts = {}) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!treeRoots || !treeRoots.length) {
+    el.innerHTML = '<p class="muted">Aucune découverte pour ces filtres. Lancez une investigation ou réinitialisez les tags.</p>';
+    return;
+  }
+  const mainIdentityId = _findMainIdentityFindingId(treeRoots);
+  const invId = opts.invId || '';
+  const target = opts.target || '';
+  const context = opts.context || 'vault';
+
+  function renderLeaf(lf) {
+    const ak = regData({url: lf.url || '', title: lf.title || '', invId: lf.inv_id || invId, target: lf.target || target});
+    const ok = regData({id: lf.archive_id || '', title: lf.title || lf.url || ''});
+    const pk = regData(lf.value || lf.target || '');
+    const confPct = Math.round((lf.confidence ?? 0.5) * 100);
+    const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
+    const visTags = (lf.tags || []).filter(t => t.startsWith('type:') || t.startsWith('qual:')).slice(0, 4);
+    const mqHtml = (lf.matched_qualifiers || []).map(m => `<span class="badge b-ok">✓ ${esc(m)}</span>`).join('');
+    return `
+      <div class="result-item" style="margin-bottom:8px;">
+        <div class="row" style="justify-content:space-between;">
+          <div class="title">${lf.url ? `<a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value)}</div>
+          <span class="badge ${confCls}">${confPct}%</span>
+        </div>
+        ${lf.url ? `<div class="url">${esc(lf.url)}</div>` : `<div class="url">${esc(lf.value)}</div>`}
+        ${lf.snippet ? `<div class="snippet">${esc(lf.snippet)}</div>` : ''}
+        <div class="meta">
+          <span class="badge b-info">${esc(lf.source || 'hub')}</span>
+          ${mqHtml}
+          ${visTags.map(t => `<span class="tree-tag-mini">${esc(t)}</span>`).join('')}
+          <span class="muted">${esc(lf.observed_at || lf.created_at || '')}</span>
+          ${lf.archive_id
+            ? `<button class="sm" onclick="(function(d){openOfflineArchive(d.id,d.title)})(_actionStore.get('${ok}'))">📖 Lire hors-ligne</button>`
+            : (lf.url ? `<button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,false)})(_actionStore.get('${ak}'),this)">📦 Archiver</button>` : '')}
+          ${lf.url ? `<button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,true)})(_actionStore.get('${ak}'),this)">📸 PNG</button>` : ''}
+          ${lf.url ? `<button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${ak}'))">🌐 Web-Check</button>` : ''}
+          ${(lf.category === 'document' && lf.url) ? `<button class="sec sm" onclick="(function(d,b){inspectDocumentForensics(d.url,d.invId,d.target,b)})(_actionStore.get('${ak}'),this)">🔬 Forensics</button>` : ''}
+          <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivot</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderNode(node) {
+    const isOpen = !!node.default_expanded;
+    const famCls = node.node_type === 'family' ? (' ' + String(node.key || '').replace(':', '-')) : '';
+    const confPct = Math.round((node.max_confidence ?? 0) * 100);
+    const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
+    const isQuietFamily = node.node_type === 'family' && (node.key === 'family:homonym' || node.key === 'family:noise');
+    const idCount = node.identity_count || (node.children ? node.children.length : 0);
+
+    // Actions contextuelles par type de palier
+    let actionsHtml = '';
+    if (node.node_type === 'identity') {
+      const canMerge = mainIdentityId && node.primary_finding_id && node.primary_finding_id !== mainIdentityId;
+      if (canMerge) {
+        const mk = regData({mainId: mainIdentityId, nodeId: node.primary_finding_id, invId, context});
+        actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();(function(d,b){mergeIdentityWithMain(d.mainId,d.nodeId,d.invId,d.context,b)})(_actionStore.get('${mk}'),this)">🔗 Fusionner avec principale</button>`;
+      }
+      if (node.primary_target) {
+        const pk = regData(node.primary_target);
+        actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();pivotTarget(_actionStore.get('${pk}'))">🔄 Auto-Pivot</button>`;
+      }
+    } else if (node.depth >= 2 && node.urls && node.urls.length) {
+      const bk = regData({urls: node.urls, invId, target});
+      actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();(function(d,b){archiveBranchUrls(d.urls,d.invId,d.target,b)})(_actionStore.get('${bk}'),this)">📦 Archiver branche (${node.urls.length})</button>`;
+    }
+
+    const domBadges = Object.keys(node.tags_summary || {})
+      .filter(t => t.startsWith('type:') || t.startsWith('qual:'))
+      .slice(0, 3)
+      .map(t => `<span class="tree-tag-mini">${esc(t.replace(/^(type|qual):/, ''))}</span>`)
+      .join('');
+
+    const compactHint = isQuietFamily
+      ? `<span class="tree-compact-hint">— ${idCount} groupe(s), ${node.total_leaves} élément(s) masqué(s) par défaut</span>`
+      : '';
+
+    const childrenHtml = (node.children || []).map(renderNode).join('');
+    const leavesHtml = (node.leaves || []).map(renderLeaf).join('');
+
+    return `
+      <div class="tree-node${famCls}${isOpen ? ' open' : ''}">
+        <div class="tree-hdr" onclick="toggleTreeNode(this)">
+          <div class="tree-hdr-left">
+            <span class="tree-caret">▸</span>
+            <span class="tree-lvl">${esc(node.level_label || ('P' + node.depth))}</span>
+            <span class="tree-label">${esc(node.label)}</span>
+            <span class="badge b-info">${node.total_leaves}</span>
+            <span class="badge ${confCls}">${confPct}%</span>
+            ${domBadges}
+            ${compactHint}
+          </div>
+          <div class="tree-actions">${actionsHtml}</div>
+        </div>
+        <div class="tree-body">
+          ${childrenHtml}
+          ${leavesHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  el.innerHTML = treeRoots.map(renderNode).join('');
+}
+
+async function archiveBranchUrls(urls, invId, target, btn) {
+  if (!urls || !urls.length) return;
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Archivage...'; }
+  const res = await api('/api/archive/batch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({urls: urls.slice(0, 10), inv_id: invId, target})
+  });
+  if (res.ok) {
+    if (btn) btn.textContent = `✅ ${res.queued} en file`;
+    toast(`Archivage hors-ligne lancé pour ${res.queued} URL(s) de la branche !`);
+  } else {
+    if (btn) { btn.disabled = false; btn.textContent = '📦 Archiver branche'; }
+    toast(res.error || 'Échec de l\'archivage en lot.');
+  }
+}
+
+async function mergeIdentityWithMain(mainId, nodeId, invId, context, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Fusion...'; }
+  const res = await api('/api/vault/merge', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({keep_id: mainId, merge_id: nodeId})
+  });
+  if (res.ok) {
+    await api('/api/vault/reclassify', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({inv_id: invId})
+    });
+    toast('Identité fusionnée avec l\'identité principale et arbre recalculé !');
+    if (context === 'search') loadSearchTree();
+    else loadVault();
+  } else {
+    if (btn) { btn.disabled = false; btn.textContent = '🔗 Fusionner avec principale'; }
+    toast(res.error || 'Échec de la fusion.');
+  }
+}
+
+async function reclassifyInv(invId, context = 'vault') {
+  toast('Recalcul de la taxonomie multi-axes et des clusters en cours...');
+  const res = await api('/api/vault/reclassify', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({inv_id: invId || ''})
+  });
+  if (res.ok) {
+    toast(`Reclassification terminée : ${res.reclassified || 0} découverte(s) mise(s) à jour.`);
+    if (context === 'search') loadSearchTree();
+    else loadVault();
+  } else {
+    toast(res.error || 'Erreur lors de la reclassification.');
   }
 }
 
@@ -1314,18 +1843,41 @@ async function loadVault() {
     } catch (e) {}
   }
   const q = (document.getElementById('vault-q') ? document.getElementById('vault-q').value.trim() : '');
-  const data = await api('/api/vault/search?q=' + encodeURIComponent(q) + '&category=' + encodeURIComponent(_vaultCat) + (invId ? '&inv_id=' + encodeURIComponent(invId) : ''));
+  const minSplit = document.getElementById('vault-min-split') ? document.getElementById('vault-min-split').value : '6';
+  const tagsParam = Array.from(_vaultSelectedTags).join(',');
+
+  const qsBase = (invId ? '&inv_id=' + encodeURIComponent(invId) : '') + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '');
+  const [data, treeData, tagsData] = await Promise.all([
+    api('/api/vault/search?q=' + encodeURIComponent(q) + '&category=' + encodeURIComponent(_vaultCat) + qsBase),
+    api('/api/vault/tree?q=' + encodeURIComponent(q) + '&min_split=' + encodeURIComponent(minSplit) + qsBase),
+    api('/api/vault/tags' + (invId ? '?inv_id=' + encodeURIComponent(invId) : '')),
+  ]);
+
   const stats = data.stats || {findings: 0, archives: 0, by_category: {}};
   const byCat = stats.by_category || {};
   renderCorrelationsBanner('vault-correlations-banner', data.correlations || []);
+
+  // Barre bi-axiale Domaines / Types
+  renderBiaxialFilterBar('vault-tax-bar', tagsData || {}, _vaultSelectedTags, 'toggleVaultTag', 'clearVaultTags');
+  renderSignalBar('vault-signal-bar', (treeData && treeData.stats) || {});
 
   document.getElementById('vault-cat-bar').innerHTML = Object.keys(CAT_LABELS).map(k => {
     const cnt = k === 'all' ? stats.findings : (byCat[k] || 0);
     return `<button class="${k === _vaultCat ? '' : 'sec'} sm" onclick="setVaultCategory('${k}')">${CAT_LABELS[k]} (${cnt})</button>`;
   }).join('');
 
+  // Rendu Arbre Récursif
+  const treeStats = (treeData && treeData.stats) || {};
+  renderRecursiveTree('vault-tree-view', (treeData && treeData.tree) || [], {
+    invId,
+    target: (treeData && treeData.target) || '',
+    context: 'vault',
+  });
+
   const findings = data.findings || [];
-  document.getElementById('vault-f-count').textContent = findings.length;
+  document.getElementById('vault-f-count').textContent = _vaultViewMode === 'tree'
+    ? (treeStats.total_findings ?? findings.length)
+    : findings.length;
   document.getElementById('vault-findings-list').innerHTML = findings.length
     ? findings.map(f => {
         const ak = regData({url: f.url || '', title: f.title || '', invId: f.inv_id || '', target: f.target || ''});
@@ -1341,6 +1893,8 @@ async function loadVault() {
           ${f.snippet ? `<div class="snippet">${esc(f.snippet)}</div>` : ''}
           <div class="meta">
             <span class="badge b-info">${esc(f.source)} · ${esc(f.target)}</span>
+            ${f.data_type ? `<span class="tree-tag-mini">${esc(f.data_type)}</span>` : ''}
+            ${f.data_domain ? `<span class="tree-tag-mini">${esc(f.data_domain)}</span>` : ''}
             <span class="muted">${esc(f.observed_at || f.created_at)} · conf ${Math.round((f.confidence ?? 0.85) * 100)}%</span>
             ${f.archive_id
               ? `<button class="sm" onclick="(function(d){openOfflineArchive(d.id,d.title)})(_actionStore.get('${ok}'))">📖 Lire hors-ligne</button>`
@@ -1353,6 +1907,8 @@ async function loadVault() {
       `;
       }).join('')
     : '<p class="muted">Aucune découverte classée pour ce filtre. Lancez une investigation ou synchronisez un scan SpiderFoot.</p>';
+
+  setVaultViewMode(_vaultViewMode);
 
   const archives = data.archives || [];
   document.getElementById('vault-a-count').textContent = archives.length;
@@ -1403,7 +1959,7 @@ function renderToolsCards() {
     {icon: '🧑‍💻', name: 'socmint-worker (Maigret + Holehe)', up: s.socmint && s.socmint.up, port: '127.0.0.1:8091 (interne)', desc: 'Recherche moderne de pseudos & vérification d\'e-mails (192m RAM, isolé VPN).'},
     {icon: '📸', name: 'headless-renderer (Chromium)', up: s.renderer && s.renderer.up, port: '127.0.0.1:8092 (interne)', desc: 'Rendu JS/SPA à la demande et captures PNG pleine page (384m RAM, isolé VPN).'},
     {icon: '🔬', name: 'doc-forensics (ExifTool + Poppler + OCR)', up: s.forensics && s.forensics.up, port: '127.0.0.1:8093 (interne)', desc: 'Extraction EXIF/GPS, métadonnées PDF et OCR français/anglais (128m RAM, isolé VPN).'},
-    {icon: '🤖', name: 'Passerelle MCP (Agents IA)', up: true, port: 'POST 127.0.0.1:8090/api/mcp', desc: 'Serveur JSON-RPC 2.0 exposant 5 outils OSINT natifs (search_vault, investigate, archive, correlations, vpn_rotate).'},
+    {icon: '🤖', name: 'Passerelle MCP (Agents IA)', up: true, port: 'POST 127.0.0.1:8090/api/mcp', desc: 'Serveur JSON-RPC 2.0 exposant 6 outils OSINT natifs (search_vault, get_tree, investigate, archive, correlations, vpn_rotate).'},
   ];
   document.getElementById('tools-cards').innerHTML =
     tools.map(t => `
@@ -1477,8 +2033,7 @@ async function pollAutoPivot(invId) {
   } else {
     pushCmdLog(`autopivot-done --inv ${invId} -> +${st.findings_added || 0} découvertes (${(st.pivots || []).length} pivots)`);
     toast(`Auto-Pivot terminé : +${st.findings_added || 0} découverte(s) ajoutée(s).`);
-    refreshHealth();
-    if (document.getElementById('tab-graph').classList.contains('active')) loadGraph();
+    refreshActiveViews();
   }
 }
 
@@ -1570,7 +2125,7 @@ async function runWebCheck(url, invId = '', target = '') {
     ${wc.security_txt && wc.security_txt.present ? `<h3>🔒 /.well-known/security.txt</h3><pre>${esc((wc.security_txt.content || '').slice(0, 1500))}</pre>` : ''}
   `;
   openInspectModal('🌐 Web-Check : ' + (wc.host || url), html);
-  refreshHealth();
+  refreshActiveViews();
 }
 
 async function inspectDocumentForensics(url, invId, target, btn) {
@@ -1596,7 +2151,7 @@ async function inspectDocumentForensics(url, invId, target, btn) {
     <pre>${esc(res.extracted_text_preview || '(Aucun texte extrait)')}</pre>
   `;
   openInspectModal('🔬 Forensics : ' + url, html);
-  refreshHealth();
+  refreshActiveViews();
 }
 
 async function verifyArchiveIntegrity(archId, btn) {
@@ -1643,7 +2198,8 @@ async function loadGraph() {
   } catch (e) {}
 
   const invId = sel.value || '';
-  const data = await api('/api/vault/graph?inv_id=' + encodeURIComponent(invId));
+  const signalOnly = document.getElementById('graph-signal-only') && document.getElementById('graph-signal-only').checked ? '1' : '0';
+  const data = await api('/api/vault/graph?inv_id=' + encodeURIComponent(invId) + '&signal_only=' + signalOnly);
   renderCorrelationsBanner('graph-correlations-banner', data.correlations || []);
 
   const rawNodes = data.nodes || [];
@@ -1821,8 +2377,14 @@ async function onGraphNodeClick(node) {
     });
     toggleMergeMode();
     if (res.ok) {
-      toast('Deux nœuds fusionnés avec succès !');
-      loadGraph();
+      const invId = document.getElementById('graph-inv-select') ? document.getElementById('graph-inv-select').value : '';
+      await api('/api/vault/reclassify', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({inv_id: invId})
+      });
+      toast('Deux nœuds fusionnés et arbre recalculé avec succès !');
+      refreshActiveViews();
     } else {
       toast(res.error || 'Fusion impossible.');
     }
@@ -1834,18 +2396,32 @@ async function onGraphNodeClick(node) {
   const rels = _gEdges.filter(e => e.src_finding_id === node.id || e.dst_finding_id === node.id);
   const pk = regData(node.value || node.target || '');
   const wk = regData({url: node.url || node.value || '', invId: node.inv_id || '', target: node.target || ''});
+  const famLabels = {
+    'family:direct': '🎯 Cible directe',
+    'family:ecosystem': '🔗 Écosystème lié',
+    'family:homonym': '👥 Homonyme',
+    'family:noise': '🌫️ Bruit lexical',
+  };
+  const famCls = node.family === 'family:direct' ? 'b-ok' : (node.family === 'family:ecosystem' ? 'b-info' : 'b-warn');
   document.getElementById('graph-node-inspector').innerHTML = `
-    <div style="margin-bottom:8px;">
+    <div style="margin-bottom:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
       <span class="badge b-ok">${CAT_COLORS[node.category] ? CAT_LABELS[node.category] : esc(node.category)}</span>
+      ${node.family ? `<span class="badge ${famCls}">${famLabels[node.family] || esc(node.family)}</span>` : ''}
       <span class="badge b-info">${esc(node.source)}</span>
       <span class="muted">conf ${Math.round((node.confidence ?? 0.85) * 100)}%</span>
     </div>
     <div style="font-weight:700; margin-bottom:6px;">${esc(node.title || node.value)}</div>
     <div class="url" style="margin-bottom:8px;">${esc(node.url || node.value || '')}</div>
-    <div class="muted" style="margin-bottom:10px;">${esc(node.snippet || '')}</div>
+    <div class="muted" style="margin-bottom:8px;">${esc(node.snippet || '')}</div>
+    <div class="chips" style="margin-bottom:10px;">
+      ${node.data_type ? `<span class="tree-tag-mini">${esc(node.data_type)}</span>` : ''}
+      ${node.data_domain ? `<span class="tree-tag-mini">${esc(node.data_domain)}</span>` : ''}
+      ${node.anchor_score != null ? `<span class="tree-tag-mini">ancrage: ${Math.round(node.anchor_score * 100)}%</span>` : ''}
+    </div>
     <div class="muted" style="font-size:0.78rem; margin-bottom:10px;">Observé : ${esc(node.observed_at || node.created_at)} · Relations : ${rels.length}</div>
     <div class="row">
       <button class="sm" onclick="pivotTarget(_actionStore.get('${pk}'))">🎯 Pivoter</button>
+      ${node.inv_id ? `<button class="sec sm" onclick="openVaultForInv('${esc(node.inv_id)}')">🌲 Voir dans l'Arbre</button>` : ''}
       ${node.url ? `<button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${wk}'))">🌐 Web-Check</button>` : ''}
       ${node.archive_id ? `<button class="sec sm" onclick="switchTab('vault');openOfflineArchive('${esc(node.archive_id)}','Archive')">📖 Archive</button>` : ''}
     </div>
@@ -1883,6 +2459,13 @@ function focusGraphNode(id) {
 // ==============================================================================
 // Symbiose inter-onglets, Boîte à outils directe, Audit HMAC en lot & MCP
 // ==============================================================================
+function refreshActiveViews() {
+  refreshHealth();
+  if (document.getElementById('tab-vault').classList.contains('active')) loadVault();
+  if (document.getElementById('tab-graph').classList.contains('active')) loadGraph();
+  if (document.getElementById('tab-search').classList.contains('active') && _activeInv && _activeInv.id) loadSearchTree();
+}
+
 async function openGraphForInv(invId) {
   switchTab('graph');
   await loadGraph();
@@ -1894,6 +2477,9 @@ async function openGraphForInv(invId) {
 }
 
 async function openVaultForInv(invId) {
+  _vaultSelectedTags.clear();
+  _vaultCat = 'all';
+  _vaultViewMode = 'tree';
   switchTab('vault');
   await loadVault();
   const sel = document.getElementById('vault-inv-select');

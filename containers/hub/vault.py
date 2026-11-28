@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
+import taxonomy
+import tree_engine
 import webcheck
 
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
@@ -186,7 +188,10 @@ def seal_export_content(raw_bytes, vpn_ip="Inconnue", target="general"):
 def _ensure_column(conn, table_name, column_name, column_def):
     cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
     if column_name not in cols:
-        conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def}")
+        try:
+            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def}")
+        except sqlite3.OperationalError:
+            pass
 
 
 def init_db():
@@ -211,7 +216,12 @@ def init_db():
                     archive_id TEXT,
                     dedup_key TEXT UNIQUE,
                     confidence REAL DEFAULT 0.85,
-                    observed_at TEXT
+                    observed_at TEXT,
+                    family TEXT DEFAULT 'family:ecosystem',
+                    cluster_id TEXT DEFAULT '',
+                    data_type TEXT DEFAULT 'type:web_page',
+                    data_domain TEXT DEFAULT 'domain:web_presence',
+                    anchor_score REAL DEFAULT 0.50
                 );
                 CREATE INDEX IF NOT EXISTS idx_findings_cat ON findings(category);
                 CREATE INDEX IF NOT EXISTS idx_findings_inv ON findings(inv_id);
@@ -262,8 +272,17 @@ def init_db():
             # Migrations idempotentes pour bases existantes
             _ensure_column(conn, "findings", "confidence", "REAL DEFAULT 0.85")
             _ensure_column(conn, "findings", "observed_at", "TEXT")
+            _ensure_column(conn, "findings", "family", "TEXT DEFAULT 'family:ecosystem'")
+            _ensure_column(conn, "findings", "cluster_id", "TEXT DEFAULT ''")
+            _ensure_column(conn, "findings", "data_type", "TEXT DEFAULT 'type:web_page'")
+            _ensure_column(conn, "findings", "data_domain", "TEXT DEFAULT 'domain:web_presence'")
+            _ensure_column(conn, "findings", "anchor_score", "REAL DEFAULT 0.50")
             _ensure_column(conn, "archives", "hmac_seal", "TEXT DEFAULT ''")
             _ensure_column(conn, "archives", "screenshot_path", "TEXT DEFAULT ''")
+
+            # Index secondaires multi-axes (créés après les migrations de colonnes)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_family ON findings(inv_id, family, confidence DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_cluster ON findings(inv_id, cluster_id)")
             conn.commit()
         finally:
             conn.close()
@@ -285,53 +304,18 @@ def _detect_value_kind(val):
     return "entity"
 
 
-def classify_finding(title="", value="", url="", snippet="", sf_type="", source="searxng"):
-    """Classe automatiquement une découverte OSINT (SearXNG, SpiderFoot, etc.) en catégorie + tags."""
-    sf_u = (sf_type or "").upper()
-    url_l = (url or "").lower()
-    blob = " ".join([str(title), str(value), str(url), str(snippet)]).lower()
-    tags = [source]
-
-    # 1. Classification prioritaire par type d'événement SpiderFoot si fourni
-    if sf_u:
-        tags.append(sf_u.lower())
-        if any(k in sf_u for k in ("LEAK", "BREACH", "VULN", "MALICIOUS", "PASSWORD", "DARKNET", "BLACKLIST", "DEFACED", "COMPROMISED")):
-            return "leak", sorted(set(tags + ["sécurité"]))
-        if any(k in sf_u for k in ("EMAIL", "PHONE", "PGP")):
-            return "contact", sorted(set(tags + ["contact"]))
-        if any(k in sf_u for k in ("HUMAN_NAME", "USERNAME", "SOCIAL", "ACCOUNT_EXTERNAL", "AFFILIATE_WEB")):
-            return "identity", sorted(set(tags + ["profil"]))
-        if any(k in sf_u for k in ("DOMAIN", "INTERNET_NAME", "IP_ADDRESS", "IPV6", "NETBLOCK", "BGP", "ASN", "DNS", "SSL", "TCP_PORT", "WEBSERVER", "PROVIDER_HOSTING")):
-            return "infra", sorted(set(tags + ["infra"]))
-        if any(k in sf_u for k in ("INTERESTING_FILE", "LINKED_URL_INTERNAL", "PUBLIC_CODE_REPO")):
-            return "document", sorted(set(tags + ["fichier"]))
-
-    # 2. Détection par contenu / URL (SearXNG et générique)
-    if any(k in blob for k in LEAK_KEYWORDS):
-        tags.append("alerte")
-        return "leak", sorted(set(tags))
-
-    path_part = urllib.parse.urlparse(url_l).path
-    if any(path_part.endswith(ext) for ext in DOC_EXTS) or any(f"filetype:{ext[1:]}" in blob for ext in DOC_EXTS[:6]):
-        ext = Path(path_part).suffix.lstrip(".")
-        if ext:
-            tags.append(ext)
-        tags.append("document")
-        return "document", sorted(set(tags))
-
-    if re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", str(value or title)):
-        tags.append("email")
-        return "contact", sorted(set(tags))
-
-    if any(h in url_l for h in SOCIAL_HOSTS):
-        tags.append("social")
-        return "identity", sorted(set(tags))
-
-    if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", str(value).strip()):
-        tags.append("ip")
-        return "infra", sorted(set(tags))
-
-    return "web", sorted(set(tags))
+def classify_finding(title="", value="", url="", snippet="", sf_type="", source="searxng", target=""):
+    """Classe automatiquement une découverte OSINT via la taxonomie multi-axes (compatible 6 catégories)."""
+    res = taxonomy.classify_and_tag(
+        title=title,
+        value=value,
+        url=url,
+        snippet=snippet,
+        sf_type=sf_type,
+        source=source,
+        target=target,
+    )
+    return res["category"], res["tags"]
 
 
 # ==============================================================================
@@ -389,9 +373,10 @@ def _infer_relation_type(target, category, value, custom_rel=""):
 
 
 def store_findings(inv_id, target, items):
-    """Insère, indexe FTS5 et extrait automatiquement les triplets relationnels d'une liste de découvertes."""
+    """Insère, enrichit (taxonomie multi-axes + anchor_score), indexe FTS5 et extrait les triplets relationnels."""
     init_db()
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    target_spec = taxonomy.parse_target_spec(target) if target else None
     inserted = 0
     with _DB_LOCK:
         conn = _connect()
@@ -411,22 +396,6 @@ def store_findings(inv_id, target, items):
                 custom_tags = item.get("tags")
                 custom_rel = str(item.get("relation_type", "")).strip()
                 observed_at = str(item.get("observed_at", "") or "").strip() or now
-                try:
-                    confidence = max(0.0, min(1.0, float(item.get("confidence", 0.85))))
-                except (TypeError, ValueError):
-                    confidence = 0.85
-
-                if custom_cat in CATEGORIES:
-                    cat = custom_cat
-                    tags = sorted(set(custom_tags or [source, cat]))
-                else:
-                    cat, tags = classify_finding(title, value, url, snippet, sf_type, source)
-                    if custom_tags:
-                        tags = sorted(set(tags + list(custom_tags)))
-
-                dedup_src = f"{inv_id}|{source}|{url or value or title}".lower()
-                dedup_key = hashlib.sha256(dedup_src.encode("utf-8")).hexdigest()[:32]
-                fid = uuid.uuid4().hex[:12]
 
                 arch_id = None
                 if url:
@@ -434,18 +403,61 @@ def store_findings(inv_id, target, items):
                     if row:
                         arch_id = row["id"]
 
+                cl = taxonomy.classify_and_tag(
+                    title=title,
+                    value=value,
+                    url=url,
+                    snippet=snippet,
+                    sf_type=sf_type,
+                    source=source,
+                    target_spec=target_spec,
+                    custom_category=custom_cat if custom_cat in CATEGORIES else "",
+                    custom_tags=custom_tags,
+                    has_archive=bool(arch_id),
+                )
+                cat = cl["category"]
+                tags = cl["tags"]
+                data_type = cl["data_type"]
+                data_domain = cl["data_domain"]
+                anchor_score = cl["anchor_score"]
+                family = cl["family"]
+
+                # Score de confiance initial non uniforme basé sur S_anchor (recalculé avec S_graph dans l'arbre)
+                if "confidence" in item and item.get("confidence") is not None:
+                    try:
+                        explicit_conf = max(0.0, min(1.0, float(item.get("confidence"))))
+                    except (TypeError, ValueError):
+                        explicit_conf = anchor_score
+                    # Si source technique vérifiée avec bon ancrage, conserver le max ; sinon éviter le biais plat 0.85
+                    if source.lower() in ("searxng", "autopivot-searxng"):
+                        confidence = anchor_score
+                    else:
+                        confidence = max(anchor_score, explicit_conf) if anchor_score >= 0.55 else anchor_score
+                else:
+                    confidence = anchor_score
+
+                dedup_src = f"{inv_id}|{source}|{url or value or title}".lower()
+                dedup_key = hashlib.sha256(dedup_src.encode("utf-8")).hexdigest()[:32]
+                fid = uuid.uuid4().hex[:12]
+                tags_serialized = taxonomy.serialize_tags(tags)
+
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO findings
-                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (fid, inv_id, target, source, cat, ",".join(tags), title, value, url, snippet, engine, now, arch_id, dedup_key, confidence, observed_at),
+                    (
+                        fid, inv_id, target, source, cat, tags_serialized, title, value, url, snippet,
+                        engine, now, arch_id, dedup_key, confidence, observed_at,
+                        family, "", data_type, data_domain, anchor_score,
+                    ),
                 )
                 if cur.rowcount > 0:
                     inserted += 1
                     actual_fid = fid
-                    fts_content = " ".join([value, url, snippet, ",".join(tags), engine])
+                    fts_tags_tokens = " ".join(tags + [family])
+                    fts_content = " ".join([value, url, snippet, fts_tags_tokens, engine])
                     conn.execute(
                         "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
                         ("finding", actual_fid, target, cat, title or value, fts_content),
@@ -482,26 +494,28 @@ def store_findings(inv_id, target, items):
             conn.commit()
         finally:
             conn.close()
+    tree_engine.invalidate_tree_cache()
     return inserted
 
 
-def get_graph_data(inv_id="", limit=220):
+def get_graph_data(inv_id="", limit=220, signal_only=False):
     """Retourne les nœuds, arêtes et la frise chronologique (timeline) pour la vue Graphe & Timeline."""
     init_db()
     with _DB_LOCK:
         conn = _connect()
         try:
+            fam_clause = " AND (source = 'target_root' OR family IN ('family:direct', 'family:ecosystem'))" if signal_only else ""
             if inv_id:
                 nodes = [
                     dict(r) for r in conn.execute(
-                        "SELECT * FROM findings WHERE inv_id = ? ORDER BY COALESCE(observed_at, created_at) ASC LIMIT ?",
+                        f"SELECT * FROM findings WHERE inv_id = ?{fam_clause} ORDER BY COALESCE(observed_at, created_at) ASC LIMIT ?",
                         (inv_id, limit),
                     ).fetchall()
                 ]
             else:
                 nodes = [
                     dict(r) for r in conn.execute(
-                        "SELECT * FROM findings ORDER BY created_at DESC LIMIT ?",
+                        f"SELECT * FROM findings WHERE 1=1{fam_clause} ORDER BY created_at DESC LIMIT ?",
                         (limit,),
                     ).fetchall()
                 ]
@@ -528,6 +542,8 @@ def get_graph_data(inv_id="", limit=220):
                         "id": n["id"],
                         "ts": n.get("observed_at") or n.get("created_at") or "",
                         "category": n.get("category", "web"),
+                        "family": n.get("family", "family:ecosystem"),
+                        "data_type": n.get("data_type", "type:web_page"),
                         "title": n.get("title") or n.get("value") or "",
                         "source": n.get("source", ""),
                         "confidence": n.get("confidence", 0.85),
@@ -577,9 +593,9 @@ def merge_findings(keep_id, merge_id):
                 conn.execute("DELETE FROM relations WHERE id = ?", (r["id"],))
 
             # Fusionner tags, snippet et confidence
-            keep_tags = {t.strip() for t in (keep["tags"] or "").split(",") if t.strip()}
-            drop_tags = {t.strip() for t in (drop["tags"] or "").split(",") if t.strip()}
-            merged_tags = ",".join(sorted(keep_tags | drop_tags | {"fusionné"}))
+            keep_tags = set(taxonomy.parse_tags_field(keep["tags"]))
+            drop_tags = set(taxonomy.parse_tags_field(drop["tags"]))
+            merged_tags = taxonomy.serialize_tags(keep_tags | drop_tags | {"fusionné"})
             merged_snippet = (keep["snippet"] or "").strip()
             if drop["value"] and drop["value"] != keep["value"]:
                 merged_snippet = f"{merged_snippet} | Fusionné avec : {drop['value']}".strip(" |")
@@ -590,8 +606,21 @@ def merge_findings(keep_id, merge_id):
                 (merged_tags, merged_snippet[:1000], merged_conf, keep_id),
             )
             conn.execute("DELETE FROM findings WHERE id = ?", (merge_id,))
-            conn.execute("DELETE FROM vault_fts WHERE ref_type = 'finding' AND ref_id = ?", (merge_id,))
+            conn.execute("DELETE FROM vault_fts WHERE ref_type = 'finding' AND ref_id IN (?, ?)", (merge_id, keep_id))
+            fts_content = " ".join([
+                str(keep["value"] or ""),
+                str(keep["url"] or ""),
+                merged_snippet[:1000],
+                " ".join(taxonomy.parse_tags_field(merged_tags)),
+                str(keep["family"] or ""),
+                str(keep["engine"] or ""),
+            ])
+            conn.execute(
+                "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
+                ("finding", keep_id, keep["target"] or "", keep["category"] or "web", keep["title"] or keep["value"] or "", fts_content),
+            )
             conn.commit()
+            tree_engine.invalidate_tree_cache()
             return {"ok": True, "kept_id": keep_id, "merged_id": merge_id}
         finally:
             conn.close()
@@ -893,6 +922,13 @@ def archive_url(
                 ),
             )
             conn.execute("UPDATE findings SET archive_id = ? WHERE url = ?", (arch_id, url))
+            # Ajouter qual:archived_offline aux findings liés à cette URL
+            linked_rows = conn.execute("SELECT id, tags FROM findings WHERE url = ?", (url,)).fetchall()
+            for lr in linked_rows:
+                tlist = taxonomy.parse_tags_field(lr["tags"])
+                if "qual:archived_offline" not in tlist:
+                    tlist.append("qual:archived_offline")
+                    conn.execute("UPDATE findings SET tags = ? WHERE id = ?", (taxonomy.serialize_tags(tlist), lr["id"]))
             conn.execute(
                 "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
                 ("archive", arch_id, target_val, "archive", final_title, f"{url} {clean_text[:50000]}"),
@@ -900,6 +936,7 @@ def archive_url(
             conn.commit()
         finally:
             conn.close()
+    tree_engine.invalidate_tree_cache()
 
     if run_webcheck_audit:
         _run_webcheck_async(url, inv_id, target_val)
@@ -1017,7 +1054,7 @@ def verify_all_archives(inv_id=""):
 
 
 def get_investigation_vault_summary(inv_id):
-    """Récupère l'ensemble des découvertes classées, corrélations et archives scellées d'un dossier pour l'export."""
+    """Récupère l'ensemble des découvertes classées, l'arbre récursif, corrélations et archives scellées d'un dossier."""
     init_db()
     with _DB_LOCK:
         conn = _connect()
@@ -1040,25 +1077,42 @@ def get_investigation_vault_summary(inv_id):
 
     by_category = {}
     for f in findings:
+        f["tags_list"] = taxonomy.parse_tags_field(f.get("tags"))
         by_category.setdefault(f.get("category", "web"), []).append(f)
+
+    tree_data = get_vault_tree(inv_id=inv_id) if inv_id else {"tree": [], "stats": {}}
 
     return {
         "findings_count": len(findings),
         "relations_count": rel_count,
         "by_category": by_category,
+        "hierarchical_tree": tree_data.get("tree", []),
+        "tree_stats": tree_data.get("stats", {}),
         "archives": archives,
         "correlations": get_critical_correlations(inv_id=inv_id),
     }
 
 
 def archive_batch_async(urls_items, inv_id="", target="", vpn_ip="Inconnue"):
-    """Archive en arrière-plan une liste d'URLs (ex: Top 5 d'une recherche) sans bloquer le Hub."""
+    """
+    Archive en arrière-plan une liste d'URLs (ex: Top 5 d'une recherche ou branche d'arbre).
+    Ne déclenche Web-Check automatique que si la cible est un domaine correspondant à l'hôte archivé
+    (évite de polluer une enquête personne avec les SAN TLS de sites tiers génériques).
+    """
+    t_spec = taxonomy.parse_target_spec(target) if target else None
+    t_reg = t_spec.get("registrable_domain", "") if (t_spec and t_spec.get("kind") == "domain") else ""
+
     def _worker():
         for item in urls_items[:10]:
             u = item.get("url", "")
             t = item.get("title", "")
             if u:
-                archive_url(u, title=t, inv_id=inv_id, target=target, vpn_ip=vpn_ip, send_archivebox=True)
+                host_reg = taxonomy.extract_registrable_domain(u)
+                should_wc = bool(t_reg and host_reg and host_reg == t_reg)
+                archive_url(
+                    u, title=t, inv_id=inv_id, target=target, vpn_ip=vpn_ip,
+                    send_archivebox=True, run_webcheck_audit=should_wc,
+                )
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -1080,10 +1134,33 @@ def get_vault_stats():
             conn.close()
 
 
-def search_vault(query="", category="", inv_id="", limit=150):
+def _filter_findings_by_tags(findings, tags):
+    """Filtre une liste de findings pour ne conserver que ceux portant tous les tags demandés."""
+    req = taxonomy.parse_tags_field(tags)
+    if not req:
+        return findings
+    req_set = set(req)
+    matched = []
+    for f in findings:
+        f_tags = set(taxonomy.parse_tags_field(f.get("tags")))
+        if f.get("data_type"):
+            f_tags.add(f["data_type"])
+        if f.get("data_domain"):
+            f_tags.add(f["data_domain"])
+        if f.get("family"):
+            f_tags.add(f["family"])
+        if req_set.issubset(f_tags):
+            matched.append(f)
+    return matched
+
+
+def search_vault(query="", category="", inv_id="", tags=None, limit=150):
     init_db()
     q = (query or "").strip()
     cat = (category or "").strip().lower()
+    req_tags = taxonomy.parse_tags_field(tags) if tags else []
+    fetch_limit = min(800, limit * 4) if req_tags else limit
+
     with _DB_LOCK:
         conn = _connect()
         try:
@@ -1096,7 +1173,7 @@ def search_vault(query="", category="", inv_id="", limit=150):
                     try:
                         fts_rows = conn.execute(
                             "SELECT ref_type, ref_id FROM vault_fts WHERE vault_fts MATCH ? LIMIT ?",
-                            (safe_q, limit),
+                            (safe_q, fetch_limit),
                         ).fetchall()
                     except sqlite3.OperationalError:
                         fts_rows = None
@@ -1117,7 +1194,7 @@ def search_vault(query="", category="", inv_id="", limit=150):
                             sql += " AND inv_id = ?"
                             params.append(inv_id)
                         sql += " ORDER BY created_at DESC LIMIT ?"
-                        params.append(limit)
+                        params.append(fetch_limit)
                         findings = [dict(r) for r in conn.execute(sql, params).fetchall()]
 
                     archives = []
@@ -1132,12 +1209,14 @@ def search_vault(query="", category="", inv_id="", limit=150):
                         a_params.append(limit)
                         archives = [dict(r) for r in conn.execute(a_sql, a_params).fetchall()]
 
+                    if req_tags:
+                        findings = _filter_findings_by_tags(findings, req_tags)[:limit]
                     return {"findings": findings, "archives": archives}
 
                 # Fallback résilient LIKE si la syntaxe FTS5 échoue sur des caractères spéciaux
                 like_q = f"%{q}%"
-                sql = "SELECT * FROM findings WHERE source != 'target_root' AND (title LIKE ? OR value LIKE ? OR url LIKE ? OR snippet LIKE ?)"
-                params = [like_q, like_q, like_q, like_q]
+                sql = "SELECT * FROM findings WHERE source != 'target_root' AND (title LIKE ? OR value LIKE ? OR url LIKE ? OR snippet LIKE ? OR tags LIKE ?)"
+                params = [like_q, like_q, like_q, like_q, like_q]
                 if cat and cat != "all":
                     sql += " AND category = ?"
                     params.append(cat)
@@ -1145,7 +1224,7 @@ def search_vault(query="", category="", inv_id="", limit=150):
                     sql += " AND inv_id = ?"
                     params.append(inv_id)
                 sql += " ORDER BY created_at DESC LIMIT ?"
-                params.append(limit)
+                params.append(fetch_limit)
                 findings = [dict(r) for r in conn.execute(sql, params).fetchall()]
 
                 a_sql = "SELECT * FROM archives WHERE (title LIKE ? OR url LIKE ? OR text_excerpt LIKE ?)"
@@ -1156,6 +1235,8 @@ def search_vault(query="", category="", inv_id="", limit=150):
                 a_sql += " ORDER BY captured_at DESC LIMIT ?"
                 a_params.append(limit)
                 archives = [dict(r) for r in conn.execute(a_sql, a_params).fetchall()]
+                if req_tags:
+                    findings = _filter_findings_by_tags(findings, req_tags)[:limit]
                 return {"findings": findings, "archives": archives}
 
             sql = "SELECT * FROM findings WHERE source != 'target_root'"
@@ -1167,7 +1248,7 @@ def search_vault(query="", category="", inv_id="", limit=150):
                 sql += " AND inv_id = ?"
                 params.append(inv_id)
             sql += " ORDER BY created_at DESC LIMIT ?"
-            params.append(limit)
+            params.append(fetch_limit)
             findings = [dict(r) for r in conn.execute(sql, params).fetchall()]
 
             a_sql = "SELECT * FROM archives WHERE 1=1"
@@ -1179,9 +1260,256 @@ def search_vault(query="", category="", inv_id="", limit=150):
             a_params.append(limit)
             archives = [dict(r) for r in conn.execute(a_sql, a_params).fetchall()]
 
+            if req_tags:
+                findings = _filter_findings_by_tags(findings, req_tags)[:limit]
             return {"findings": findings, "archives": archives}
         finally:
             conn.close()
+
+
+# ==============================================================================
+# Arbre Récursif Multi-Paliers, Compteurs de Tags & Reclassification
+# ==============================================================================
+def _resolve_investigation_target(conn, inv_id):
+    if not inv_id:
+        return ""
+    row = conn.execute(
+        "SELECT target FROM findings WHERE inv_id = ? AND source = 'target_root' ORDER BY created_at ASC LIMIT 1",
+        (inv_id,),
+    ).fetchone()
+    if row and row["target"]:
+        return row["target"]
+    row2 = conn.execute(
+        "SELECT target FROM findings WHERE inv_id = ? AND target != '' ORDER BY created_at ASC LIMIT 1",
+        (inv_id,),
+    ).fetchone()
+    return row2["target"] if row2 else ""
+
+
+def get_vault_tree(inv_id="", query="", tags=None, family="", min_split=6, max_depth=7):
+    """
+    Construit (ou renvoie depuis le cache LRU) l'arbre récursif multi-paliers
+    pour un dossier (`inv_id`) ou pour l'ensemble du coffre.
+    """
+    init_db()
+    q = (query or "").strip()
+    fam = (family or "").strip()
+    req_tags = tuple(taxonomy.parse_tags_field(tags)) if tags else ()
+    min_split = max(2, min(50, int(min_split or 6)))
+    max_depth = max(3, min(10, int(max_depth or 7)))
+
+    cache_key = (inv_id or "", q, req_tags, fam, min_split, max_depth)
+    cached = tree_engine.get_cached_tree(cache_key)
+    if cached is not None:
+        return cached
+
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            target = _resolve_investigation_target(conn, inv_id)
+
+            # Si filtre plein-texte FTS5 fourni, récupérer d'abord les IDs correspondants
+            allowed_ids = None
+            if q:
+                tokens = [re.sub(r'["*]+', "", tok).strip() for tok in q.split() if tok.strip()]
+                tokens = [t for t in tokens if t]
+                if tokens:
+                    safe_q = " ".join(f'"{t}"*' for t in tokens)
+                    try:
+                        fts_rows = conn.execute(
+                            "SELECT ref_id FROM vault_fts WHERE ref_type = 'finding' AND vault_fts MATCH ? LIMIT 1000",
+                            (safe_q,),
+                        ).fetchall()
+                        allowed_ids = [r["ref_id"] for r in fts_rows]
+                    except sqlite3.OperationalError:
+                        allowed_ids = None
+                if allowed_ids is None:
+                    like_q = f"%{q}%"
+                    sql_l = "SELECT id FROM findings WHERE source != 'target_root' AND (title LIKE ? OR value LIKE ? OR url LIKE ? OR snippet LIKE ? OR tags LIKE ?)"
+                    params_l = [like_q, like_q, like_q, like_q, like_q]
+                    if inv_id:
+                        sql_l += " AND inv_id = ?"
+                        params_l.append(inv_id)
+                    allowed_ids = [r["id"] for r in conn.execute(sql_l, params_l).fetchall()]
+
+            if allowed_ids is not None:
+                if not allowed_ids:
+                    findings = []
+                else:
+                    placeholders = ",".join("?" for _ in allowed_ids)
+                    sql = f"SELECT * FROM findings WHERE source != 'target_root' AND id IN ({placeholders})"
+                    params = list(allowed_ids)
+                    if inv_id:
+                        sql += " AND inv_id = ?"
+                        params.append(inv_id)
+                    sql += " LIMIT 1000"
+                    findings = [dict(r) for r in conn.execute(sql, params).fetchall()]
+            elif inv_id:
+                findings = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM findings WHERE inv_id = ? AND source != 'target_root' LIMIT 1000",
+                        (inv_id,),
+                    ).fetchall()
+                ]
+            else:
+                findings = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM findings WHERE source != 'target_root' ORDER BY created_at DESC LIMIT 1000"
+                    ).fetchall()
+                ]
+
+            if inv_id:
+                relations = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM relations WHERE inv_id = ? LIMIT 3000",
+                        (inv_id,),
+                    ).fetchall()
+                ]
+            else:
+                relations = [
+                    dict(r) for r in conn.execute("SELECT * FROM relations LIMIT 3000").fetchall()
+                ]
+        finally:
+            conn.close()
+
+    built = tree_engine.build_recursive_tree(
+        findings=findings,
+        relations=relations,
+        target=target,
+        min_split_size=min_split,
+        max_depth=max_depth,
+        filter_tags=req_tags,
+        filter_family=fam,
+    )
+    result = {
+        "ok": True,
+        "inv_id": inv_id,
+        "target": target,
+        "stats": built["stats"],
+        "tree": built["tree"],
+        "labels": {
+            "families": taxonomy.FAMILY_LABELS,
+            "domains": taxonomy.DOMAIN_LABELS,
+            "types": taxonomy.TYPE_LABELS,
+        },
+    }
+    tree_engine.put_cached_tree(cache_key, result)
+    return result
+
+
+def get_vault_tags(inv_id="", family=""):
+    """
+    Retourne les compteurs de tags par axe (`by_type`, `by_domain`, `by_family`, `by_qual`, `by_src`)
+    pour alimenter la barre de filtrage bi-axiale en temps réel.
+    """
+    tree_res = get_vault_tree(inv_id=inv_id, family=family)
+    # Si family filtré, calculer aussi by_family sans filtre pour garder les compteurs de famille
+    stats = tree_res.get("stats") or {}
+    by_type = dict(sorted((stats.get("by_type") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
+    by_domain = dict(sorted((stats.get("by_domain") or {}).items(), key=lambda kv: (-kv[1], kv[0])))
+    by_family = dict(stats.get("by_family") or {})
+
+    if family:
+        all_stats = (get_vault_tree(inv_id=inv_id).get("stats") or {})
+        by_family = dict(all_stats.get("by_family") or {})
+
+    return {
+        "ok": True,
+        "inv_id": inv_id,
+        "total": stats.get("total_findings", 0),
+        "by_type": by_type,
+        "by_domain": by_domain,
+        "by_family": by_family,
+        "labels": {
+            "families": taxonomy.FAMILY_LABELS,
+            "domains": taxonomy.DOMAIN_LABELS,
+            "types": taxonomy.TYPE_LABELS,
+        },
+    }
+
+
+def reclassify_investigation(inv_id=""):
+    """
+    Recalcule à la volée les tags multi-axes, scores d'ancrage/graphe, familles P0 et clusters P1
+    sur un dossier existant (ou tout le coffre si inv_id vide) et met à jour SQLite + FTS5.
+    """
+    init_db()
+    updated = 0
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if inv_id:
+                inv_ids = [inv_id]
+            else:
+                inv_ids = [
+                    r["inv_id"] for r in conn.execute(
+                        "SELECT DISTINCT inv_id FROM findings WHERE source != 'target_root' AND inv_id IS NOT NULL"
+                    ).fetchall()
+                ]
+
+            for iid in inv_ids:
+                target = _resolve_investigation_target(conn, iid)
+                findings = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM findings WHERE inv_id = ? AND source != 'target_root'",
+                        (iid,),
+                    ).fetchall()
+                ]
+                relations = [
+                    dict(r) for r in conn.execute(
+                        "SELECT * FROM relations WHERE inv_id = ?",
+                        (iid,),
+                    ).fetchall()
+                ]
+                if not findings:
+                    continue
+
+                built = tree_engine.build_recursive_tree(
+                    findings=findings,
+                    relations=relations,
+                    target=target,
+                )
+                for item in built["enriched"]:
+                    tags_ser = taxonomy.serialize_tags(item["tags_list"])
+                    conn.execute(
+                        """
+                        UPDATE findings
+                        SET category = ?, tags = ?, family = ?, cluster_id = ?,
+                            data_type = ?, data_domain = ?, anchor_score = ?, confidence = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            item["category"],
+                            tags_ser,
+                            item["family"],
+                            item.get("cluster_id", ""),
+                            item["data_type"],
+                            item["data_domain"],
+                            item["anchor_score"],
+                            item["confidence"],
+                            item["id"],
+                        ),
+                    )
+                    conn.execute("DELETE FROM vault_fts WHERE ref_type = 'finding' AND ref_id = ?", (item["id"],))
+                    fts_tokens = " ".join(item["tags_list"] + [item["family"]])
+                    fts_content = " ".join([
+                        str(item.get("value") or ""),
+                        str(item.get("url") or ""),
+                        str(item.get("snippet") or ""),
+                        fts_tokens,
+                        str(item.get("engine") or ""),
+                    ])
+                    conn.execute(
+                        "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
+                        ("finding", item["id"], item.get("target") or target, item["category"], item.get("title") or item.get("value") or "", fts_content),
+                    )
+                    updated += 1
+            conn.commit()
+        finally:
+            conn.close()
+
+    tree_engine.invalidate_tree_cache()
+    return {"ok": True, "inv_id": inv_id, "reclassified": updated}
 
 
 def get_archive_content(arch_id, mode="text"):

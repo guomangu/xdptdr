@@ -1,0 +1,1077 @@
+#!/usr/bin/env python3
+"""
+Moteur de Taxonomie Multi-Axes & Scoring d'Ancrage OSINT.
+100 % bibliothèque standard Python 3.11 (zéro dépendance pip, exécution déterministe).
+
+Axes normalisés :
+  - Axe 1 (`type:*`)   : nature technique intrinsèque de l'artefact
+  - Axe 2 (`domain:*`) : sphère fonctionnelle / sémantique
+  - Axe 3 (`qual:*`, `src:*`) : qualification du lien et provenance
+"""
+
+import re
+import unicodedata
+import urllib.parse
+from pathlib import Path
+
+# ==============================================================================
+# Référentiels de labels & groupes (utilisés par l'API, les exports et l'UI)
+# ==============================================================================
+FAMILY_LABELS = {
+    "family:direct": "🎯 Cible directe",
+    "family:ecosystem": "🔗 Écosystème lié & Pivots validés",
+    "family:homonym": "👥 Homonymes & Collisions sémantiques",
+    "family:noise": "🌫️ Bruit lexical & Annuaires génériques",
+}
+
+FAMILY_ORDER = (
+    "family:direct",
+    "family:ecosystem",
+    "family:homonym",
+    "family:noise",
+)
+
+DOMAIN_LABELS = {
+    "domain:web_presence": "🌐 Présence Web",
+    "domain:social_network": "💬 Réseaux Sociaux",
+    "domain:code_devops": "💻 Code & DevOps",
+    "domain:network_infra": "🖥️ Infra & DNS",
+    "domain:documentary_meta": "📄 Documents & Métadonnées",
+    "domain:security_exposure": "⚠️ Sécurité & Fuites",
+    "domain:corporate_legal": "⚖️ Juridique & WHOIS",
+    "domain:identity_civil": "👤 Identité & Biographie",
+}
+
+TYPE_LABELS = {
+    # Identité & Personne
+    "type:person_name": "Nom de personne",
+    "type:username": "Pseudonyme",
+    "type:social_profile": "Profil social",
+    "type:avatar": "Avatar",
+    "type:bio_text": "Biographie",
+    # Contact & Messagerie
+    "type:email": "E-mail",
+    "type:phone": "Téléphone",
+    "type:pgp_key": "Clé PGP",
+    "type:postal_address": "Adresse postale",
+    # Réseau & Infrastructure
+    "type:domain": "Domaine",
+    "type:subdomain": "Sous-domaine",
+    "type:ip_v4": "IPv4",
+    "type:ip_v6": "IPv6",
+    "type:asn": "ASN / BGP",
+    "type:dns_record": "Enregistrement DNS",
+    "type:open_port": "Port ouvert",
+    # Web & Applicatif
+    "type:web_page": "Page web",
+    "type:tls_cert": "Certificat TLS",
+    "type:http_header": "En-tête HTTP",
+    "type:tech_stack": "Stack technique",
+    "type:analytics_id": "ID Analytics",
+    "type:api_endpoint": "Endpoint API",
+    # Documents & Médias
+    "type:document_pdf": "Document PDF",
+    "type:document_office": "Document Office",
+    "type:spreadsheet": "Tableur",
+    "type:image_exif": "Image / EXIF",
+    "type:archive_file": "Archive fichier",
+    "type:source_code": "Code source",
+    # Risques & Expositions
+    "type:credential_leak": "Fuite d'identifiants",
+    "type:paste": "Paste / Dump",
+    "type:vulnerability": "Vulnérabilité / CVE",
+    "type:secret_token": "Jeton / Secret",
+}
+
+# Suffixes publics multi-niveaux courants pour l'extraction du domaine enregistrable
+_MULTI_PART_TLDS = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp",
+    "com.br", "org.br", "gov.br", "net.br",
+    "co.nz", "org.nz", "govt.nz",
+    "co.za", "org.za", "gov.za",
+    "com.mx", "org.mx", "gob.mx",
+    "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.tw", "org.tw", "gov.tw",
+    "com.hk", "org.hk", "gov.hk",
+    "com.sg", "org.sg", "gov.sg",
+    "co.in", "org.in", "gov.in", "net.in",
+    "co.kr", "or.kr", "go.kr",
+    "gouv.fr", "asso.fr", "tm.fr", "nom.fr",
+    "com.es", "org.es", "gob.es",
+    "co.il", "org.il", "gov.il",
+    "com.tr", "org.tr", "gov.tr",
+    "com.ar", "org.ar", "gob.ar",
+    "com.pl", "net.pl", "org.pl",
+    "co.id", "or.id", "go.id",
+    "eu.org", "github.io", "gitlab.io", "pages.dev", "vercel.app", "netlify.app",
+}
+
+SOCIAL_HOSTS = (
+    "linkedin.com", "x.com", "twitter.com", "reddit.com", "instagram.com",
+    "facebook.com", "tiktok.com", "youtube.com", "t.me", "telegram.me",
+    "mastodon.", "medium.com", "keybase.io", "pinterest.", "twitch.tv",
+    "discord.com", "discord.gg", "bsky.app", "threads.net", "quora.com",
+    "vk.com", "snapchat.com", "tumblr.com", "flickr.com", "vimeo.com",
+)
+
+CODE_DEVOPS_HOSTS = (
+    "github.com", "gitlab.com", "bitbucket.org", "npmjs.com", "pypi.org",
+    "hub.docker.com", "docker.com", "stackoverflow.com", "stackexchange.com",
+    "crates.io", "rubygems.org", "packagist.org", "sourceforge.net",
+    "codeberg.org", "gist.github.com", "codepen.io", "replit.com",
+)
+
+PASTE_HOSTS = (
+    "pastebin.com", "paste.ee", "ghostbin.", "hastebin.", "dpaste.",
+    "rentry.co", "justpaste.it", "controlc.com", "privatebin.",
+)
+
+LEGAL_CORPORATE_HOSTS = (
+    "societe.com", "pappers.fr", "infogreffe.fr", "verif.com", "opencorporates.com",
+    "crunchbase.com", "annuaire-entreprises.data.gouv.fr", "whois.", "rdap.",
+    "insee.fr", "bodacc.fr", "companieshouse.gov.uk", "sec.gov",
+)
+
+DIRECTORY_NOISE_HOSTS = (
+    "pagesjaunes.fr", "pagesblanches.fr", "118712.fr", "copainsdavant.",
+    "whitepages.com", "spokeo.com", "beenverified.com", "yellowpages.",
+)
+
+LEGAL_URL_MARKERS = (
+    "/mentions-legales", "/mentions_legales", "/legal", "/cgu", "/cgv",
+    "/privacy", "/confidentialite", "/imprint", "/impressum", "/whois", "/rdap",
+)
+
+LEAK_KEYWORDS = (
+    "pastebin.com", "paste.ee", "ghostbin", "hastebin", "leak", "breach",
+    "dump", "combo", "credential", "password", "exposed", "cve-", "exploit",
+    "vuln", "index of /", "combolist", "stealer", "ransomware",
+)
+
+SECRET_RE = re.compile(
+    r"(?:ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|"
+    r"AIza[0-9A-Za-z\-_]{30,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"
+)
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
+IPV6_RE = re.compile(r"^[0-9a-fA-F:]{2,39}$")
+PHONE_RE = re.compile(r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?){2,4}\d{2,4}")
+ASN_RE = re.compile(r"\bAS\d{2,7}\b", re.IGNORECASE)
+CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+ANALYTICS_RE = re.compile(r"\b(?:UA-\d{4,10}-\d{1,4}|G-[A-Z0-9]{6,12}|GTM-[A-Z0-9]{5,10})\b")
+DOMAIN_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]+)+$")
+
+PDF_EXTS = (".pdf",)
+OFFICE_EXTS = (".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".odp")
+SPREADSHEET_EXTS = (".xls", ".xlsx", ".csv", ".ods", ".tsv")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".tiff", ".bmp", ".heic")
+ARCHIVE_EXTS = (".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".bz2", ".xz")
+CODE_EXTS = (".py", ".js", ".ts", ".go", ".rs", ".java", ".c", ".cpp", ".sh", ".sql", ".json", ".xml", ".yaml", ".yml", ".env", ".ini", ".conf")
+
+# Lexiques déterministes pour l'analyse automatique de requêtes composées multi-termes
+# (ex: "guillaume anguenot 1998 developpeur web colmar")
+MULTIWORD_ROLES = (
+    "developpeur web", "developpeur fullstack", "developpeur full stack", "developpeur frontend",
+    "developpeur front end", "developpeur backend", "developpeur back end", "developpeur mobile",
+    "developpeur logiciel", "developpeur python", "developpeur java", "developpeur php",
+    "web developer", "software engineer", "full stack developer", "frontend developer",
+    "backend developer", "data scientist", "data analyst", "data engineer", "product manager",
+    "project manager", "chef de projet", "directeur technique", "directeur general",
+    "assistant comptable", "expert comptable", "community manager", "business developer",
+    "charge de communication", "charge de projet", "ressources humaines", "system administrator",
+    "administrateur systeme", "administrateur reseau", "ingenieur logiciel", "ingenieur informatique",
+    "ingenieur devops", "ingenieur reseau", "ingenieur securite", "analyste cybersecurite",
+    "ux designer", "ui designer", "graphic designer", "motion designer", "web designer",
+)
+
+SINGLE_ROLES = {
+    "developpeur", "developer", "dev", "programmeur", "codeur", "integrateur", "webmaster",
+    "ingenieur", "engineer", "architecte", "devops", "sysadmin", "pentester", "cybersecurite",
+    "designer", "graphiste", "illustrateur", "photographe", "videaste", "realisateur", "musicien",
+    "artiste", "auteur", "ecrivain", "journaliste", "redacteur", "traducteur",
+    "consultant", "freelance", "independant", "entrepreneur", "fondateur", "cofondateur",
+    "directeur", "dirigeant", "gerant", "president", "manager", "cto", "ceo", "cfo", "cio", "coo",
+    "avocat", "juriste", "notaire", "huissier", "magistrat",
+    "medecin", "docteur", "chirurgien", "dentiste", "pharmacien", "infirmier", "kinesitherapeute",
+    "comptable", "auditeur", "banquier", "courtier", "assureur", "commercial", "vendeur",
+    "professeur", "enseignant", "formateur", "chercheur", "doctorant", "etudiant", "eleve", "stagiaire",
+    "technicien", "electricien", "plombier", "mecanicien", "artisan", "commercant", "agriculteur",
+    "recruteur", "coach", "analyste", "administrateur", "responsable", "coordinateur", "assistant",
+}
+
+KNOWN_LOCATIONS = {
+    # Villes & régions francophones courantes
+    "paris", "lyon", "marseille", "toulouse", "nice", "nantes", "strasbourg", "montpellier",
+    "bordeaux", "lille", "rennes", "reims", "toulon", "grenoble", "dijon", "angers", "nimes",
+    "clermont", "tours", "amiens", "limoges", "annecy", "perpignan", "besancon", "metz", "orleans",
+    "rouen", "mulhouse", "caen", "nancy", "avignon", "poitiers", "versailles", "colmar", "pau",
+    "bayonne", "biarritz", "brest", "lorient", "vannes", "quimper", "troyes", "valence", "chambery",
+    "calais", "dunkerque", "ajaccio", "bastia", "selestat", "haguenau", "guebwiller", "belfort",
+    "epinal", "chalon", "macon", "aix", "cannes", "antibes", "monaco",
+    "alsace", "lorraine", "bretagne", "normandie", "occitanie", "aquitaine", "auvergne", "savoie",
+    "provence", "corse", "bourgogne", "champagne", "picardie", "vendee", "vosges", "jura",
+    # Pays & capitales internationales
+    "france", "suisse", "belgique", "luxembourg", "canada", "quebec", "montreal", "ottawa",
+    "geneve", "lausanne", "zurich", "bale", "berne", "bruxelles", "liege", "namur", "anvers",
+    "londres", "london", "berlin", "munich", "hambourg", "francfort", "madrid", "barcelone",
+    "rome", "milan", "turin", "amsterdam", "rotterdam", "lisbonne", "dublin", "vienne", "prague",
+    "varsovie", "stockholm", "oslo", "copenhague", "helsinki", "athenes", "tokyo", "seoul",
+    "singapour", "sydney", "melbourne", "dubai", "maroc", "casablanca", "rabat", "tunis", "alger",
+    "dakar", "abidjan", "allemagne", "espagne", "italie", "portugal", "angleterre", "usa",
+}
+
+YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+POSTAL_RE = re.compile(r"\b(\d{5})\b")
+HANDLE_RE = re.compile(r"(?:^|\s)(@[a-zA-Z0-9._-]{2,35})(?=$|\s)")
+
+
+# ==============================================================================
+# Normalisation Unicode, URL & Cible
+# ==============================================================================
+def normalize_text(text):
+    """Translittération NFD -> ASCII sans accents, minuscules, espaces normalisés (chemin rapide ASCII)."""
+    if not text:
+        return ""
+    s = str(text)
+    if not s.isascii():
+        s = unicodedata.normalize("NFD", s)
+        s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.lower()
+    if "  " in s or "\n" in s or "\t" in s:
+        s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
+
+def extract_host(url_or_host):
+    """Extrait l'hôte normalisé (minuscules, sans port ni www. optionnel) d'une URL ou d'un domaine."""
+    raw = (url_or_host or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        host = urllib.parse.urlparse(raw).hostname or ""
+    elif "/" in raw:
+        host = urllib.parse.urlparse("https://" + raw).hostname or ""
+    else:
+        host = raw.split(":")[0]
+    return host.lower().strip(".")
+
+
+def extract_registrable_domain(host_or_url):
+    """Extrait le domaine racine enregistrable (eTLD+1 approximé stdlib)."""
+    host = extract_host(host_or_url)
+    if not host or IPV4_RE.match(host) or ":" in host:
+        return host
+    parts = [p for p in host.split(".") if p]
+    if len(parts) <= 2:
+        return host
+    last2 = ".".join(parts[-2:])
+    if last2 in _MULTI_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return last2
+
+
+def extract_domain_radical(domain):
+    """Retourne le radical principal d'un domaine (ex: 'exemple.fr' -> 'exemple')."""
+    reg = extract_registrable_domain(domain)
+    if not reg or "." not in reg:
+        return reg
+    return reg.split(".")[0]
+
+
+def parse_target_spec(target):
+    """
+    Analyse automatiquement tous les termes d'une cible simple ou composée
+    (ex: "guillaume anguenot 1998 developpeur web colmar", "jean@acme.fr paris", "exemple.fr").
+    Extrait :
+      - l'identité noyau (`core_entity`, `sf_target`)
+      - les entités techniques (`emails`, `domains`, `ips`, `usernames`)
+      - les qualificateurs structurés (`years`, `postal_codes`, `roles`, `locations`, `context_keywords`)
+      - la liste pondérée `qualifiers` pour le scoring probabiliste & la génération de dorks ciblés.
+    """
+    raw = (target or "").strip()
+    unquoted = raw.strip('"\' ')
+    norm = normalize_text(unquoted)
+
+    # 1. Extraction des entités techniques intégrées dans la chaîne
+    emails = sorted({m.lower() for m in EMAIL_RE.findall(unquoted)})
+    ips = sorted({m for m in re.findall(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", unquoted)})
+    handles = sorted({h.lstrip("@").lower() for h in HANDLE_RE.findall(" " + unquoted + " ")})
+    domains = []
+    for tok in re.split(r"\s+", unquoted):
+        t_clean = tok.strip('"\',;()[]')
+        if "@" in t_clean or IPV4_RE.fullmatch(t_clean):
+            continue
+        if DOMAIN_RE.fullmatch(t_clean) and "." in t_clean and not t_clean.startswith("@"):
+            domains.append(t_clean.lower())
+    domains = sorted(set(domains))
+
+    # Retirer les entités techniques déjà capturées pour analyser le texte résiduel
+    residual = unquoted
+    for em in emails:
+        residual = re.sub(re.escape(em), " ", residual, flags=re.IGNORECASE)
+    for ip in ips:
+        residual = re.sub(re.escape(ip), " ", residual)
+    for h in handles:
+        residual = re.sub(r"@" + re.escape(h), " ", residual, flags=re.IGNORECASE)
+    for d in domains:
+        residual = re.sub(re.escape(d), " ", residual, flags=re.IGNORECASE)
+
+    res_norm = normalize_text(residual)
+
+    # 2. Extraction des qualificateurs temporels & codes postaux
+    years = sorted(set(YEAR_RE.findall(res_norm)))
+    for y in years:
+        res_norm = re.sub(r"\b" + re.escape(y) + r"\b", " ", res_norm)
+
+    postal_codes = sorted(set(POSTAL_RE.findall(res_norm)))
+    for pc in postal_codes:
+        res_norm = re.sub(r"\b" + re.escape(pc) + r"\b", " ", res_norm)
+
+    # 3. Extraction des métiers / rôles (expressions multi-mots d'abord, puis mots simples)
+    roles = []
+    for phrase in sorted(MULTIWORD_ROLES, key=len, reverse=True):
+        if re.search(r"\b" + re.escape(phrase) + r"\b", res_norm):
+            roles.append(phrase)
+            res_norm = re.sub(r"\b" + re.escape(phrase) + r"\b", " ", res_norm)
+
+    res_tokens = [t for t in re.split(r"[^a-z0-9]+", res_norm) if len(t) >= 2]
+    remaining_tokens = []
+    locations = []
+    for tok in res_tokens:
+        if tok in SINGLE_ROLES:
+            if tok not in roles:
+                roles.append(tok)
+        elif tok in KNOWN_LOCATIONS:
+            if tok not in locations:
+                locations.append(tok)
+        else:
+            remaining_tokens.append(tok)
+
+    # 4. Détermination du type principal (`kind`) et de l'identité noyau (`core_entity`)
+    kind = "keyword"
+    reg_domain = ""
+    radical = ""
+    email_domain = ""
+    core_entity = unquoted
+    context_keywords = []
+
+    if EMAIL_RE.fullmatch(unquoted):
+        kind = "email"
+        email_domain = unquoted.split("@", 1)[1].lower()
+        reg_domain = extract_registrable_domain(email_domain)
+        radical = extract_domain_radical(reg_domain)
+        core_entity = unquoted.lower()
+    elif IPV4_RE.fullmatch(unquoted):
+        kind = "ip"
+        core_entity = unquoted
+    elif " " not in unquoted and DOMAIN_RE.fullmatch(unquoted) and not unquoted.startswith("@"):
+        kind = "domain"
+        reg_domain = extract_registrable_domain(unquoted)
+        radical = extract_domain_radical(reg_domain)
+        core_entity = unquoted.lower()
+    elif " " not in unquoted and re.fullmatch(r"@?[a-zA-Z0-9._-]{3,40}", unquoted):
+        kind = "username"
+        norm = norm.lstrip("@")
+        unquoted = unquoted.lstrip("@")
+        core_entity = unquoted
+    else:
+        # Cible composée ou multi-termes
+        if len(remaining_tokens) >= 2:
+            kind = "person"
+            core_entity = " ".join(remaining_tokens[:2])
+            context_keywords = remaining_tokens[2:]
+        elif emails:
+            kind = "email"
+            core_entity = emails[0]
+            email_domain = core_entity.split("@", 1)[1]
+            reg_domain = extract_registrable_domain(email_domain)
+            radical = extract_domain_radical(reg_domain)
+            context_keywords = remaining_tokens
+        elif domains:
+            kind = "domain"
+            core_entity = domains[0]
+            reg_domain = extract_registrable_domain(core_entity)
+            radical = extract_domain_radical(reg_domain)
+            context_keywords = remaining_tokens
+        elif ips:
+            kind = "ip"
+            core_entity = ips[0]
+            context_keywords = remaining_tokens
+        elif handles:
+            kind = "username"
+            core_entity = handles[0]
+            context_keywords = remaining_tokens
+        elif len(remaining_tokens) == 1:
+            core_entity = remaining_tokens[0]
+            kind = "username" if (years or roles or locations) else "keyword"
+        else:
+            kind = "keyword"
+            core_entity = unquoted
+
+    # 5. Construction de la liste structurée des qualificateurs pondérés
+    qualifiers = []
+    seen_q = set()
+
+    def _add_qual(qtype, val, weight):
+        v_norm = normalize_text(val)
+        if not v_norm or v_norm == normalize_text(core_entity) or v_norm in seen_q:
+            return
+        seen_q.add(v_norm)
+        qualifiers.append({"type": qtype, "value": val, "norm": v_norm, "weight": weight})
+
+    for em in emails:
+        _add_qual("email", em, 1.0)
+    for d in domains:
+        _add_qual("domain", d, 1.0)
+    for ip in ips:
+        _add_qual("ip", ip, 1.0)
+    for h in handles:
+        _add_qual("username", h, 0.95)
+    for loc in locations:
+        _add_qual("location", loc, 0.90)
+    for role in roles:
+        _add_qual("role", role, 0.85)
+    for y in years:
+        _add_qual("year", y, 0.80)
+    for pc in postal_codes:
+        _add_qual("postal_code", pc, 0.80)
+    for kw in context_keywords:
+        _add_qual("keyword", kw, 0.70)
+
+    tokens = [t for t in re.split(r"[^a-z0-9]+", norm) if len(t) >= 2]
+    core_norm = normalize_text(core_entity)
+    core_tokens = [t for t in re.split(r"[^a-z0-9]+", core_norm) if len(t) >= 2]
+
+    core_slugs = set()
+    if core_tokens:
+        core_slugs = {
+            s for s in (
+                "-".join(core_tokens),
+                "_".join(core_tokens),
+                ".".join(core_tokens),
+                "".join(core_tokens),
+                core_norm,
+            )
+            if len(s) >= 3
+        }
+
+    all_slugs = set(core_slugs)
+    if tokens:
+        all_slugs.update({
+            s for s in ("-".join(tokens), "_".join(tokens), ".".join(tokens), "".join(tokens), norm)
+            if len(s) >= 3
+        })
+
+    # Cible optimale pour SpiderFoot (entité noyau propre sans les mots-clés de contexte)
+    sf_target = core_entity
+    if kind == "person" and " " in core_entity:
+        sf_target = f'"{core_entity}"'
+
+    return {
+        "raw": raw,
+        "clean": unquoted,
+        "norm": norm,
+        "kind": kind,
+        "core_entity": core_entity,
+        "core_norm": core_norm,
+        "core_phrase": core_norm if (kind == "person" and len(core_tokens) >= 2) else "",
+        "core_tokens": core_tokens,
+        "core_slugs": sorted(core_slugs),
+        "sf_target": sf_target,
+        "registrable_domain": reg_domain,
+        "radical": radical,
+        "email_domain": email_domain,
+        "tokens": tokens,
+        "slugs": sorted(all_slugs),
+        "emails": emails,
+        "domains": domains,
+        "ips": ips,
+        "usernames": handles,
+        "years": years,
+        "postal_codes": postal_codes,
+        "roles": roles,
+        "locations": locations,
+        "context_keywords": context_keywords,
+        "context_tokens": [q["norm"] for q in qualifiers],
+        "qualifiers": qualifiers,
+    }
+
+
+def normalize_source_tag(source):
+    """Mappe un champ `source` vers un tag normalisé `src:*`."""
+    s = (source or "searxng").strip().lower()
+    if "autopivot" in s:
+        return "src:autopivot"
+    if "spiderfoot" in s or s == "sf":
+        return "src:spiderfoot"
+    if "socmint" in s or "maigret" in s or "holehe" in s:
+        return "src:socmint"
+    if "webcheck" in s:
+        return "src:webcheck"
+    if "forensics" in s or "exif" in s:
+        return "src:forensics"
+    if "github" in s:
+        return "src:github"
+    return "src:searxng"
+
+
+def parse_tags_field(tags_raw):
+    """Accepte une chaîne CSV/espace ou un itérable et retourne une liste triée unique."""
+    if not tags_raw:
+        return []
+    if isinstance(tags_raw, (list, tuple, set)):
+        items = [str(t).strip() for t in tags_raw if str(t).strip()]
+    else:
+        # Supporte les séparateurs virgule et espace tout en conservant `namespace:val`
+        items = [t.strip() for t in re.split(r"[,\s]+", str(tags_raw)) if t.strip()]
+    return sorted(set(items))
+
+
+def serialize_tags(tags_iter):
+    """Sérialise les tags de manière compacte et compatible (CSV trié)."""
+    return ",".join(parse_tags_field(tags_iter))
+
+
+# ==============================================================================
+# Classification Bi-Axiale Déterministe (Axe 1 type:* & Axe 2 domain:*)
+# ==============================================================================
+def _detect_type_and_category(title, value, url, snippet, sf_type, source):
+    """Détermine `(legacy_category, primary_type_tag, extra_type_tags)`."""
+    sf_u = (sf_type or "").upper()
+    url_l = (url or "").lower()
+    val_s = str(value or "").strip()
+    val_l = val_s.lower()
+    blob = f"{title} {value} {url} {snippet}".lower()
+    host = extract_host(url_l)
+    path = urllib.parse.urlparse(url_l).path if url_l else ""
+    extra = []
+
+    # 1. Règles prioritaires SpiderFoot
+    if sf_u:
+        if any(k in sf_u for k in ("LEAK", "BREACH", "PASSWORD", "COMPROMISED", "DARKNET")):
+            return "leak", "type:credential_leak", extra
+        if any(k in sf_u for k in ("VULN", "CVE", "EXPLOIT", "MALICIOUS", "BLACKLIST", "DEFACED")):
+            return "leak", "type:vulnerability", extra
+        if "PASTE" in sf_u:
+            return "leak", "type:paste", extra
+        if "PGP" in sf_u:
+            return "contact", "type:pgp_key", extra
+        if "EMAIL" in sf_u:
+            return "contact", "type:email", extra
+        if "PHONE" in sf_u:
+            return "contact", "type:phone", extra
+        if "PHYSICAL_ADDRESS" in sf_u or "GEOINFO" in sf_u:
+            return "contact", "type:postal_address", extra
+        if "HUMAN_NAME" in sf_u:
+            return "identity", "type:person_name", extra
+        if "USERNAME" in sf_u:
+            return "identity", "type:username", extra
+        if any(k in sf_u for k in ("SOCIAL", "ACCOUNT_EXTERNAL", "AFFILIATE_WEB")):
+            return "identity", "type:social_profile", extra
+        if "SSL" in sf_u or "CERT" in sf_u:
+            return "infra", "type:tls_cert", extra
+        if "TCP_PORT" in sf_u or "UDP_PORT" in sf_u or "PORT" in sf_u:
+            return "infra", "type:open_port", extra
+        if "BGP" in sf_u or "ASN" in sf_u or "NETBLOCK" in sf_u:
+            return "infra", "type:asn", extra
+        if "IPV6" in sf_u:
+            return "infra", "type:ip_v6", extra
+        if "IP_ADDRESS" in sf_u:
+            return "infra", "type:ip_v4", extra
+        if "DNS" in sf_u:
+            return "infra", "type:dns_record", extra
+        if "WEBSERVER" in sf_u or "HTTP_HEADER" in sf_u:
+            return "infra", "type:http_header", extra
+        if "INTERNET_NAME" in sf_u:
+            reg = extract_registrable_domain(val_l)
+            t_tag = "type:subdomain" if (val_l and reg and val_l != reg and "." in val_l) else "type:domain"
+            return "infra", t_tag, extra
+        if "DOMAIN" in sf_u:
+            return "infra", "type:domain", extra
+        if "PUBLIC_CODE_REPO" in sf_u:
+            return "document", "type:source_code", extra
+        if any(k in sf_u for k in ("INTERESTING_FILE", "LINKED_URL_INTERNAL")):
+            return "document", _doc_type_from_path(path, blob), extra
+
+    # 2. Sources spécialisées (Web-Check, SOCMINT, Forensics)
+    src_l = (source or "").lower()
+    if "webcheck" in src_l:
+        if "tls san" in blob or "certificat" in blob or "x.509" in blob:
+            return "infra", "type:tls_cert", ["type:subdomain"] if "." in val_l else []
+        if "analytics" in blob or ANALYTICS_RE.search(val_s):
+            return "infra", "type:analytics_id", extra
+        if "empreinte technique" in blob or "server=" in blob or "x-powered-by" in blob:
+            return "infra", "type:tech_stack", ["type:http_header"]
+        if "security.txt" in blob and EMAIL_RE.search(val_s):
+            return "contact", "type:email", extra
+    if "socmint" in src_l or "maigret" in src_l or "holehe" in src_l or "github-api" in src_l:
+        if "holehe" in src_l and EMAIL_RE.search(val_s):
+            return "identity", "type:social_profile", ["type:email"]
+        return "identity", "type:social_profile", ["type:username"]
+    if "forensics" in src_l:
+        if "gps" in blob:
+            return "infra", "type:image_exif", extra
+        if "auteur/créateur" in blob or "author" in blob:
+            return "identity", "type:person_name", extra
+        if EMAIL_RE.fullmatch(val_s):
+            return "contact", "type:email", extra
+        return "document", _doc_type_from_path(path, blob), extra
+
+    # 3. Détection par risques & expositions
+    if SECRET_RE.search(f"{title} {value} {snippet}"):
+        return "leak", "type:secret_token", extra
+    if any(h in host for h in PASTE_HOSTS):
+        return "leak", "type:paste", extra
+    if CVE_RE.search(blob):
+        return "leak", "type:vulnerability", extra
+    if any(k in blob for k in LEAK_KEYWORDS):
+        if any(k in blob for k in ("vuln", "exploit", "cve-", "index of /")):
+            return "leak", "type:vulnerability", extra
+        return "leak", "type:credential_leak", extra
+
+    # 4. Documents & Médias par extension / dork
+    doc_type = _doc_type_from_path(path, blob, strict=True)
+    if doc_type:
+        return "document", doc_type, extra
+
+    # 5. Contacts (E-mail, PGP, Téléphone)
+    if "pgp" in blob and ("key" in blob or "clé" in blob or "-----begin pgp" in blob):
+        return "contact", "type:pgp_key", extra
+    if EMAIL_RE.search(str(value or title)):
+        return "contact", "type:email", extra
+    if not url_l and PHONE_RE.fullmatch(val_s) and sum(c.isdigit() for c in val_s) >= 8:
+        return "contact", "type:phone", extra
+
+    # 6. Réseau & Infrastructure
+    if IPV4_RE.fullmatch(val_s):
+        return "infra", "type:ip_v4", extra
+    if ":" in val_s and IPV6_RE.fullmatch(val_s) and val_s.count(":") >= 2:
+        return "infra", "type:ip_v6", extra
+    if ASN_RE.search(val_s) and len(val_s) <= 40:
+        return "infra", "type:asn", extra
+    if ANALYTICS_RE.search(val_s):
+        return "infra", "type:analytics_id", extra
+    if "/api/" in path or path.startswith("/api") or host.startswith("api."):
+        return "web", "type:api_endpoint", extra
+
+    # 7. Identité & Social / Code
+    if any(h in host for h in SOCIAL_HOSTS):
+        return "identity", "type:social_profile", extra
+    if any(h in host for h in CODE_DEVOPS_HOSTS):
+        if any(seg in path for seg in ("/blob/", "/tree/", "/commit/", "/raw/")):
+            return "document", "type:source_code", extra
+        return "identity", "type:social_profile", ["type:username"]
+
+    # 8. Domaine nu sans URL
+    if not url_l and DOMAIN_RE.fullmatch(val_s):
+        reg = extract_registrable_domain(val_l)
+        return "infra", ("type:subdomain" if reg and val_l != reg else "type:domain"), extra
+
+    # 9. Défaut : page web
+    return "web", "type:web_page", extra
+
+
+def _doc_type_from_path(path, blob, strict=False):
+    p = (path or "").lower()
+    if any(p.endswith(e) for e in PDF_EXTS) or "filetype:pdf" in blob:
+        return "type:document_pdf"
+    if any(p.endswith(e) for e in OFFICE_EXTS) or any(f"filetype:{e[1:]}" in blob for e in (".doc", ".docx", ".ppt", ".pptx")):
+        return "type:document_office"
+    if any(p.endswith(e) for e in SPREADSHEET_EXTS) or any(f"filetype:{e[1:]}" in blob for e in (".xls", ".xlsx", ".csv")):
+        return "type:spreadsheet"
+    if any(p.endswith(e) for e in IMAGE_EXTS):
+        return "type:image_exif"
+    if any(p.endswith(e) for e in ARCHIVE_EXTS):
+        return "type:archive_file"
+    if any(p.endswith(e) for e in CODE_EXTS):
+        return "type:source_code"
+    if not strict:
+        return "type:document_pdf"
+    return None
+
+
+def _detect_domain_tag(primary_type, title, value, url, snippet, source, target_spec=None):
+    """Détermine le tag principal de l'Axe 2 (`domain:*`) et les tags `domain:*` secondaires."""
+    url_l = (url or "").lower()
+    host = extract_host(url_l)
+    path = urllib.parse.urlparse(url_l).path if url_l else ""
+    blob = f"{title} {value} {url} {snippet}".lower()
+    src_l = (source or "").lower()
+    secondary = []
+
+    # 1. Sécurité & Expositions
+    if primary_type in ("type:credential_leak", "type:paste", "type:vulnerability", "type:secret_token"):
+        return "domain:security_exposure", secondary
+    if "security.txt" in blob or "index of /" in blob:
+        return "domain:security_exposure", secondary
+
+    # 2. Code & DevOps
+    if primary_type in ("type:source_code", "type:api_endpoint") or any(h in host for h in CODE_DEVOPS_HOSTS):
+        return "domain:code_devops", secondary
+
+    # 3. Documents & Métadonnées
+    if primary_type in ("type:document_pdf", "type:document_office", "type:spreadsheet", "type:image_exif", "type:archive_file") or "forensics" in src_l:
+        if primary_type == "type:person_name":
+            return "domain:identity_civil", ["domain:documentary_meta"]
+        return "domain:documentary_meta", secondary
+
+    # 4. Juridique & WHOIS / Corporate
+    if (
+        any(h in host for h in LEGAL_CORPORATE_HOSTS)
+        or any(m in path for m in LEGAL_URL_MARKERS)
+        or any(k in blob for k in ("whois", "rdap", "siren", "siret", "mentions légales", "registre du commerce", "rcs "))
+    ):
+        return "domain:corporate_legal", secondary
+
+    # 5. Réseaux Sociaux
+    if primary_type == "type:social_profile" or any(h in host for h in SOCIAL_HOSTS) or "socmint" in src_l:
+        return "domain:social_network", secondary
+
+    # 6. Infrastructure Réseau & DNS
+    if primary_type in (
+        "type:domain", "type:subdomain", "type:ip_v4", "type:ip_v6",
+        "type:asn", "type:dns_record", "type:open_port", "type:tls_cert",
+        "type:http_header", "type:tech_stack", "type:analytics_id",
+    ):
+        return "domain:network_infra", secondary
+
+    # 7. Identité civile / Biographie
+    if primary_type in ("type:person_name", "type:username", "type:bio_text", "type:avatar"):
+        return "domain:identity_civil", secondary
+    if target_spec and target_spec.get("kind") == "person":
+        if any(k in blob for k in ("wikipedia", "biographie", "biography", "cv", "parcours", "directeur", "fondateur", "dirigeant")):
+            return "domain:identity_civil", secondary
+
+    # 8. Contact -> raccorder à corporate_legal ou web_presence / identity_civil
+    if primary_type in ("type:email", "type:phone", "type:pgp_key", "type:postal_address"):
+        if target_spec and target_spec.get("kind") == "person":
+            return "domain:identity_civil", secondary
+        return "domain:corporate_legal", secondary
+
+    # 9. Défaut : Présence Web
+    return "domain:web_presence", secondary
+
+
+# ==============================================================================
+# Score d'Ancrage Lexical et Structurel (Section 3.1)
+# ==============================================================================
+def _match_qualifiers(combined_norm, qualifiers):
+    """
+    Évalue quels qualificateurs structurés (année, métier, lieu, e-mail, mot-clé...)
+    corroborent un résultat donné. Retourne `(matched_values, weight_sum)`.
+    """
+    matched = []
+    weight_sum = 0.0
+    for q in qualifiers or ():
+        qn = q.get("norm", "")
+        if not qn:
+            continue
+        if qn in combined_norm:
+            matched.append(q["value"])
+            weight_sum += float(q.get("weight", 0.75))
+        elif " " in qn:
+            # Correspondance partielle sur un métier composé (ex: "developpeur" pour "developpeur web")
+            sub_toks = [t for t in qn.split() if len(t) >= 4]
+            if sub_toks and any(st in combined_norm for st in sub_toks):
+                matched.append(q["value"])
+                weight_sum += float(q.get("weight", 0.75)) * 0.6
+    return matched, round(weight_sum, 4)
+
+
+def compute_anchor_details(finding, target_spec):
+    """
+    Calcule S_anchor ∈ [0.05, 1.00], les tags `qual:*` associés et `matched_qualifiers`
+    pour classer les résultats du plus probablement pertinent au moins pertinent.
+    """
+    if not target_spec or not target_spec.get("norm"):
+        return {"score": 0.65, "qual_tags": [], "matched_qualifiers": [], "core_matched": False}
+
+    kind = target_spec["kind"]
+    t_norm = target_spec["norm"]
+    core_norm = target_spec.get("core_norm") or t_norm
+    t_reg = target_spec.get("registrable_domain", "")
+    t_rad = target_spec.get("radical", "")
+    t_tokens = target_spec.get("tokens") or []
+    core_tokens = target_spec.get("core_tokens") or t_tokens
+    t_slugs = target_spec.get("slugs") or []
+    core_slugs = target_spec.get("core_slugs") or t_slugs
+    qualifiers = target_spec.get("qualifiers") or []
+
+    url = str(finding.get("url") or "")
+    title = str(finding.get("title") or "")
+    value = str(finding.get("value") or "")
+    snippet = str(finding.get("snippet") or "")
+    source = str(finding.get("source") or "").lower()
+    sf_type = str(finding.get("sf_type") or "").upper()
+    data_type = str(finding.get("data_type") or "")
+
+    host = extract_host(url)
+    val_host = extract_host(value) if ("." in value and " " not in value and "@" not in value) else ""
+    url_norm = normalize_text(url)
+    title_norm = normalize_text(title)
+    value_norm = normalize_text(value)
+    snippet_norm = normalize_text(snippet)
+    combined = f"{title_norm} {snippet_norm} {url_norm} {value_norm}"
+
+    matched_quals, qual_weight = _match_qualifiers(combined, qualifiers)
+    qual = []
+
+    # 1. Cible de type Domaine (exemple.fr)
+    if kind == "domain":
+        target_host = extract_host(target_spec.get("core_entity") or target_spec["clean"])
+        if host and (host == target_host or host.endswith("." + target_host) or (t_reg and (host == t_reg or host.endswith("." + t_reg)))):
+            qual.append("qual:exact_anchor")
+            return {"score": 1.00, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+        if val_host and (val_host == target_host or val_host.endswith("." + target_host) or (t_reg and (val_host == t_reg or val_host.endswith("." + t_reg)))):
+            qual.append("qual:exact_anchor")
+            return {"score": 1.00, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+
+        is_tech_proof = (
+            "webcheck" in source
+            or "spiderfoot" in source
+            or data_type in ("type:tls_cert", "type:dns_record", "type:http_header", "type:tech_stack", "type:analytics_id")
+            or any(k in sf_type for k in ("SSL", "DNS", "DOMAIN", "INTERNET_NAME", "WHOIS"))
+        )
+        if is_tech_proof and (core_norm in value_norm or core_norm in title_norm or core_norm in snippet_norm or (t_reg and t_reg in snippet_norm)):
+            qual.append("qual:exact_anchor")
+            return {"score": 0.90, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+
+        if core_norm in title_norm or core_norm in snippet_norm or core_norm in value_norm or (t_reg and (t_reg in title_norm or t_reg in snippet_norm)):
+            qual.append("qual:phrase_match")
+            boost = min(0.22, qual_weight * 0.12)
+            return {"score": round(min(0.95, 0.65 + boost), 4), "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+
+        if t_rad and len(t_rad) >= 3:
+            if t_rad in url_norm or t_rad in title_norm or t_rad in snippet_norm:
+                qual.append("qual:partial_match")
+                return {"score": 0.25, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": False}
+
+        return {"score": 0.15, "qual_tags": ["qual:partial_match"], "matched_qualifiers": matched_quals, "core_matched": False}
+
+    # 2. Cible de type E-mail ou Adresse IP
+    if kind in ("email", "ip"):
+        if core_norm in value_norm or core_norm in title_norm or core_norm in snippet_norm or core_norm in url_norm:
+            qual.append("qual:exact_anchor")
+            return {"score": 1.00, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+        if kind == "email":
+            em_dom = target_spec.get("email_domain", "")
+            if em_dom and (host == em_dom or host.endswith("." + em_dom) or em_dom in title_norm):
+                qual.append("qual:phrase_match")
+                return {"score": 0.65, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": False}
+            local_part = core_norm.split("@", 1)[0]
+            if len(local_part) >= 4 and (local_part in title_norm or local_part in url_norm):
+                qual.append("qual:partial_match")
+                return {"score": 0.40, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": False}
+        return {"score": 0.15, "qual_tags": ["qual:partial_match"], "matched_qualifiers": matched_quals, "core_matched": False}
+
+    # 3. Cible de type Personne ou Pseudonyme (simple ou composée multi-termes)
+    if kind in ("person", "username"):
+        url_path_norm = normalize_text(urllib.parse.urlparse(url).path) if url else ""
+        is_profile_host = any(h in host for h in SOCIAL_HOSTS) or any(h in host for h in CODE_DEVOPS_HOSTS) or "socmint" in source
+
+        # Correspondance sur l'identité noyau (ex: "guillaume anguenot")
+        core_in_slug = is_profile_host and any(sl in url_path_norm or sl in value_norm for sl in core_slugs)
+        core_in_title = core_norm in title_norm or any(sl in title_norm for sl in core_slugs if len(sl) >= 4)
+        core_in_snippet = core_norm in snippet_norm or core_norm in url_norm or any(sl in snippet_norm for sl in core_slugs if len(sl) >= 5)
+        full_in_title = (t_norm != core_norm) and (t_norm in title_norm)
+
+        has_qualifiers = len(qualifiers) > 0
+        n_q = len(matched_quals)
+
+        if full_in_title or (kind == "username" and core_norm == value_norm):
+            qual.extend(["qual:phrase_match", "qual:exact_anchor"])
+            score = min(1.00, 0.94 + min(0.06, qual_weight * 0.03))
+            return {"score": round(score, 4), "qual_tags": sorted(set(qual)), "matched_qualifiers": matched_quals, "core_matched": True}
+
+        if core_in_slug or core_in_title:
+            qual.append("qual:phrase_match")
+            if not has_qualifiers:
+                # Requête simple ("Prénom Nom") sans qualificateur additionnel
+                if core_in_slug:
+                    qual.append("qual:exact_anchor")
+                return {"score": 0.92, "qual_tags": sorted(set(qual)), "matched_qualifiers": matched_quals, "core_matched": True}
+            # Requête enrichie de qualificateurs (année, métier, ville...)
+            if n_q >= 2:
+                qual.extend(["qual:exact_anchor", "qual:context_match"])
+                score = min(0.99, 0.94 + min(0.05, (qual_weight - 1.0) * 0.03))
+                return {"score": round(score, 4), "qual_tags": sorted(set(qual)), "matched_qualifiers": matched_quals, "core_matched": True}
+            if n_q == 1:
+                qual.extend(["qual:exact_anchor", "qual:context_match"])
+                score = min(0.94, 0.89 + min(0.05, qual_weight * 0.04))
+                return {"score": round(score, 4), "qual_tags": sorted(set(qual)), "matched_qualifiers": matched_quals, "core_matched": True}
+            # Nom exact dans le titre/slug mais 0 qualificateur confirmé -> Homonyme probable
+            return {"score": 0.74 if core_in_slug else 0.70, "qual_tags": qual, "matched_qualifiers": [], "core_matched": True}
+
+        if core_in_snippet:
+            qual.append("qual:phrase_match")
+            if has_qualifiers and n_q >= 1:
+                qual.append("qual:context_match")
+                score = min(0.91, 0.85 + min(0.06, qual_weight * 0.03))
+                return {"score": round(score, 4), "qual_tags": sorted(set(qual)), "matched_qualifiers": matched_quals, "core_matched": True}
+            return {"score": 0.62, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+
+        # Mots du noyau présents de manière disjointe
+        if core_tokens:
+            matched_core = sum(1 for tok in core_tokens if tok in combined)
+            if matched_core == len(core_tokens):
+                qual.append("qual:partial_match")
+                score = 0.20 + (min(0.28, qual_weight * 0.12) if n_q >= 1 else 0.0)
+                return {"score": round(score, 4), "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": False}
+            if matched_core > 0:
+                qual.append("qual:partial_match")
+                score = 0.12 + (min(0.18, qual_weight * 0.08) if n_q >= 1 else 0.0)
+                return {"score": round(score, 4), "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": False}
+
+        # Uniquement des qualificateurs sans l'identité noyau -> bruit contextuel
+        if n_q >= 1:
+            return {"score": round(min(0.24, 0.10 + qual_weight * 0.05), 4), "qual_tags": ["qual:partial_match"], "matched_qualifiers": matched_quals, "core_matched": False}
+        return {"score": 0.10, "qual_tags": ["qual:partial_match"], "matched_qualifiers": [], "core_matched": False}
+
+    # 4. Cible mot-clé générique
+    if t_norm in title_norm or t_norm in value_norm:
+        qual.append("qual:phrase_match")
+        return {"score": 0.90, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+    if t_norm in snippet_norm or t_norm in url_norm:
+        qual.append("qual:phrase_match")
+        return {"score": 0.65, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": True}
+    if t_tokens and all(tok in f"{title_norm} {snippet_norm}" for tok in t_tokens):
+        qual.append("qual:partial_match")
+        return {"score": 0.30, "qual_tags": qual, "matched_qualifiers": matched_quals, "core_matched": False}
+    return {"score": 0.15, "qual_tags": ["qual:partial_match"], "matched_qualifiers": matched_quals, "core_matched": False}
+
+
+def compute_anchor_score(finding, target_spec):
+    """Wrapper rétrocompatible retournant `(S_anchor, qual_tags)`."""
+    details = compute_anchor_details(finding, target_spec)
+    return details["score"], details["qual_tags"]
+
+
+def assign_family(anchor_score, graph_score=0.0):
+    """Affecte la famille de pertinence P0 selon Section 3.3."""
+    if anchor_score >= 0.85:
+        return "family:direct"
+    if graph_score >= 0.60:
+        return "family:ecosystem"
+    if anchor_score >= 0.55:
+        return "family:homonym"
+    return "family:noise"
+
+
+def classify_and_tag(
+    title="",
+    value="",
+    url="",
+    snippet="",
+    sf_type="",
+    source="searxng",
+    target="",
+    target_spec=None,
+    custom_category="",
+    custom_tags=None,
+    has_archive=False,
+):
+    """
+    Pipeline complet déterministe d'ingestion :
+    - Calcule la catégorie historique (6 valeurs)
+    - Calcule les tags Axe 1 (`type:*`), Axe 2 (`domain:*`), Axe 3 (`qual:*`, `src:*`)
+    - Calcule `anchor_score` et la famille initiale `family:*`
+    """
+    spec = target_spec or (parse_target_spec(target) if target else None)
+    cat, primary_type, extra_types = _detect_type_and_category(title, value, url, snippet, sf_type, source)
+    if custom_category in ("identity", "contact", "infra", "document", "leak", "web"):
+        cat = custom_category
+
+    primary_domain, extra_domains = _detect_domain_tag(
+        primary_type, title, value, url, snippet, source, target_spec=spec
+    )
+    src_tag = normalize_source_tag(source)
+
+    finding_stub = {
+        "title": title,
+        "value": value,
+        "url": url,
+        "snippet": snippet,
+        "source": source,
+        "sf_type": sf_type,
+        "data_type": primary_type,
+    }
+    details = compute_anchor_details(finding_stub, spec)
+    anchor_score = details["score"]
+    qual_tags = list(details["qual_tags"])
+    matched_qualifiers = list(details["matched_qualifiers"])
+
+    # Pénalité annuaire générique pour les cibles non-annuaire (réduit le bruit)
+    host = extract_host(url)
+    if host and any(dh in host for dh in DIRECTORY_NOISE_HOSTS) and anchor_score < 0.85:
+        anchor_score = min(anchor_score, 0.45)
+
+    if has_archive:
+        qual_tags.append("qual:archived_offline")
+
+    blob_l = f"{title} {value} {snippet}".lower()
+    if "gps" in blob_l and ("exif" in blob_l or "coordonnées" in blob_l or "forensics" in (source or "").lower()):
+        qual_tags.append("qual:has_gps")
+    if ("auteur/créateur" in blob_l or "author" in blob_l) and "forensics" in (source or "").lower():
+        qual_tags.append("qual:has_author_meta")
+
+    family = assign_family(anchor_score, 0.0)
+
+    all_tags = set()
+    all_tags.add(primary_type)
+    all_tags.update(extra_types)
+    all_tags.add(primary_domain)
+    all_tags.update(extra_domains)
+    all_tags.add(src_tag)
+    all_tags.update(qual_tags)
+    if sf_type:
+        all_tags.add(sf_type.lower())
+    if custom_tags:
+        for t in parse_tags_field(custom_tags):
+            all_tags.add(t)
+
+    return {
+        "category": cat,
+        "data_type": primary_type,
+        "data_domain": primary_domain,
+        "anchor_score": round(float(anchor_score), 4),
+        "family": family,
+        "src_tag": src_tag,
+        "qual_tags": sorted(set(qual_tags)),
+        "matched_qualifiers": matched_qualifiers,
+        "tags": sorted(all_tags),
+    }
+
+
+def extract_context_markers(finding):
+    """
+    Extrait des marqueurs contextuels discriminants (plateforme, organisation, ville/pays)
+    pour regrouper proprement les homonymes dans P1.
+    """
+    markers = set()
+    url = str(finding.get("url") or "")
+    host = extract_host(url)
+    reg = extract_registrable_domain(host)
+    if reg and reg not in ("google.com", "bing.com", "duckduckgo.com"):
+        if any(h in host for h in SOCIAL_HOSTS) or any(h in host for h in CODE_DEVOPS_HOSTS):
+            # Pour les plateformes sociales, utiliser le premier segment de profil si présent
+            segs = [s for s in urllib.parse.urlparse(url).path.strip("/").split("/") if s]
+            if segs:
+                slug = normalize_text(segs[-1] if segs[0] in ("in", "u", "user", "users", "p", "profile") and len(segs) > 1 else segs[0])
+                if len(slug) >= 3:
+                    markers.add(f"slug:{slug}")
+        else:
+            markers.add(f"site:{reg}")
+
+    text = f"{finding.get('title', '')} {finding.get('snippet', '')}"
+    # Détection de motifs "chez X", "at X", "— X", "| X"
+    for pat in (
+        r"(?:\bchez\b|\bat\b)\s+([A-Z][A-Za-z0-9&\- ]{2,28})",
+        r"(?:\s[-–—|]\s)([A-Z][A-Za-z0-9&\-]{2,24})",
+    ):
+        for m in re.findall(pat, text):
+            cleaned = normalize_text(m).strip()
+            if len(cleaned) >= 3 and cleaned not in ("linkedin", "github", "twitter", "facebook", "wikipedia", "youtube", "reddit"):
+                markers.add(f"ctx:{cleaned}")
+    return markers

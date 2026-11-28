@@ -1,136 +1,97 @@
-# 02 — Guide Pédagogique & Formation des Opérateurs (Humains)
+# 02 — Facette 1 : Guide Opérationnel, UX/UI & Méthodologie OSINT
 
-Ce manuel vous forme de bout en bout à l'utilisation de la plateforme OSINT isolée : architecture, sécurité OpSec, recherche unifiée, classement automatique, archivage hors-ligne (pour ne jamais avoir à revisiter les sites distants) et portabilité par copier-coller.
-
----
-
-## 1. Vue d'ensemble : 9 conteneurs en symbiose dans une bulle sécurisée
-
-Plutôt que d'utiliser des outils séparés et risquer des fuites d'IP ou des blocages CAPTCHA, les 9 conteneurs (6 services cœur + 3 micro-services légers) coopèrent automatiquement autour d'un **poste de pilotage unique sur `http://127.0.0.1:8090`** :
-
-```text
-Votre Navigateur (accès local 127.0.0.1 uniquement)
-   │
-   └──► http://127.0.0.1:8090  (🛰️ OSINT Command Center — Hub Central + Passerelle MCP /api/mcp)
-           │
-           ├──► 🛡️ Sentinel / Auto-VPN (:3845)  ── Connexion auto au meilleur tunnel gratuit (7 essais) + Kill Switch strict
-           ├──► 🔍 SearXNG (:8080)              ── Agrégateur de 70+ moteurs (Google, Brave, Yandex, GitHub, Reddit…)
-           ├──► 🕷️ SpiderFoot (:5001)           ── Scanner OSINT automatisé (+200 modules & graphes relationnels)
-           ├──► 📚 ArchiveBox (:8000)           ── Archivage web communautaire hors-ligne (Readability + Wget)
-           ├──► 🗄️ Coffre SQLite FTS5 + Graphe  ── Classement 6 catégories, Web-Check, Auto-Pivot, HMAC-SHA256
-           ├──► 🧑‍💻 socmint-worker (:8091)       ── Maigret (pseudos) + Holehe (e-mails)
-           ├──► 📸 headless-renderer (:8092)    ── Chromium headless à la demande (pages SPA/JS + captures PNG)
-           ├──► 🔬 doc-forensics (:8093)        ── ExifTool (EXIF/GPS) + Poppler (PDF) + Tesseract OCR (fra/eng)
-           └──► 🐳 Portainer CE (:9000)         ── Supervision visuelle des conteneurs et logs
-```
-
-### Pourquoi c'est sûr et efficace ?
-- **Zéro fuite d'IP** : Hub, SearXNG, SpiderFoot et ArchiveBox partagent le namespace réseau de `sentinel-dvpn`. Le Kill Switch `iptables` bloque 100 % du trafic sortant hors tunnel VPN.
-- **Connexion VPN automatique** : dès que la stack démarre, le système teste automatiquement les tunnels gratuits les plus rapides (classés par débit Mbps et latence ms) avec **jusqu'à 7 essais en cascade** jusqu'à obtenir un tunnel fonctionnel et une nouvelle IP publique.
-- **Zéro ré-exposition aux sites cibles** : les pages trouvées sont capturées localement (HTML + texte propre + empreinte cryptographique **SHA-256** + copie dans **ArchiveBox**). Vous consultez ensuite vos preuves **100 % hors-ligne**.
+Ce guide décrit l'exploitation complète du **Hub Central (`http://127.0.0.1:8090`)**, la méthodologie d'investigation assistée par **détection automatique multi-termes** et **Arbre Récursif Multi-Paliers**, les règles OpSec, la portabilité et le dépannage.
 
 ---
 
-## 2. Démarrage (1 seule commande)
+## 1. Démarrage & accès rapide
 
 ```bash
-./osint-stack.sh
+./osint-stack.sh up        # Démarre les 9 conteneurs, configure .env, lance l'Auto-VPN (7 essais)
+./osint-stack.sh status    # Vérifie l'état des 9 conteneurs et l'IP publique du tunnel VPN
+./osint-stack.sh down      # Arrêt propre (SIGTERM sans perte de données)
 ```
 
-Attendez 15 à 20 secondes après le lancement pour que l'Auto-VPN choisisse et monte automatiquement le tunnel gratuit le plus rapide, puis ouvrez :
-👉 **`http://127.0.0.1:8090`**
+- **Hub Central (point d'entrée unique)** : `http://127.0.0.1:8090`
+- **Interfaces secondaires (liées à `127.0.0.1`)** : Sentinel `:3845`, SpiderFoot `:5001`, SearXNG `:8080`, ArchiveBox `:8000`, Portainer `:9000`.
 
 ---
 
-## 3. Méthodologie complète d'investigation OSINT
+## 2. Lancer une investigation unifiée (Saisie multi-termes intelligente)
 
-### Étape 1 — Contrôle OpSec en un coup d'œil
-Dans la barre supérieure du Hub (`:8090`), vérifiez les voyants :
-- **VPN ACTIF** (vert) + **Kill Switch ON** (vert) + **🌐 IP publique** (différente de votre box).
-- **SpiderFoot**, **SearXNG**, **ArchiveBox** : voyants verts.
-- Besoin de changer de pays ou d'IP en cours de route ? Cliquez sur **🔄 Changer d'IP** (ou allez dans l'onglet **🛡️ Sentinel / Auto-VPN** pour choisir un pays cible et relancer la cascade 7 essais).
+Dans l'onglet **🎯 Recherche & Investigation**, le champ cible accepte aussi bien un identifiant technique simple qu'une **requête composée libre** combinant plusieurs indices :
 
-### Étape 2 — Lancer une investigation unifiée (onglet 🎯 Recherche & Investigation)
-1. Saisissez votre cible dans le champ principal :
-   - **Domaine** : `exemple.com`
-   - **E-mail** : `prenom.nom@exemple.com`
-   - **Adresse IP** : `203.0.113.10`
-   - **Personne ou pseudonyme** : `Jean Dupont` ou `jdupont` *(le Hub ajoute automatiquement les guillemets attendus par SpiderFoot si nécessaire)*.
-2. Sélectionnez vos options :
-   - **SearXNG & OSINT Dorks** :
-     - *Recherche générale* : requête directe multi-moteurs.
-     - *Pack complet automatique* : combine Web + Documents exposés (PDF/DOCX/XLSX) + Sous-domaines + Fuites/Mentions.
-     - *Documents sensibles*, *Sous-domaines*, *Fuites/Pastebin*, *Réseaux sociaux & GitHub*.
-   - **SpiderFoot** :
-     - *Passive* (**recommandé au début**) : discret, aucune requête directe sur l'infrastructure cible.
-     - *Footprint* / *Investigate* / *All (+200 modules)* : plus profond, peut durer plusieurs dizaines de minutes.
-   - **📦 Archiver auto le Top 5 hors-ligne** *(coché par défaut)* : capture automatiquement en arrière-plan les 5 premiers résultats web dans votre coffre local + ArchiveBox.
-3. Cliquez sur **🚀 Lancer l'investigation**.
+- **Exemples pris en charge automatiquement :**
+  - `guillaume anguenot 1998 developpeur web colmar`
+  - `jean dupont 75011 ingenieur devops paris @jdupont`
+  - `exemple.fr` ou `contact@exemple.fr` ou `198.51.100.42`
 
-### Étape 3 — Suivre un scan long en direct
-Juste sous les boutons de lancement, la **📟 Console de commandes en direct** affiche en continu les **10 dernières actions** (`$ [heure] module --info "..."`), le statut (`STARTING`, `RUNNING`, `FINISHED`), la durée écoulée (`MM:SS`) et le nombre d'événements.
-- Le pipeline est **résilient aux erreurs** : un timeout sur un moteur ou une coupure réseau passagère est signalé en `[WARN]` sans interrompre le scan.
-- Vous pouvez interrompre un scan long à tout moment via **⏹️ Arrêter le scan**.
-
-### Étape 4 — Exploiter le classement automatique & pivoter
-Les résultats sont **classés automatiquement** en 6 catégories filtrables en 1 clic :
-- **👤 Identités & Social** : profils GitHub, LinkedIn, X/Twitter, Reddit, noms, pseudos.
-- **📧 Contacts** : adresses e-mail, téléphones, clés PGP.
-- **🌐 Infra & Réseau** : domaines, sous-domaines, IP, ASN, DNS, SSL, ports ouverts.
-- **📄 Documents** : PDF, DOCX, XLSX, CSV, TXT, archives, fichiers exposés.
-- **⚠️ Fuites & Sécurité** : Pastebin, breaches, vulnérabilités, alertes.
-- **🔗 Sources Web** : articles et pages générales.
-
-Actions rapides disponibles sur chaque résultat :
-- **📦 Archiver hors-ligne** : capture immédiatement la page via le VPN (HTML + texte propre + SHA-256 + ArchiveBox).
-- **Pivoter** : recharge l'entité (domaine, e-mail, IP, pseudo) comme nouvelle cible d'investigation.
-- **📥 Classer dans le Coffre** : importe et classe automatiquement tous les événements du scan SpiderFoot dans le Coffre SQLite *(également exécuté automatiquement dès qu'un scan SpiderFoot se termine)*.
-
-### Étape 5 — Consulter vos preuves 100 % hors-ligne (onglet 📚 Coffre Classé & Archives)
-Vous n'avez plus besoin de revisiter les sites web distants :
-1. Tapez n'importe quel mot-clé, e-mail, domaine ou extrait dans la barre **🔎 Rechercher hors-ligne** (index plein-texte **SQLite FTS5** instantané sur toutes vos découvertes ET tout le texte des pages archivées).
-2. Filtrez par catégorie OSINT (`👤`, `📧`, `🌐`, `📄`, `⚠️`, `🔗`).
-3. Cliquez sur **📖 Lire hors-ligne** pour afficher le texte propre capturé directement dans le Hub, ou **HTML local ↗** / **ArchiveBox (:8000)** pour la version HTML archivée — avec date UTC, IP VPN et empreinte **SHA-256** d'intégrité.
-
-### Étape 6 — Graphe relationnel, Timeline, Corrélations critiques & Auto-Pivot (onglet 🕸️ Graphe & Timeline)
-- **⚡ Corrélations critiques** : un bandeau d'alerte signale automatiquement toute entité présente à la fois dans une fuite (`leak`) et dans un profil/infra, ainsi que tout identifiant analytique (`G-`/`UA-`), certificat `SAN` ou e-mail reliant plusieurs cibles distinctes.
-- **🕸️ Graphe interactif (Canvas pur)** : zoomez/déplacez à la souris, cliquez sur un nœud pour inspecter ses preuves ou pivoter, et utilisez **🔗 Fusionner deux nœuds** pour dédupliquer deux entités équivalentes.
-- **🔄 Auto-Pivot (+1)** : lance automatiquement une passe ciblée (max 5 entités inédites de confiance ≥ 85 %) via SearXNG, Web-Check et SOCMINT.
-- **🌐 Web-Check & 🔬 Forensics** : auditez passivement n'importe quel domaine (TLS/SAN, en-têtes HTTP, technologies, `robots.txt`) ou extrayez les métadonnées EXIF/GPS et le texte OCR d'un document PDF/image en 1 clic.
-
-### Étape 7 — Scellement cryptographique, Clés API, Boîte à Outils Rapides, Passerelle MCP & Rapports
-- **🔒 Scellement HMAC-SHA256 & Audit en lot** : chaque archive hors-ligne (`<id>.txt`) et chaque export **Markdown (`.md`)** ou **JSON (`.json`)** (incluant désormais toutes les découvertes classées du Coffre, les corrélations critiques et les archives scellées) est signé via `hub-data/vault_secret.key`. Vérifiez l'intégrité d'une archive via **🛡️ Vérifier intégrité** ou de tout le coffre en 1 clic via **🛡️ Vérifier toutes les archives**.
-- **🧪 Boîte à Outils Rapides & Journal unifié (onglet 🧰 Outils Connectés)** : exécutez directement depuis le Hub un audit **Web-Check**, une recherche **SOCMINT (Maigret/Holehe)**, une analyse **Forensics (EXIF/PDF/OCR)**, une **Capture Visuelle SPA (PNG)** ou un test de la passerelle **MCP**, et suivez tous les enrichissements en arrière-plan dans le **Journal d'activité unifié**.
-- **🔑 Clés API** : cliquez sur **🔑 Clés API** dans la barre supérieure pour configurer GitHub, VirusTotal, Shodan, Hunter.io ou HIBP (stockés localement en `0600` et propagés automatiquement vers SpiderFoot).
-- **🤖 Passerelle MCP** : les agents IA locaux peuvent piloter la plateforme en JSON-RPC 2.0 sur `POST http://127.0.0.1:8090/api/mcp` (`osint_search_vault`, `osint_investigate`, `osint_archive_url`, `osint_get_correlations`, `osint_vpn_rotate`).
-- **🔗 Navigation croisée (onglet 📁 Dossiers & Rapports)** : depuis chaque dossier sauvegardé, basculez en 1 clic vers son **🕸️ Graphe**, son **📚 Coffre filtré** ou lancez un **🔄 Auto-Pivot**.
+### Ce que fait le Hub automatiquement dès la saisie :
+1. **Aperçu en temps réel (`GET /api/parse-target`)** : sous la barre de saisie, le Hub affiche instantanément les facettes extraites :
+   - **👤 Identité noyau** (`guillaume anguenot`) — utilisée comme cible propre pour SpiderFoot (qui rejetterait sinon une phrase de 6 mots).
+   - **📅 Année / Code postal** (`1998`, `68000`).
+   - **💼 Métier / Rôle** (`developpeur web`, `ingenieur`, `avocat`, `assistant comptable`…).
+   - **📍 Lieu** (`colmar`, `paris`, `alsace`, `suisse`…).
+   - **📧 E-mails, 🌐 Domaines, 🖥️ IP, 🏷️ `@pseudos`** — déclenchent automatiquement Web-Check (si domaine) et SOCMINT Maigret/Holehe (si `@pseudo` ou e-mail).
+2. **Requêtes SearXNG ciblées (gain de temps)** : au lieu d'envoyer une chaîne rigide de 6 mots, le Hub génère automatiquement une requête booléenne précise :
+   `"guillaume anguenot" (colmar OR "developpeur web" OR 1998)` suivie d'un filet de sécurité sur le noyau.
+3. **Classement probabiliste par pertinence** : chaque résultat est scoré de **0 % à 100 %** et trié du plus probablement pertinent au moins pertinent :
+   - Un profil corroborant l'identité noyau **+ plusieurs qualificateurs** (ex. `✓ colmar`, `✓ developpeur web`, `✓ 1998`) apparaît **en tête** (~96–99 %, `🎯 Cible directe`).
+   - Un profil au même nom **sans aucun qualificateur confirmé** est automatiquement isolé dans `👥 Homonymes` (~70–74 %).
+   - Une page mentionnant uniquement `colmar` et `developpeur web` sans l'identité noyau est reléguée en `🌫️ Bruit lexical` (~12–23 %).
 
 ---
 
-## 4. Bonnes pratiques OpSec
+## 3. Explorer les résultats : Vue Arbre Récursif & Filtrage Bi-Axial
 
-1. **Profil navigateur dédié** : utilisez un profil Firefox/LibreWolf séparé sans comptes personnels connectés.
-2. **Rotation d'IP en 1 clic** : en cas de rate-limiting sur un moteur, cliquez sur **🔄 Changer d'IP** (exclut automatiquement l'IP précédente).
-3. **Intégrité des preuves** : chaque archive stocke son hash `SHA-256`, la date UTC et l'IP VPN utilisée dans `hub-data/archives/<cible>/<id>.txt`.
-4. **Kill Switch toujours actif** : vérifiable à tout moment via `./osint-stack.sh check-ip`.
-5. **Cadre légal** : n'investiguez que des cibles et périmètres autorisés.
+Disponible à la fois dans **🎯 Recherche & Investigation** et dans **📚 Coffre Classé & Archives Hors-Ligne** :
+
+1. **Bascule de vue instantanée** : **🌲 Vue Arbre Récursif** (active par défaut) ↔ **📋 Vue Liste**.
+2. **Barre de filtrage bi-axiale temps réel** :
+   - **Ligne 1 — Domaines de données (`domain:*`)** : *Présence Web*, *Réseaux Sociaux*, *Code & DevOps*, *Infra & DNS*, *Documents & Métadonnées*, *Sécurité & Fuites*, *Juridique & WHOIS*, *Identité & Biographie*.
+   - **Ligne 2 — Types techniques (`type:*`)** : *Profil social*, *Page web*, *Document PDF*, *Certificat TLS*, *E-mail*, *ID Analytics*, *Fuite*, etc.
+3. **Indicateur Signal / Bruit** : une jauge visuelle résume la proportion de *Cible directe*, *Écosystème lié*, *Homonymes* et *Bruit lexical*.
+4. **Accordéon intelligent multi-paliers (`P0` → `P1` → `P2` → `P3..PN`)** :
+   - **Ouverts par défaut** : `🎯 Cible directe` et `🔗 Écosystème lié` (avec la 1re identité principale et sa facette la plus riche).
+   - **Repliés en bas de vue** : `👥 Homonymes & Collisions` et `🌫️ Bruit lexical` sous forme de bandeaux compacts (zéro pollution visuelle).
+   - **Contrôles rapides** : sélecteur de granularité `Seuil (min_split)` (4, 6, 10, 15), boutons *Tout déplier / Tout replier* et **⚡ Reclassifier** (recalcule immédiatement tous les tags, scores et clusters sur un dossier existant).
+5. **Actions contextuelles directement sur les nœuds** :
+   - Sur une **Identité (`P1`)** : **🔗 Fusionner avec principale** (fusion SQLite + reclassification immédiate) ou **🔄 Auto-Pivot**.
+   - Sur une **Facette / Branche (`P2..PN`)** : **📦 Archiver branche** (capture hors-ligne en lot jusqu'à 10 URLs via VPN).
+   - Sur une **Feuille (Détail)** : **📖 Lire hors-ligne**, **📦 Archiver**, **📸 PNG**, **🌐 Web-Check**, **🔬 Forensics**, **Pivot**.
 
 ---
 
-## 5. Transporter tout le projet (Export / Import par copier-coller)
+## 4. Graphe Relationnel, Corrélations & Rapports Scellés
 
-Toutes vos bases SQLite (`osint_vault.db`, `spiderfoot.db`), vos pages archivées (`hub-data/archives/`, `archivebox-data/`), vos clés Sentinel et votre configuration SearXNG sont dans ce seul dossier :
-- **Standard** : `./osint-stack.sh stop` → copiez-collez le dossier → `./osint-stack.sh` sur la nouvelle machine.
-- **100 % hors-ligne (avec les 6 images conteneurs)** : `./osint-stack.sh export-images && ./osint-stack.sh stop` → copiez-collez → `./osint-stack.sh`.
+- **🕸️ Graphe & Timeline** : visualisation interactive HTML5 Canvas des relations (`HAS_PROFILE`, `USES_ANALYTICS`, `SHARES_TLS_SAN`, `AUTHORED_BY`…), filtre **🎯 Signal utile seul** (masque homonymes et bruit lexical), inspecteur de nœud enrichi (famille, `type:*`, `domain:*`, ancrage et accès direct **🌲 Voir dans l'Arbre**), mode fusion de nœuds avec recalcul automatique de l'arbre, et frise chronologique.
+- **🔄 Symbiose temps réel inter-outils** : toute nouvelle donnée issue d'Auto-Pivot (qui ne pivote que sur le signal utile `direct`/`ecosystem` en ignorant les domaines tiers génériques), de SpiderFoot, Web-Check, SOCMINT ou Forensics déclenche automatiquement la reclassification multi-axes, la propagation BFS et l'actualisation instantanée de la vue active (Arbre, Coffre ou Graphe).
+- **⚡ Corrélations critiques** : bannières automatiques d'alerte lorsqu'un indicateur apparaît simultanément en fuite (`leak`) et dans le périmètre cible, ou lorsqu'un identifiant technique relie deux dossiers distincts.
+- **📁 Dossiers & Rapports scellés** : export `.md` (table des matières hiérarchique reflétant l'arbre récursif, signal en tête, homonymes/bruit en annexe) et `.json` (incluant `hierarchical_tree`), tous deux scellés par **SHA-256 + HMAC-SHA256** (`hub-data/vault_secret.key`).
+- **🛡️ Vérification d'intégrité** : bouton *Vérifier toutes les archives* (`POST /api/archives/verify-all`) contrôlant sur disque l'absence de toute altération.
+
+---
+
+## 5. Bonnes pratiques OpSec & Portabilité
+
+- **Zéro fuite IP** : vérifier que la pastille topbar affiche `VPN ACTIF` + `Kill Switch ON` avant toute investigation sensible.
+- **Lecture hors-ligne privilégiée** : utiliser **📖 Lire hors-ligne** (archives locales dans `hub-data/archives/`) pour relire une preuve sans recontacter le serveur distant.
+- **Portabilité par copier-coller** :
+  ```bash
+  ./osint-stack.sh down
+  ./osint-stack.sh export-images   # Optionnel : exporte les images dans ./images/ pour mode hors-ligne
+  # Copier l'intégralité du dossier osint/ sur une autre machine Linux/Podman, puis :
+  ./osint-stack.sh import-images   # Si mode hors-ligne
+  ./osint-stack.sh up
+  ```
 
 ---
 
 ## 6. Dépannage rapide
 
-| Symptôme | Cause probable | Solution |
-| :--- | :--- | :--- |
-| SearXNG ne renvoie aucun résultat | Tunnel VPN en cours de connexion ou déconnecté | Cliquez sur **⚡ Connexion Auto (Gratuit)** dans `:8090` et vérifiez le voyant **VPN ACTIF**. |
-| Un tunnel VPN échoue à la connexion | Serveur gratuit saturé ou hors ligne | Le système enchaîne automatiquement jusqu'à **7 essais** du plus rapide au moins rapide. |
-| ArchiveBox met quelques secondes au 1er démarrage | Initialisation de sa base SQLite au 1er boot | Patientez 10–15 s ; l'archivage intégré du Hub (`hub-data/archives/`) reste immédiatement opérationnel. |
-| Portainer (`:9000`) ne liste pas les conteneurs | Socket Podman utilisateur inactif | `systemctl --user enable --now podman.socket` puis `./osint-stack.sh restart`. |
-| Un port (`8090`, `8000`, `8080`, `5001`, `9000`) est déjà pris | Conflit sur l'hôte | Modifiez le port dans `.env` puis lancez `./osint-stack.sh restart`. |
+| Symptôme | Cause probable & résolution |
+| :--- | :--- |
+| SearXNG retourne 0 résultat ou timeout | Tunnel VPN non connecté ou nœud lent → cliquer **🔄 Changer d'IP** (Auto-VPN 7 essais) dans la barre du Hub. |
+| SpiderFoot refuse la cible | Utiliser la saisie standard du Hub (qui extrait automatiquement `sf_target`) ou vérifier l'onglet **🕷️ Scans SpiderFoot**. |
+| Anciens dossiers non classés en arbre | Cliquer sur **⚡ Reclassifier** dans l'onglet *Coffre Classé* (`POST /api/vault/reclassify`). |
+| Un micro-service affiche `ARRÊTÉ` | Vérifier `podman ps -a` et `podman logs osint-socmint` / `osint-renderer` / `osint-forensics`. |

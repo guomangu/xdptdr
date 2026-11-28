@@ -1,0 +1,111 @@
+# 04 — Facette 3 : Moteur de Taxonomie Multi-Axes, Parsing Multi-Termes & Arbre Récursif
+
+Spécification technique et documentation d'implémentation des modules **`containers/hub/taxonomy.py`** et **`containers/hub/tree_engine.py`** (100 % Python 3.11 stdlib, déterministe, zéro dépendance externe).
+
+---
+
+## 1. Parsing automatique multi-termes (`taxonomy.parse_target_spec`)
+
+Lorsqu'un opérateur saisit une cible libre simple ou composée (ex. `"guillaume anguenot 1998 developpeur web colmar"` ou `"jean dupont 75011 @jdupont j.dupont@acme.fr"`), `parse_target_spec(target)` décompose la chaîne en **6 étapes déterministes** :
+
+1. **Normalisation Unicode (`normalize_text`)** : chemin rapide `isascii()` (évite le coût NFD sur les chaînes ASCII), sinon décomposition NFD + suppression des diacritiques + minuscules.
+2. **Extraction des entités techniques intégrées** :
+   - `emails` (`EMAIL_RE`), `ips` (`IPV4_RE`), `usernames` (`@handle` via `HANDLE_RE`), `domains` (`DOMAIN_RE` hors e-mails/IP).
+3. **Extraction temporelle & géographique numérique** :
+   - `years` (`1900–2099` via `YEAR_RE`), `postal_codes` (5 chiffres via `POSTAL_RE`).
+4. **Extraction des métiers / rôles (`roles`) et lieux (`locations`)** :
+   - Expressions multi-mots prioritaires (`MULTIWORD_ROLES`, ex. `developpeur web`, `assistant comptable`, `chef de projet`, `data scientist`) puis mots simples (`SINGLE_ROLES`) et lexique géographique (`KNOWN_LOCATIONS`).
+5. **Détermination du noyau (`core_entity`, `kind`, `sf_target`)** :
+   - Si 2+ mots résiduels subsistent → `kind = "person"`, `core_entity = "<mot1> <mot2>"`, `sf_target = '"<mot1> <mot2>"'` (format accepté nativement par SpiderFoot 4.0), et les mots restants deviennent `context_keywords`.
+   - Sinon, priorité aux entités techniques extraites (`email` > `domain` > `ip` > `username` > `keyword`).
+6. **Génération de la liste pondérée `qualifiers`** :
+   - Chaque qualificateur porte `{type, value, norm, weight}` :
+     - `email` / `domain` / `ip` (`1.00`) · `username` (`0.95`) · `location` (`0.90`) · `role` (`0.85`) · `year` / `postal_code` (`0.80`) · `keyword` (`0.70`).
+
+### Impact sur `app.build_osint_queries(target, preset)`
+- Sur une cible composée (ex. `guillaume anguenot 1998 developpeur web colmar`), le Hub génère une clause booléenne de précision :
+  - `general` : `["\"guillaume anguenot\" (colmar OR \"developpeur web\" OR 1998)", "\"guillaume anguenot\""]`
+  - `social` : ajoute `(site:linkedin.com OR site:github.com OR site:x.com OR site:reddit.com OR site:instagram.com OR site:facebook.com)`
+  - `docs` / `leaks` / `all_dorks` : combinent le noyau + clause de précision + opérateurs `filetype:` ou dorks de fuites.
+
+---
+
+## 2. Taxonomie Multi-Axes (`taxonomy.classify_and_tag`)
+
+Chaque découverte reçoit automatiquement des tags normalisés `namespace:valeur`, tout en conservant la catégorie historique (`identity`, `contact`, `infra`, `document`, `leak`, `web`) :
+
+- **Axe 1 — Type technique (`type:*`, 33 tags)** :
+  - *Identité* : `type:person_name`, `type:username`, `type:social_profile`, `type:avatar`, `type:bio_text`
+  - *Contact* : `type:email`, `type:phone`, `type:pgp_key`, `type:postal_address`
+  - *Infra* : `type:domain`, `type:subdomain`, `type:ip_v4`, `type:ip_v6`, `type:asn`, `type:dns_record`, `type:open_port`
+  - *Web* : `type:web_page`, `type:tls_cert`, `type:http_header`, `type:tech_stack`, `type:analytics_id`, `type:api_endpoint`
+  - *Documents* : `type:document_pdf`, `type:document_office`, `type:spreadsheet`, `type:image_exif`, `type:archive_file`, `type:source_code`
+  - *Risques* : `type:credential_leak`, `type:paste`, `type:vulnerability`, `type:secret_token`
+- **Axe 2 — Domaine fonctionnel (`domain:*`, 8 tags)** :
+  - `domain:web_presence`, `domain:social_network`, `domain:code_devops`, `domain:network_infra`, `domain:documentary_meta`, `domain:security_exposure`, `domain:corporate_legal`, `domain:identity_civil`.
+- **Axe 3 — Qualification & Provenance (`qual:*`, `src:*`)** :
+  - `qual:exact_anchor`, `qual:phrase_match`, `qual:context_match`, `qual:partial_match`, `qual:corroborated`, `qual:archived_offline`, `qual:has_gps`, `qual:has_author_meta`.
+  - `src:searxng`, `src:spiderfoot`, `src:socmint`, `src:webcheck`, `src:forensics`, `src:autopivot`, `src:github`.
+
+---
+
+## 3. Modèle mathématique de scoring & affectation $P_0$
+
+### 3.1 Score d'ancrage lexical, structurel et contextuel ($S_{\text{anchor}}$)
+Calculé par `taxonomy.compute_anchor_details(finding, target_spec)` :
+- **Domaine (`exemple.fr`)** : hôte exact / `*.exemple.fr` → `1.00` ; preuve technique SAN/DNS/WHOIS → `0.90` ; mention exacte externe → `0.65` (+ boost qualificateurs jusqu'à `0.95`) ; radical seul → `0.25`.
+- **E-mail / IP** : correspondance exacte → `1.00` ; domaine d'e-mail → `0.65` ; partie locale → `0.40`.
+- **Personne / Pseudo (simple ou multi-termes)** :
+  - Noyau dans slug/titre + **2+ qualificateurs** corroborés → `0.94–0.99` (`family:direct`)
+  - Noyau dans slug/titre + **1 qualificateur** corroboré → `0.89–0.94` (`family:direct`)
+  - Noyau dans snippet + **1+ qualificateur** corroboré → `0.85–0.91` (`family:direct`)
+  - Noyau dans slug/titre (requête simple sans qualificateur) → `0.92` (`family:direct`)
+  - Noyau dans slug/titre mais **0 qualificateur** sur une requête qualifiée → `0.70–0.74` (`family:homonym`)
+  - Noyau dans snippet seul → `0.62` (`family:homonym`)
+  - Mots disjoints ou qualificateurs seuls sans le noyau → `0.10–0.48` (`family:noise`).
+
+### 3.2 Score graphe ($S_{\text{graph}}$), corroboration ($S_{\text{corr}}$) et score composite $C(v)$
+Implémenté dans `tree_engine.enrich_and_score_findings` :
+- **Graphe d'adjacence** : construit sur les relations explicites (`STRONG_RELATION_TYPES`) **ET** sur les pivots techniques implicites partagés (`same_email`, `analytics_id`, `san_match`, `same_domain` hors plateformes génériques, `same_username`, `same_ip`, `exif_author`), en **excluant strictement `target_root`** (évite toute propagation artificielle vers le bruit).
+- **BFS pondéré depuis les ancres ($S_{\text{anchor}} \ge 0.90$)** :
+  $$S_{\text{graph}}(v) = \max_{u \in \text{Ancres}} \left( S_{\text{anchor}}(u) \times \gamma^{d(u, v)} \right), \quad \gamma = 0{,}85$$
+- **Corroboration multi-sources ($k$ moteurs distincts)** :
+  $$S_{\text{corr}}(v) = \min\left(0{,}15,\; 0{,}05 \times (k - 1)\right)$$
+- **Score final** :
+  $$C(v) = \min\left(1{,}00,\; \max\left(S_{\text{anchor}}(v),\; S_{\text{graph}}(v)\right) + S_{\text{corr}}(v)\right)$$
+
+### 3.3 Affectation des 4 familles ($P_0$)
+| Famille | Condition | Comportement UI par défaut |
+| :--- | :--- | :--- |
+| `family:direct` | $S_{\text{anchor}} \ge 0{,}85$ | Dépliée en tête |
+| `family:ecosystem` | $S_{\text{anchor}} < 0{,}85$ et $S_{\text{graph}} \ge 0{,}60$ | Dépliée |
+| `family:homonym` | $0{,}55 \le S_{\text{anchor}} < 0{,}85$ et $S_{\text{graph}} < 0{,}60$ | Repliée en bandeau compact |
+| `family:noise` | $S_{\text{anchor}} < 0{,}55$ et $S_{\text{graph}} < 0{,}60$ | Repliée en bandeau compact |
+
+---
+
+## 4. Résolution d'identités ($P_1$) & Arbre Récursif Multi-Paliers ($P_2 \dots P_{N}$)
+
+1. **Union-Find (DSU) (`resolve_identity_clusters`)** :
+   - Fusionne les découvertes d'une même famille partageant des relations fortes ou pivots techniques.
+   - Dans `family:homonym`, utilise `taxonomy.extract_context_markers(finding)` (slugs sociaux, organisations `"chez X"`, `"— X"`, domaines) pour regrouper chaque homonyme dans un cluster distinct (`cluster_homonym_1`, `cluster_homonym_2`…).
+2. **Partitionnement $P_2$ (`domain:*`) puis récursion dynamique $P_3 \dots P_{\text{max\_depth}}$ (`partition_recursive`)** :
+   - Si $|E| > \text{min\_split\_size}$ (défaut `6`) et `depth < max_depth` (défaut `7`), évalue les 6 extracteurs non encore utilisés sur la branche (`by_data_type`, `by_platform_or_host`, `by_url_prefix`, `by_temporal_bucket`, `by_source_engine`, `by_confidence_band`).
+   - Rejette les partitions triviales ($k \le 1$ ou $k = |E|$) et sélectionne l'axe maximisant l'**entropie de Shannon normalisée** :
+     $$H_{\text{norm}}(A, E) = -\frac{1}{\ln(k)} \sum_{i=1}^{k} \frac{|E_i|}{m} \ln\left(\frac{|E_i|}{m}\right) \in [0, 1]$$
+   - Les feuilles sont triées par `(confidence DESC, len(matched_qualifiers) DESC, anchor_score DESC)`.
+3. **Compression ascendante Radix (`compress_single_child_chains`)** :
+   - Fusionne tout nœud interne (sous $P_0$) à enfant unique sans feuille directe (`A → B`), tout en préservant `cluster_id`, `primary_finding_id`, `primary_target` et `urls` pour les actions contextuelles de l'UI.
+4. **Cache LRU borné** : `_TREE_CACHE` (`OrderedDict`, max 16 entrées, verrou `_CACHE_LOCK`), invalidé par `invalidate_tree_cache()` à chaque écriture SQLite.
+5. **Boucle de symbiose automatique** :
+   - **Auto-Pivot (`start_autopivot`)** : sélectionne exclusivement les candidats de `family:direct` / `family:ecosystem` (hors domaines tiers génériques), puis déclenche `vault.reclassify_investigation(inv_id)` pour propager les nouveaux pivots via BFS.
+   - **Enrichissements externes** (`sync-spiderfoot`, `webcheck`, `forensics/inspect`, `socmint/lookup`, fusion graphe) : déclenchent automatiquement `reclassify_investigation(inv_id)` et `refreshActiveViews()` côté UI.
+   - **Archivage en lot (`archive_batch_async`)** : n'active Web-Check automatique que si la cible est un domaine correspondant à l'hôte archivé, empêchant toute pollution d'une enquête personne par des SAN TLS de sites tiers.
+
+---
+
+## 5. Guide d'extension pour agents IA
+
+- **Ajouter un métier ou un lieu** : enrichir `MULTIWORD_ROLES`, `SINGLE_ROLES` ou `KNOWN_LOCATIONS` dans `containers/hub/taxonomy.py` (en minuscules sans accents).
+- **Ajouter un extracteur de palier $P_3+$** : écrire une fonction `_ext_by_xxx(item) -> (key, label)` et l'ajouter au tuple `FACET_EXTRACTORS` dans `containers/hub/tree_engine.py`.
+- **Ajouter un type ou domaine** : ajouter la clé dans `TYPE_LABELS` / `DOMAIN_LABELS` et la règle déterministe dans `_detect_type_and_category` / `_detect_domain_tag` dans `containers/hub/taxonomy.py`.

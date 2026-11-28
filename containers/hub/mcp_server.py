@@ -27,6 +27,41 @@ MCP_TOOLS = [
                     "description": "Catégorie OSINT (all, identity, contact, infra, document, leak, web).",
                     "default": "all",
                 },
+                "tags": {
+                    "type": "string",
+                    "description": "Liste CSV optionnelle de tags multi-axes (ex: type:document_pdf,domain:corporate_legal).",
+                    "default": "",
+                },
+            },
+        },
+    },
+    {
+        "name": "osint_get_tree",
+        "description": "Explore l'arbre récursif multi-paliers (P0 Familles -> P1 Identités -> P2 Domaines -> P3..PN Facettes) d'une investigation sans saturer le contexte avec le bruit lexical.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "inv_id": {"type": "string", "description": "Identifiant d'investigation (ou vide pour le coffre global).", "default": ""},
+                "family": {
+                    "type": "string",
+                    "description": "Filtre optionnel par famille P0 (family:direct, family:ecosystem, family:homonym, family:noise).",
+                    "default": "",
+                },
+                "tags": {
+                    "type": "string",
+                    "description": "Filtre CSV optionnel de tags multi-axes (type:*, domain:*, qual:*, src:*).",
+                    "default": "",
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "description": "Profondeur maximale de l'arbre (défaut: 7).",
+                    "default": 7,
+                },
+                "min_split": {
+                    "type": "integer",
+                    "description": "Seuil minimal d'éléments avant scission récursive (défaut: 6).",
+                    "default": 6,
+                },
             },
         },
     },

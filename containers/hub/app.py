@@ -22,6 +22,8 @@ from pathlib import Path
 
 import apikeys
 import mcp_server
+import taxonomy
+import tree_engine
 import vault
 import webcheck
 
@@ -128,45 +130,82 @@ def save_investigations(items):
 
 
 def detect_target_type(target):
-    t = target.strip()
-    if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", t):
-        return "email"
-    if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", t):
-        return "ip"
-    if re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", t) and " " not in t:
-        return "domain"
-    if re.match(r"^@?[a-zA-Z0-9._-]{3,40}$", t) and " " not in t:
-        return "username"
-    return "keyword"
+    return taxonomy.parse_target_spec(target)["kind"]
+
+
+def _format_qualifier_clause(qualifiers, max_items=4):
+    """Construit une clause booléenne SearXNG `(q1 OR q2 OR ...)` à partir des qualificateurs prioritaires."""
+    parts = []
+    for q in (qualifiers or [])[:max_items]:
+        v = str(q.get("value") or "").strip()
+        if not v:
+            continue
+        parts.append(f'"{v}"' if " " in v else v)
+    if not parts:
+        return ""
+    return "(" + " OR ".join(parts) + ")" if len(parts) > 1 else parts[0]
 
 
 def build_osint_queries(target, preset="general"):
-    t = target.strip()
-    ttype = detect_target_type(t)
+    """
+    Génère des requêtes OSINT optimisées à partir de l'analyse automatique multi-termes
+    (ex: "guillaume anguenot 1998 developpeur web colmar" -> noyau + clause de précision).
+    """
+    spec = taxonomy.parse_target_spec(target)
+    t = spec["clean"]
+    core = spec["core_entity"] or t
+    ttype = spec["kind"]
+    quals = spec["qualifiers"]
+    q_clause = _format_qualifier_clause(quals, max_items=4)
+    core_q = f'"{core}"' if " " in core else core
+
     if preset == "docs":
         if ttype == "domain":
-            return [f"site:{t} (filetype:pdf OR filetype:doc OR filetype:docx OR filetype:xls OR filetype:xlsx)"]
-        return [f'"{t}" (filetype:pdf OR filetype:doc OR filetype:xls OR filetype:csv)']
+            return [f"site:{core} (filetype:pdf OR filetype:doc OR filetype:docx OR filetype:xls OR filetype:xlsx)"]
+        if q_clause:
+            return [f"{core_q} {q_clause} (filetype:pdf OR filetype:doc OR filetype:xls OR filetype:csv)"]
+        return [f'{core_q} (filetype:pdf OR filetype:doc OR filetype:xls OR filetype:csv)']
+
     if preset == "subdomains":
         if ttype == "domain":
-            return [f"site:*.{t} -www.{t}"]
-        return [f'"{t}" (subdomain OR staging OR dev OR admin OR api)']
+            return [f"site:*.{core} -www.{core}"]
+        return [f'{core_q} (subdomain OR staging OR dev OR admin OR api)']
+
     if preset == "leaks":
         if ttype == "domain":
-            return [f'"@{t}" (pastebin OR github OR gitlab OR leak OR breach OR config)']
-        return [f'"{t}" (pastebin OR github OR gitlab OR leak OR dump OR password)']
-    if preset == "social":
-        return [f'"{t}" (site:github.com OR site:linkedin.com OR site:x.com OR site:reddit.com OR site:instagram.com)']
-    if preset == "all_dorks":
-        queries = [t]
-        if ttype == "domain":
-            queries.append(f"site:{t} (filetype:pdf OR filetype:xlsx OR filetype:docx)")
-            queries.append(f"site:*.{t} -www.{t}")
-            queries.append(f'"@{t}"')
-        else:
-            queries.append(f'"{t}" (site:github.com OR site:linkedin.com OR site:reddit.com)')
-            queries.append(f'"{t}" (filetype:pdf OR pastebin OR leak)')
+            return [f'"@{core}" (pastebin OR github OR gitlab OR leak OR breach OR config)']
+        queries = [f'{core_q} (pastebin OR github OR gitlab OR leak OR dump OR password)']
+        if spec["emails"]:
+            queries.append(f'"{spec["emails"][0]}" (pastebin OR leak OR breach OR dump)')
         return queries
+
+    if preset == "social":
+        sites = "(site:linkedin.com OR site:github.com OR site:x.com OR site:reddit.com OR site:instagram.com OR site:facebook.com)"
+        if q_clause:
+            return [f"{core_q} {q_clause} {sites}", f"{core_q} {sites}"]
+        return [f"{core_q} {sites}"]
+
+    if preset == "all_dorks":
+        if ttype == "domain":
+            queries = [core]
+            queries.append(f"site:{core} (filetype:pdf OR filetype:xlsx OR filetype:docx)")
+            queries.append(f"site:*.{core} -www.{core}")
+            queries.append(f'"@{core}"')
+            return queries
+        queries = []
+        if q_clause:
+            queries.append(f"{core_q} {q_clause}")
+            queries.append(f"{core_q} {q_clause} (site:linkedin.com OR site:github.com OR site:x.com OR site:instagram.com)")
+            queries.append(f"{core_q} (filetype:pdf OR pastebin OR leak)")
+        else:
+            queries.append(core_q)
+            queries.append(f"{core_q} (site:github.com OR site:linkedin.com OR site:reddit.com)")
+            queries.append(f"{core_q} (filetype:pdf OR pastebin OR leak)")
+        return queries
+
+    # Preset "general" : requête précise noyau + qualificateurs en priorité, puis filet de sécurité noyau
+    if q_clause and core.lower() != t.lower():
+        return [f"{core_q} {q_clause}", core_q]
     return [t]
 
 
@@ -444,8 +483,11 @@ def build_markdown_report(inv):
             lines.append(f"- **[{sev}] {c.get('title', '')}** — {c.get('description', '')}")
         lines.append("")
 
+    htree = vsum.get("hierarchical_tree") or []
     by_cat = vsum.get("by_category") or {}
-    if by_cat:
+    if htree:
+        lines += tree_engine.render_tree_markdown(htree)
+    elif by_cat:
         lines += ["## Découvertes classées (Coffre unifié : SearXNG, SpiderFoot, Web-Check, SOCMINT, Forensics)", ""]
         for cat_key, cat_label in vault.CATEGORIES.items():
             cat_items = by_cat.get(cat_key) or []
@@ -547,6 +589,8 @@ def run_socmint_sync(target, mode="auto", inv_id=""):
                 "relation_type": "HAS_PROFILE",
             })
         stored = vault.store_findings(inv_id or "socmint", target, to_store) if to_store else 0
+        if stored > 0 and inv_id:
+            vault.reclassify_investigation(inv_id=inv_id)
         log_activity("socmint", f"Maigret '{clean_u}' -> {len(hits)} profil(s) trouvé(s) (+{stored} au Coffre)")
         return {"ok": True, "engine": "maigret", "target": clean_u, "count": len(hits), "stored_findings": stored, "results": hits}
 
@@ -576,6 +620,8 @@ def run_socmint_sync(target, mode="auto", inv_id=""):
             "relation_type": "HAS_PROFILE",
         })
     stored = vault.store_findings(inv_id or "socmint", target, to_store) if to_store else 0
+    if stored > 0 and inv_id:
+        vault.reclassify_investigation(inv_id=inv_id)
     log_activity("socmint", f"Holehe '{target}' -> {len(hits)} service(s) confirmé(s) (+{stored} au Coffre)")
     return {"ok": True, "engine": "holehe", "target": target, "count": len(hits), "stored_findings": stored, "results": hits}
 
@@ -754,6 +800,8 @@ def run_forensics_inspect(url, inv_id="", target=""):
         })
 
     stored = vault.store_findings(inv_id or "forensics", t_val, to_store)
+    if stored > 0 and inv_id:
+        vault.reclassify_investigation(inv_id=inv_id)
     return {
         "ok": True,
         "stored_findings": stored,
@@ -794,6 +842,10 @@ def start_autopivot(inv_id, max_pivots=5, min_confidence=0.85):
             for n in nodes:
                 if n.get("source") == "target_root":
                     continue
+                # Symbiose : ne pivoter que sur le signal utile (direct / écosystème), ignorer bruit et homonymes
+                fam = str(n.get("family") or "family:ecosystem")
+                if fam not in ("family:direct", "family:ecosystem"):
+                    continue
                 if float(n.get("confidence") or 0.85) < min_confidence:
                     continue
                 val = str(n.get("value") or "").strip()
@@ -801,6 +853,14 @@ def start_autopivot(inv_id, max_pivots=5, min_confidence=0.85):
                     continue
                 ttype = detect_target_type(val)
                 low = val.lower()
+                # Éviter de pivoter sur des domaines tiers génériques (réseaux sociaux, annuaires, presse)
+                if ttype == "domain" and (
+                    any(h in low for h in taxonomy.SOCIAL_HOSTS)
+                    or any(h in low for h in taxonomy.CODE_DEVOPS_HOSTS)
+                    or any(h in low for h in taxonomy.DIRECTORY_NOISE_HOSTS)
+                    or low.endswith("wikipedia.org")
+                ):
+                    continue
                 if ttype in ("email", "domain", "username") and low not in seen_targets and low not in seen_cand:
                     seen_cand.add(low)
                     candidates.append((val, ttype))
@@ -841,6 +901,9 @@ def start_autopivot(inv_id, max_pivots=5, min_confidence=0.85):
                     state["log"].append(f"  +{added} nouvelle(s) découverte(s) pour {entity}.")
                 else:
                     state["log"].append(f"  Aucun résultat supplémentaire pour {entity}.")
+            if state["findings_added"] > 0:
+                vault.reclassify_investigation(inv_id=inv_id)
+                state["log"].append("Reclassification multi-axes & propagation BFS terminées.")
         except Exception as exc:
             state["log"].append(f"Erreur auto-pivot : {exc}")
         finally:
@@ -867,29 +930,44 @@ def perform_investigation(
     if not target:
         return {"ok": False, "error": "Veuillez saisir une cible."}
     name = str(name or "").strip() or f"OSINT - {target}"
-    ttype = detect_target_type(target)
-    log_activity("investigate", f"Nouvelle investigation '{target}' ({ttype}, dork={preset}, sf={sf_usecase})")
+    target_spec = taxonomy.parse_target_spec(target)
+    ttype = target_spec["kind"]
+    sf_target = target_spec["sf_target"] or target
+    q_summary = ", ".join(f"{q['type']}:{q['value']}" for q in target_spec["qualifiers"][:5])
+    log_activity(
+        "investigate",
+        f"Nouvelle investigation '{target_spec['core_entity']}' ({ttype}"
+        + (f" · précisions: {q_summary}" if q_summary else "")
+        + f", dork={preset}, sf={sf_usecase})",
+    )
 
     health = get_global_health()
     vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
 
     searx_res = run_unified_searxng(target, preset=preset, categories=categories) if run_searx else None
-    sf_res = sf_start_scan(name, target, usecase=sf_usecase) if run_sf else None
+    sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
 
     inv_id = uuid.uuid4().hex[:12]
     classified_results = []
     if searx_res and searx_res.get("results"):
         to_store = []
         for r in searx_res["results"][:150]:
-            cat, tags = vault.classify_finding(
+            cl = taxonomy.classify_and_tag(
                 title=r.get("title", ""),
                 url=r.get("url", ""),
                 snippet=r.get("content", ""),
                 source="searxng",
+                target_spec=target_spec,
             )
             r_copy = dict(r)
-            r_copy["category"] = cat
-            r_copy["tags"] = tags
+            r_copy["category"] = cl["category"]
+            r_copy["tags"] = cl["tags"]
+            r_copy["data_type"] = cl["data_type"]
+            r_copy["data_domain"] = cl["data_domain"]
+            r_copy["family"] = cl["family"]
+            r_copy["anchor_score"] = cl["anchor_score"]
+            r_copy["confidence"] = cl["anchor_score"]
+            r_copy["matched_qualifiers"] = cl["matched_qualifiers"]
             classified_results.append(r_copy)
             to_store.append({
                 "source": "searxng",
@@ -900,26 +978,45 @@ def perform_investigation(
                 "engine": r.get("engine") or ", ".join(r.get("engines") or []),
                 "observed_at": r.get("publishedDate") or "",
             })
+        # Classement immédiat du plus probablement pertinent au moins pertinent
+        classified_results.sort(
+            key=lambda x: (-float(x.get("anchor_score") or 0.0), -len(x.get("matched_qualifiers") or ()))
+        )
         vault.store_findings(inv_id, target, to_store)
         if auto_archive:
             vault.archive_batch_async(classified_results[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
         if auto_forensics:
             run_auto_forensics_async(classified_results, inv_id=inv_id, target=target)
 
-    # Audit Web-Check passif automatique si la cible est un domaine
+    # Audit Web-Check passif automatique si la cible (ou un domaine extrait) est un domaine
     if ttype == "domain":
-        vault._run_webcheck_async(target, inv_id, target)
-        log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target}")
+        vault._run_webcheck_async(target_spec["core_entity"], inv_id, target)
+        log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target_spec['core_entity']}")
+    elif target_spec["domains"]:
+        vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
 
     # Enrichissements asynchrones (SOCMINT Maigret/Holehe + GitHub API)
-    run_socmint_async(target, inv_id)
-    run_github_enrichment_async(target, inv_id)
+    if ttype in ("username", "email"):
+        run_socmint_async(target_spec["core_entity"], inv_id)
+    for em in target_spec["emails"][:2]:
+        if em != target_spec["core_entity"]:
+            run_socmint_async(em, inv_id)
+    for handle in target_spec["usernames"][:2]:
+        if handle != target_spec["core_entity"]:
+            run_socmint_async(handle, inv_id)
+    run_github_enrichment_async(target_spec["core_entity"], inv_id)
 
     inv = {
         "id": inv_id,
         "name": name,
         "target": target,
         "target_type": ttype,
+        "target_parsed": {
+            "core_entity": target_spec["core_entity"],
+            "sf_target": sf_target,
+            "kind": ttype,
+            "qualifiers": target_spec["qualifiers"],
+        },
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
         "vpn_ip": vpn_ip,
         "dork_preset": preset,
@@ -936,22 +1033,35 @@ def perform_investigation(
     items.insert(0, inv)
     save_investigations(items[:100])
 
+    tree_res = vault.get_vault_tree(inv_id=inv_id) if classified_results else {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
+
     return {
         "ok": True,
         "investigation": inv,
         "searxng": searx_res,
         "spiderfoot": sf_res,
         "correlations": vault.get_critical_correlations(inv_id=inv_id),
+        "tree": tree_res,
         "auto_archiving": bool(auto_archive and classified_results),
     }
 
 
 def dispatch_mcp(payload):
-    """Connecte les 5 outils MCP aux fonctions réelles du Hub."""
+    """Connecte les 6 outils MCP aux fonctions réelles du Hub."""
     def _tool_search(args):
         return vault.search_vault(
             query=str(args.get("query", "")),
             category=str(args.get("category", "all")),
+            tags=str(args.get("tags", "")),
+        )
+
+    def _tool_get_tree(args):
+        return vault.get_vault_tree(
+            inv_id=str(args.get("inv_id", "")),
+            family=str(args.get("family", "")),
+            tags=str(args.get("tags", "")),
+            max_depth=int(args.get("max_depth", 7) or 7),
+            min_split=int(args.get("min_split", 6) or 6),
         )
 
     def _tool_investigate(args):
@@ -972,9 +1082,11 @@ def dispatch_mcp(payload):
 
     def _tool_correlations(args):
         inv_id = str(args.get("inv_id", ""))
+        tree_res = vault.get_vault_tree(inv_id=inv_id)
         return {
             "graph": vault.get_graph_data(inv_id=inv_id),
             "correlations": vault.get_critical_correlations(inv_id=inv_id),
+            "tree_stats": tree_res.get("stats", {}),
         }
 
     def _tool_vpn_rotate(args):
@@ -991,6 +1103,7 @@ def dispatch_mcp(payload):
         payload,
         {
             "osint_search_vault": _tool_search,
+            "osint_get_tree": _tool_get_tree,
             "osint_investigate": _tool_investigate,
             "osint_archive_url": _tool_archive,
             "osint_get_correlations": _tool_correlations,
@@ -1039,6 +1152,21 @@ class HubHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/health":
             self._send_json(get_global_health())
+            return
+
+        if parsed.path == "/api/parse-target":
+            q = qs.get("q", [""])[0]
+            spec = taxonomy.parse_target_spec(q)
+            self._send_json({
+                "ok": True,
+                "parsed": {
+                    "kind": spec["kind"],
+                    "core_entity": spec["core_entity"],
+                    "sf_target": spec["sf_target"],
+                    "qualifiers": spec["qualifiers"],
+                    "queries_preview": build_osint_queries(q, preset=qs.get("preset", ["general"])[0]) if q.strip() else [],
+                },
+            })
             return
 
         if parsed.path == "/api/activity":
@@ -1146,12 +1274,44 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": res["ok"], "count": len(rows), "results": formatted, "error": res.get("error", "")})
             return
 
-        # --- Coffre OSINT classé, Graphe, Corrélations & Archives hors-ligne ---
+        # --- Coffre OSINT classé, Arbre Récursif, Tags, Graphe, Corrélations & Archives hors-ligne ---
+        if parsed.path == "/api/vault/tree":
+            inv_id = qs.get("inv_id", [""])[0]
+            q = qs.get("q", [""])[0]
+            tags = qs.get("tags", [""])[0]
+            family = qs.get("family", [""])[0]
+            try:
+                min_split = int(qs.get("min_split", ["6"])[0] or "6")
+            except ValueError:
+                min_split = 6
+            try:
+                max_depth = int(qs.get("max_depth", ["7"])[0] or "7")
+            except ValueError:
+                max_depth = 7
+            res = vault.get_vault_tree(
+                inv_id=inv_id,
+                query=q,
+                tags=tags,
+                family=family,
+                min_split=min_split,
+                max_depth=max_depth,
+            )
+            res["correlations"] = vault.get_critical_correlations(inv_id=inv_id)
+            self._send_json(res)
+            return
+
+        if parsed.path == "/api/vault/tags":
+            inv_id = qs.get("inv_id", [""])[0]
+            family = qs.get("family", [""])[0]
+            self._send_json(vault.get_vault_tags(inv_id=inv_id, family=family))
+            return
+
         if parsed.path == "/api/vault/search":
             q = qs.get("q", [""])[0]
             cat = qs.get("category", ["all"])[0]
             inv_id = qs.get("inv_id", [""])[0]
-            res = vault.search_vault(query=q, category=cat, inv_id=inv_id)
+            tags = qs.get("tags", [""])[0]
+            res = vault.search_vault(query=q, category=cat, inv_id=inv_id, tags=tags)
             self._send_json({
                 "ok": True,
                 "stats": vault.get_vault_stats(),
@@ -1163,7 +1323,8 @@ class HubHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/vault/graph":
             inv_id = qs.get("inv_id", [""])[0]
-            graph = vault.get_graph_data(inv_id=inv_id)
+            signal_only = qs.get("signal_only", ["0"])[0] in ("1", "true", "yes")
+            graph = vault.get_graph_data(inv_id=inv_id, signal_only=signal_only)
             corrs = vault.get_critical_correlations(inv_id=inv_id)
             self._send_json({"ok": True, "correlations": corrs, **graph})
             return
@@ -1217,8 +1378,10 @@ class HubHandler(BaseHTTPRequestHandler):
                 return
             slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", found.get("target", "osint"))[:40]
             if fmt == "json":
+                vsum = vault.get_investigation_vault_summary(inv_id)
                 enriched = dict(found)
-                enriched["vault_summary"] = vault.get_investigation_vault_summary(inv_id)
+                enriched["hierarchical_tree"] = vsum.get("hierarchical_tree", [])
+                enriched["vault_summary"] = vsum
                 payload_bytes = json.dumps(enriched, ensure_ascii=False, indent=2).encode("utf-8")
                 seal = vault.seal_export_content(
                     payload_bytes,
@@ -1303,6 +1466,8 @@ class HubHandler(BaseHTTPRequestHandler):
                 wc_items = webcheck.webcheck_to_findings(wc, target=target or wc.get("host", ""))
                 if wc_items:
                     stored = vault.store_findings(inv_id, target or wc.get("host", ""), wc_items)
+                    if stored > 0 and inv_id and inv_id != "webcheck":
+                        vault.reclassify_investigation(inv_id=inv_id)
             self._send_json({"ok": wc.get("ok", False), "webcheck": wc, "stored_findings": stored})
             return
 
@@ -1311,6 +1476,14 @@ class HubHandler(BaseHTTPRequestHandler):
             keep_id = str(body.get("keep_id", "")).strip()
             merge_id = str(body.get("merge_id", "")).strip()
             self._send_json(vault.merge_findings(keep_id, merge_id))
+            return
+
+        # --- Recalcul / Reclassification multi-axes & clusters d'identités ---
+        if parsed.path == "/api/vault/reclassify":
+            inv_id = str(body.get("inv_id", "")).strip()
+            res = vault.reclassify_investigation(inv_id=inv_id)
+            log_activity("taxonomy", f"Reclassification multi-axes ({inv_id or 'global'}) -> {res.get('reclassified', 0)} découverte(s)")
+            self._send_json(res)
             return
 
         # --- Vérification cryptographique d'une archive (ou de toutes les archives) ---
@@ -1376,6 +1549,8 @@ class HubHandler(BaseHTTPRequestHandler):
                     "sf_type": ev_type,
                 })
             inserted = vault.store_findings(inv_id, target, to_store)
+            if inserted > 0 and inv_id:
+                vault.reclassify_investigation(inv_id=inv_id)
             self._send_json({"ok": True, "synced": inserted, "total_events": len(rows), "stats": vault.get_vault_stats()})
             return
 

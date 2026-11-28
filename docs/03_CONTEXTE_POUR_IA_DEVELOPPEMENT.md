@@ -1,112 +1,138 @@
-# 03 — Contexte Technique pour les IA de Développement (LLM / Agents)
+# 03 — Facette 2 : Contexte Technique pour Agents IA (Architecture, Invariants, API REST & MCP)
 
-Spécification technique de référence pour comprendre, maintenir, déboguer et étendre cette plateforme OSINT (9 conteneurs Podman *rootless*) sans casser aucun invariant.
+Document de référence conçu spécifiquement pour les **agents IA de développement (LLM / agents de code)** afin de comprendre, maintenir, déboguer et étendre `osint-hub` sans jamais régresser ni violer un invariant architectural.
 
 ---
 
 ## 1. Architecture système & topologie réseau
 
 - **9 conteneurs** orchestrés par `compose.yml` et `osint-stack.sh` :
-  1. `sentinel-dvpn` (`localhost/osint-sentinel-dvpn:local`) — Passerelle réseau unique du Pod, `cap_add: [NET_ADMIN, SYS_MODULE]`, `security_opt: [label=disable]` (requis pour `/dev/net/tun` sous Fedora/SELinux), `/dev/net/tun`, Kill Switch `iptables`, Auto-VPN gratuit OpenVPN (7 essais) + `dvpncli`, Web UI/API sur `:3845`.
-  2. `spiderfoot-osint` (`localhost/osint-spiderfoot:local`) — `network_mode: "service:sentinel-dvpn"`, Web UI/API sur `:5001`.
-  3. `searxng-osint` (`docker.io/searxng/searxng:latest`) — `network_mode: "service:sentinel-dvpn"`, Web UI + API JSON sur `:8080`.
-  4. `archivebox-osint` (`docker.io/archivebox/archivebox:latest`) — `network_mode: "service:sentinel-dvpn"`, Web UI + archivage communautaire (Readability/Wget/SQLite) sur `:8000`.
-  5. `osint-hub` (`localhost/osint-hub:local`, `mem_limit: 128m`) — `network_mode: "service:sentinel-dvpn"`, interface centrale + API pont + coffre SQLite FTS5 WAL + Graphe relationnel + Web-Check + Auto-Pivot + scellement HMAC-SHA256 + gestionnaire Clés API + passerelle MCP JSON-RPC 2.0 sur `:8090`.
-  6. `osint-socmint` (`localhost/osint-socmint:local`, `mem_limit: 192m`) — `network_mode: "service:sentinel-dvpn"`, API interne `127.0.0.1:8091` (*Maigret* + *Holehe*, stateless `tmpfs:/tmp`).
-  7. `osint-renderer` (`localhost/osint-renderer:local`, `mem_limit: 384m`, `shm_size: 256m`) — `network_mode: "service:sentinel-dvpn"`, API interne `127.0.0.1:8092` (*Chromium headless* à la demande DOM + PNG, stateless `tmpfs:/tmp`).
-  8. `osint-forensics` (`localhost/osint-forensics:local`, `mem_limit: 128m`) — `network_mode: "service:sentinel-dvpn"`, API interne `127.0.0.1:8093` (Alpine 3.20 + *ExifTool* + *Poppler* + *Tesseract OCR fra/eng*, stateless `tmpfs:/tmp`).
-  9. `osint-portainer` (`docker.io/portainer/portainer-ce:latest`) — Bridge local, `security_opt: [label=disable]`, socket `${CONTAINER_SOCK}:/var/run/docker.sock`, Web UI sur `:9000`.
-- **Règle réseau fondamentale** :
-  - Tous les services en `network_mode: "service:sentinel-dvpn"` communiquent entre eux **en loopback sur `127.0.0.1`** (`3845`, `5001`, `8080`, `8000`, `8090`, et ports internes `8091`, `8092`, `8093`).
-  - Seuls les ports opérateur (`8090`, `3845`, `5001`, `8080`, `8000`) sont publiés dans `services.sentinel-dvpn.ports` (liés à `127.0.0.1`). Les micro-services `8091–8093` restent strictement internes.
-  - Les variables `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `ALL_PROXY`, `all_proxy` sont explicitement vidées dans `compose.yml`. En complément, tous les clients HTTP Python utilisent `urllib.request.build_opener(urllib.request.ProxyHandler({}))`.
+  - **Passerelle réseau unique** : `sentinel-dvpn` (`:3845`) porte `/dev/net/tun`, le Kill Switch `iptables` et publie sur `127.0.0.1` les ports opérateur (`8090`, `3845`, `5001`, `8080`, `8000`).
+  - **7 conteneurs en `network_mode: "service:sentinel-dvpn"`** : `spiderfoot-osint` (`:5001`), `searxng-osint` (`:8080`), `archivebox-osint` (`:8000`), `osint-hub` (`:8090`, `128m`), `osint-socmint` (`:8091`, `192m`), `osint-renderer` (`:8092`, `384m`), `osint-forensics` (`:8093`, `128m`).
+  - **1 conteneur d'administration isolé (bridge local)** : `osint-portainer` (`127.0.0.1:9000`).
+- **Communication inter-services** :
+  - Tous les services partageant `service:sentinel-dvpn` se parlent en **loopback `127.0.0.1:<port>`**.
+  - Les variables `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `ALL_PROXY`, `all_proxy` sont vidées dans `compose.yml` et contournées côté Python via `urllib.request.build_opener(urllib.request.ProxyHandler({}))`.
 
 ---
 
 ## 2. Invariants critiques (NE JAMAIS CASSER)
 
-1. **Portabilité totale par copier-coller** :
-   - Zéro chemin absolu codé en dur dans les fichiers sources.
-   - `osint-stack.sh` régénère `.env` (`CONTAINER_SOCK`, `VOLUME_LABEL`, `VOLUME_LABEL_COMMA`) selon l'UID et SELinux de la machine courante tout en préservant les ports personnalisés.
-   - Toutes les données persistantes vivent dans `hub-data/`, `archivebox-data/`, `sentinel-data/`, `spiderfoot-data/`, `searxng-data/`, `portainer-data/`.
-2. **Zéro dépendance pip pour `osint-hub` et `sentinel-dvpn` Web UI** :
-   - `containers/hub/app.py`, `containers/hub/vault.py` et `containers/sentinel/webui.py` n'utilisent que la bibliothèque standard Python 3 (`http.server`, `sqlite3` FTS5, `hashlib`, `html.parser`, `urllib`, `subprocess`, `threading`, `csv`, `gzip`, `base64`, `signal`).
-3. **Arrêt propre `SIGTERM`** :
-   - `webui.py` et `app.py` interceptent `SIGTERM`/`SIGINT` pour quitter immédiatement (évite le délai de 10s avant `SIGKILL` sous Podman). `webui.py` coupe aussi proprement les processus VPN (`disconnect_vpn()`) avant de quitter.
-4. **Spécificités amont vérifiées (ne pas régresser)** :
-   - **SpiderFoot 4.0 (`/startscan`)** : envoyer `Accept: application/json` pour recevoir du JSON (sinon page HTML) ; le profil `all` doit être en **minuscules** (`"all"`), tandis que `"Passive"`, `"Footprint"`, `"Investigate"` prennent une **majuscule** ; les noms/pseudos nécessitent des guillemets doubles (`"Jean Dupont"`) ; `/scanstatus` retourne `[id, name, created, started, ended, status_str, correlations_dict]` (index `5` = statut !).
-   - **Sentinel CLI (`dvpncli`)** : flags réels `--keyring.backend file` (avec un point), `--page.limit`, `--status active`, `--rpc.addrs`, `--output-format json`.
-   - **OpenVPN 2.7 + OpenSSL 3.5 (VPN Gate)** : nécessite `--data-ciphers AES-256-GCM:AES-128-GCM:AES-128-CBC:AES-256-CBC:CHACHA20-POLY1305 --data-ciphers-fallback AES-128-CBC --tls-cipher DEFAULT:@SECLEVEL=0`, suppression des directives obsolètes `comp-lzo`/`compress`, et `security_opt: [label=disable]` sur `sentinel-dvpn` pour `/dev/net/tun` sous SELinux.
-   - **Images vérifiées** : `ghcr.io/sentinel-official/sentinel-dvpncli:latest`, `docker.io/searxng/searxng:latest`, `docker.io/archivebox/archivebox:latest`, `docker.io/portainer/portainer-ce:latest`, `docker.io/library/python:3.11-slim-bookworm` (SpiderFoot), `docker.io/library/python:3.11-alpine` (Hub).
+1. **Zéro dépendance `pip` dans `osint-hub` et `sentinel-dvpn/webui.py`** :
+   - Tous les modules de `containers/hub/` (`app.py`, `vault.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `apikeys.py`, `mcp_server.py`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
+   - Tout nouveau fichier `.py` ajouté dans `containers/hub/` **DOIT** être ajouté via une directive `COPY` explicite dans `containers/hub/Containerfile`.
+2. **Portabilité totale par copier-coller** :
+   - Zéro chemin absolu codé en dur dans les sources. Toutes les données résident dans `HUB_DATA_DIR=/data` (`./hub-data`).
+   - Les migrations SQLite dans `vault.init_db()` doivent être **100 % idempotentes** (`_ensure_column` + `CREATE INDEX IF NOT EXISTS` après ajout des colonnes).
+3. **Rétrocompatibilité ascendante stricte** :
+   - Préserver les 6 catégories historiques (`identity`, `contact`, `infra`, `document`, `leak`, `web`), la colonne `dedup_key UNIQUE`, la table `relations` et les signatures HMAC-SHA256.
+   - `vault.classify_finding(...)` reste rétrocompatible `(cat, tags)` tout en déléguant à `taxonomy.classify_and_tag(...)`.
+4. **Budget mémoire & gestion cache** :
+   - `osint-hub` est plafonné à `mem_limit: 128m`. Le cache d'arbres dans `tree_engine.py` est un LRU borné à **16 entrées**, invalidé systématiquement sur toute écriture SQLite (`store_findings`, `merge_findings`, `archive_url`, `reclassify_investigation`).
+5. **Arrêt propre `SIGTERM`** :
+   - `app.py` et `webui.py` interceptent `SIGTERM`/`SIGINT` pour quitter sans délai de 10 s sous Podman.
+6. **Spécificités amont vérifiées** :
+   - **SpiderFoot 4.0** : header `Accept: application/json` requis sur `/startscan` ; usecase `"all"` en minuscules, `"Passive"`/`"Footprint"`/`"Investigate"` avec majuscule ; noms/pseudos encadrés de guillemets doubles (`sf_target`) ; `/scanstatus` retourne le statut à l'index `5`.
+   - **OpenVPN 2.7 + OpenSSL 3.5** : voir [05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md](05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md).
 
 ---
 
-## 3. Contrats d'API complets
+## 3. Contrats d'API REST complets du Hub (`containers/hub/app.py` — `127.0.0.1:8090`)
 
-### A. Hub Central (`containers/hub/app.py` + `vault.py` + `webcheck.py` + `apikeys.py` + `mcp_server.py` — `127.0.0.1:8090`)
+### A. Investigation unifiée, parsing multi-termes & enrichissements
+| Méthode | Endpoint | Paramètres / Corps | Réponse & comportement |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/` | — | Sert `containers/hub/index.html` (SPA complète sans dépendance). |
+| `GET` | `/api/health` | — | État des 9 services, ports publics, stats coffre (`findings`, `archives`, `relations`, `by_category`) et tunnel VPN actif. |
+| `GET` | `/api/activity` | — | 40 derniers événements du journal temps réel unifié du Hub. |
+| `GET` | `/api/parse-target` | `q`, `preset?` | Analyse multi-termes déterministe (`taxonomy.parse_target_spec`) → `{ok, parsed: {kind, core_entity, sf_target, qualifiers, queries_preview}}`. |
+| `POST` | `/api/investigate` | `{target, name?, run_searxng?, run_spiderfoot?, auto_archive?, auto_forensics?, dork_preset?, categories?, sf_usecase?}` | Parse la cible composée, lance SearXNG (dorks ciblés), classe & trie par pertinence probabiliste, stocke en SQLite/FTS5, lance SpiderFoot sur `sf_target`, Web-Check, SOCMINT, GitHub API, Auto-Archive Top 5 et Auto-Forensics Top 3 PDF. Retourne `{ok, investigation, searxng, spiderfoot, correlations, tree, auto_archiving}`. |
+| `POST` | `/api/investigate/autopivot` | `{inv_id, max_pivots?: 5, min_confidence?: 0.85}` | Auto-pivot récursif borné en arrière-plan sur les entités inédites. |
+| `GET` | `/api/investigate/autopivot/status` | `inv_id` | État d'avancement et découvertes ajoutées par l'auto-pivot. |
+| `POST` | `/api/webcheck` | `{url, inv_id?, target?}` | Audit passif TLS/X.509 SAN, HTTP headers, technologies, Analytics IDs, `robots.txt` & `security.txt` + injection Coffre. |
+| `POST` | `/api/socmint/lookup` | `{target, mode?: "auto"\|"username"\|"email", inv_id?}` | Appel `socmint-worker` (`:8091` Maigret / Holehe) + injection Coffre. |
+| `POST` | `/api/forensics/inspect` | `{url, inv_id?, target?}` | Appel `doc-forensics` (`:8093` ExifTool + Poppler + OCR) + injection Coffre. |
 
+### B. Coffre OSINT, Arbre Récursif, Taxonomie, Graphe & Archives
+| Méthode | Endpoint | Paramètres / Corps | Réponse & comportement |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/api/vault/tree` | `inv_id?`, `q?`, `tags?` (CSV), `family?`, `min_split?` (`6`), `max_depth?` (`7`) | Retourne `{ok, inv_id, target, stats, tree, labels, correlations}` (arbre récursif multi-paliers + cache LRU). |
+| `GET` | `/api/vault/tags` | `inv_id?`, `family?` | Retourne `{ok, inv_id, total, by_type, by_domain, by_family, labels}` pour la barre bi-axiale. |
+| `POST` | `/api/vault/reclassify` | `{inv_id?}` | Recalcule tags multi-axes, scores $S_{\text{anchor}} / S_{\text{graph}} / C$, familles $P_0$, clusters $P_1$ et réindexe `vault_fts`. |
+| `GET` | `/api/vault/search` | `q?`, `category?`, `inv_id?`, `tags?` (CSV) | Recherche FTS5 (fallback `LIKE`) filtrable par catégorie historique et/ou tags multi-axes (`type:*`, `domain:*`, `qual:*`, `family:*`). |
+| `GET` | `/api/vault/graph` | `inv_id?`, `signal_only?` (`0\|1`) | Retourne `{ok, nodes, edges, timeline, correlations}` (avec `signal_only=1`, ne conserve que `target_root`, `family:direct` et `family:ecosystem`). |
+| `GET` | `/api/vault/correlations` | `inv_id?` | Corrélations critiques (`severity: "high"` ou `"pivot"`). |
+| `POST` | `/api/vault/merge` | `{keep_id, merge_id}` | Fusionne deux nœuds dans SQLite, réassigne les relations, met à jour FTS5 et invalide le cache d'arbre. |
+| `POST` | `/api/vault/sync-spiderfoot` | `{scan_id, inv_id?, target?}` | Importe et classifie jusqu'à 500 événements SpiderFoot dans le Coffre. |
+| `POST` | `/api/archive` / `/api/archive/batch` | `{url, title?, inv_id?, target?, visual_capture?}` ou `{urls: [...], inv_id?, target?}` | Capture hors-ligne via VPN (HTML + texte + PNG optionnel), scellement HMAC-SHA256, tag `qual:archived_offline`, envoi ArchiveBox. |
+| `GET` | `/api/archives` / `/api/archives/<id>/view` | `inv_id?` / `mode=text\|html\|png` | Liste ou lecture 100 % hors-ligne des archives capturées. |
+| `POST` | `/api/archives/<id>/verify` / `verify-all` | `{inv_id?}` | Contrôle d'intégrité cryptographique SHA-256 + HMAC-SHA256 sur disque. |
+
+### C. Dossiers, Exports scellés, Clés API, Ponts & Passerelle MCP
 | Méthode | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/` | Sert `containers/hub/index.html` |
-| `GET` | `/api/health` | État des 9 services (`sentinel`, `spiderfoot`, `searxng`, `archivebox`, `socmint`, `renderer`, `forensics`), ports, stats du coffre (`findings`, `archives`, `relations`, `by_category`) et tunnel actif |
-| `GET` | `/api/activity` | Journal d'activité unifié en temps réel des workers du Hub (50 derniers événements) |
-| `POST` | `/api/investigate` | Orchestre SearXNG + classement SQLite FTS5 + triplets graphe + Web-Check (si domaine) + SOCMINT (si pseudo/e-mail) + GitHub API + auto-archive Top 5 + auto-forensics Top 3 PDF + scan SpiderFoot.<br>Body : `{target, name?, run_searxng?, run_spiderfoot?, auto_archive?, auto_forensics?, dork_preset?, categories?, sf_usecase?}` |
-| `POST` | `/api/investigate/autopivot` | Lance un auto-pivot récursif borné en arrière-plan : `{inv_id, max_pivots?: 5, min_confidence?: 0.85}` |
-| `GET` | `/api/investigate/autopivot/status?inv_id=` | Progression et résultats de l'auto-pivot |
-| `POST` | `/api/webcheck` | Audit passif instantané TLS/SAN, HTTP headers, technologies, analytics IDs, `robots.txt` & `security.txt` : `{url, inv_id?, target?}` |
-| `POST` | `/api/socmint/lookup` | Appel direct `socmint-worker` (`:8091` Maigret / Holehe) + injection Coffre : `{target, mode?: "auto"\|"username"\|"email", inv_id?}` |
-| `POST` | `/api/forensics/inspect` | Appel `doc-forensics` (`:8093` ExifTool + Poppler + Tesseract OCR) + indexation FTS5/Graphe : `{url, inv_id?, target?}` |
-| `GET` | `/api/vault/search?q=&category=&inv_id=` | Recherche plein-texte FTS5 (avec fallback LIKE) et filtrage par catégorie + corrélations critiques |
-| `GET` | `/api/vault/graph?inv_id=` | Nœuds, arêtes (`relations`), frise chronologique (`timeline`) et corrélations critiques |
-| `GET` | `/api/vault/correlations?inv_id=` | Liste des corrélations critiques (`high` et `pivot`) |
-| `POST` | `/api/vault/merge` | Fusionne deux nœuds du graphe et réassigne leurs relations : `{keep_id, merge_id}` |
-| `POST` | `/api/vault/sync-spiderfoot` | Importe et classe jusqu'à 500 événements d'un scan SpiderFoot dans le coffre SQLite FTS5 : `{scan_id, inv_id?, target?}` |
-| `POST` | `/api/archive` | Capture hors-ligne via VPN (HTML + texte + PNG optionnel via `headless-renderer` + SHA-256 + HMAC-SHA256 + Web-Check + ArchiveBox) : `{url, title?, inv_id?, target?, send_to_archivebox?, visual_capture?}` |
-| `POST` | `/api/archive/batch` | Archive en arrière-plan jusqu'à 10 URLs : `{urls: [{url, title}], inv_id?, target?}` |
-| `GET` | `/api/archives?inv_id=` | Liste ordonnée des pages archivées hors-ligne |
-| `GET` | `/api/archives/<id>/view?mode=text\|html\|png` | Sert le contenu archivé 100 % hors-ligne depuis `/data/archives/<slug>/` |
-| `POST` | `/api/archives/<id>/verify` | Vérifie sur disque le SHA-256 et le scellement HMAC-SHA256 d'une archive |
-| `POST` | `/api/archives/verify-all` | Vérifie en lot l'intégrité cryptographique de toutes les archives (`{inv_id?}`) |
-| `GET` / `POST` | `/api/settings/apikeys` | Lecture masquée (`••••1234`) et écriture atomique (`0600`) de `hub-data/api_keys.json` + synchro SpiderFoot |
-| `POST` | `/api/mcp` | Passerelle JSON-RPC 2.0 Model Context Protocol (`initialize`, `tools/list`, `tools/call` sur 5 outils OSINT) |
-| `GET` | `/api/spiderfoot/scans` / `live` / `summary` / `results` | Pilotage & suivi temps réel SpiderFoot |
-| `POST` | `/api/spiderfoot/stop` / `autoconfig-searxng` | Arrêt de scan & auto-config SearXNG dans SpiderFoot |
-| `GET` / `POST` | `/api/sentinel/*` | Auto-VPN (`autoconnect`, `autoconnect/status`), `nodes`, `connect`, `disconnect`, `killswitch` |
-| `GET` / `POST` | `/api/investigations` / `notes` / `delete` | Gestion des dossiers `hub-data/investigations.json` (écriture atomique) |
-| `GET` | `/api/investigations/<id>/export?format=md\|json` | Export rapport unifié (Coffre + Corrélations + Archives) scellé HMAC-SHA256 |
-
-### B. Micro-services internes (`127.0.0.1` dans `service:sentinel-dvpn`)
-- **`socmint-worker` (`:8091`)** : `GET /health`, `POST /lookup/username` (`{username, top_sites}`), `POST /lookup/email` (`{email}`).
-- **`headless-renderer` (`:8092`)** : `GET /health`, `POST /render` (`{url, screenshot}`) → `{ok, html, screenshot_png_b64, final_url}`.
-- **`doc-forensics` (`:8093`)** : `GET /health`, `POST /inspect` (`{url, max_bytes}`) → `{ok, metadata, extracted_text, entities}`.
-
-### C. Schéma SQLite (`hub-data/osint_vault.db`, mode `WAL` + migrations idempotentes)
-- `findings(id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key UNIQUE, confidence REAL DEFAULT 0.85, observed_at TEXT)`
-- `archives(id, inv_id, target, url, title, sha256, vpn_ip, captured_at, html_path, text_path, text_excerpt, size_bytes, archivebox_sent, hmac_seal TEXT, screenshot_path TEXT)`
-- `relations(id INTEGER PRIMARY KEY AUTOINCREMENT, inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at, UNIQUE(inv_id, src_finding_id, relation_type, dst_finding_id))`
-- `vault_fts` (`VIRTUAL TABLE ... USING fts5(ref_type, ref_id, target, category, title, content)`)
-- Fichiers secrets protégés (`0600`) dans `hub-data/` : `vault_secret.key` (clé HMAC 32 octets) et `api_keys.json`.
+| `GET` | `/api/investigations` | Liste les dossiers de `hub-data/investigations.json`. |
+| `GET` | `/api/investigations/<id>/export?format=md\|json` | Export hiérarchique (arbre récursif + sommaire + annexe homonymes/bruit en `.md` ; clé `hierarchical_tree` en `.json`) scellé **HMAC-SHA256**. |
+| `POST` | `/api/investigations/notes` / `delete` | Mise à jour atomique des notes ou suppression d'un dossier. |
+| `GET` / `POST` | `/api/settings/apikeys` | Gestion masquée (`••••1234`) de `hub-data/api_keys.json` (`0600`) + synchro automatique SpiderFoot. |
+| `GET` / `POST` | `/api/spiderfoot/*` & `/api/sentinel/*` | Ponts transparents vers SpiderFoot (`:5001`) et Sentinel dVPN (`:3845`). |
+| `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **6 outils** : `osint_search_vault`, `osint_get_tree`, `osint_investigate`, `osint_archive_url`, `osint_get_correlations` (inclut `tree_stats`), `osint_vpn_rotate`. |
 
 ---
 
-## 4. Recette d'extension & validation
+## 4. Schéma SQLite (`hub-data/osint_vault.db`, mode WAL + FTS5)
 
-### Ajouter un nouvel outil OSINT dans la symbiose
-1. Ajouter le service dans `compose.yml` avec `network_mode: "service:sentinel-dvpn"`, variables proxy vidées, `mem_limit` plafonné, volume relatif (ou `tmpfs: [/tmp]` si stateless) et port exposé sur `127.0.0.1` dans `services.sentinel-dvpn.ports` uniquement s'il doit être accessible depuis l'hôte.
-2. Mettre à jour `osint-stack.sh` (`IMG_*`, `provision_containers`, `cmd_export_images`, `cmd_status`, `cmd_help`).
-3. Connecter l'outil dans `containers/hub/app.py`, stocker ses résultats via `vault.store_findings(...)`, tracer son activité via `log_activity(...)` et ajouter ses contrôles dans `containers/hub/index.html`.
-4. Mettre à jour `docs/01_SOMMAIRE_FICHIERS_ET_DOSSIERS.md`, `docs/02_GUIDE_FORMATION_HUMAINS.md`, `docs/03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md` et `README.md`.
+```sql
+-- Table findings (colonnes historiques + migrations multi-axes)
+findings(
+  id TEXT PRIMARY KEY, inv_id TEXT, target TEXT, source TEXT,
+  category TEXT, tags TEXT, title TEXT, value TEXT, url TEXT, snippet TEXT,
+  engine TEXT, created_at TEXT, archive_id TEXT, dedup_key TEXT UNIQUE,
+  confidence REAL DEFAULT 0.85, observed_at TEXT,
+  family TEXT DEFAULT 'family:ecosystem',
+  cluster_id TEXT DEFAULT '',
+  data_type TEXT DEFAULT 'type:web_page',
+  data_domain TEXT DEFAULT 'domain:web_presence',
+  anchor_score REAL DEFAULT 0.50
+);
+-- Index : idx_findings_cat, idx_findings_inv, idx_findings_target,
+--         idx_findings_inv_family(inv_id, family, confidence DESC),
+--         idx_findings_inv_cluster(inv_id, cluster_id)
 
-### Validation obligatoire avant livraison
+-- Table archives
+archives(
+  id TEXT PRIMARY KEY, inv_id TEXT, target TEXT, url TEXT, title TEXT,
+  sha256 TEXT, vpn_ip TEXT, captured_at TEXT, html_path TEXT, text_path TEXT,
+  text_excerpt TEXT, size_bytes INTEGER, archivebox_sent INTEGER DEFAULT 0,
+  hmac_seal TEXT DEFAULT '', screenshot_path TEXT DEFAULT ''
+);
+
+-- Table relations (graphe orienté dédupliqué)
+relations(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, inv_id TEXT NOT NULL,
+  src_finding_id TEXT NOT NULL, relation_type TEXT NOT NULL,
+  dst_finding_id TEXT NOT NULL, confidence REAL DEFAULT 0.85,
+  evidence TEXT DEFAULT '', created_at TEXT NOT NULL,
+  UNIQUE(inv_id, src_finding_id, relation_type, dst_finding_id)
+);
+
+-- Index plein-texte FTS5 (inclut les tags normalisés type:*, domain:*, qual:*, family:*)
+vault_fts USING fts5(ref_type, ref_id, target, category, title, content);
+```
+
+---
+
+## 5. Commandes de validation obligatoires pour les agents IA
+
 ```bash
+# 1. Contrôle syntaxique complet (shell + Python)
 bash -n osint-stack.sh
 sh -n sentinel-entrypoint.sh
 python3 -m py_compile containers/hub/*.py containers/sentinel/webui.py containers/socmint/worker.py containers/renderer/renderer.py containers/forensics/forensics.py
 find containers -name "__pycache__" -exec rm -rf {} +
 podman-compose -f compose.yml config >/dev/null
-```
-Rebuild rapide du Hub uniquement (sans couper le tunnel VPN actif) :
-```bash
+
+# 2. Rebuild & redéploiement du Hub
 podman build -t localhost/osint-hub:local -f containers/hub/Containerfile containers/hub
 podman-compose -f compose.yml up -d --no-build --force-recreate osint-hub
 ```

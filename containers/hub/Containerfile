@@ -10,6 +10,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /opt/osint-hub
 COPY webcheck.py /opt/osint-hub/webcheck.py
 COPY apikeys.py /opt/osint-hub/apikeys.py
+COPY taxonomy.py /opt/osint-hub/taxonomy.py
+COPY tree_engine.py /opt/osint-hub/tree_engine.py
 COPY mcp_server.py /opt/osint-hub/mcp_server.py
 COPY vault.py /opt/osint-hub/vault.py
 COPY app.py /opt/osint-hub/app.py
