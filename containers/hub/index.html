@@ -589,6 +589,23 @@
   .profil-card { border-left: 3px solid var(--ok); background: rgba(0,186,124,0.05); }
   .profil-card .cluster-label { color: var(--ok); }
 
+  /* Arborescence du profil (parent ultime -> enfants du plus rare au moins rare) + sources cliquables */
+  .feed-toolbar { margin: 12px 14px 0; padding: 8px 12px; background: var(--card); border: 1px solid var(--border); border-radius: 10px; font-size: 0.78rem; color: var(--muted); }
+  .profil-tree { margin-top: 10px; padding: 8px 10px 10px; border: 1px dashed rgba(0,186,124,0.45); border-radius: 10px; background: rgba(0,186,124,0.04); }
+  .info-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 4px 8px; border-radius: 8px; cursor: pointer; font-size: 0.84rem; }
+  .info-row:hover { background: rgba(29,155,240,0.10); }
+  .info-row.info-parent { font-size: 0.95rem; background: rgba(0,186,124,0.10); border: 1px solid rgba(0,186,124,0.4); margin-bottom: 4px; }
+  .info-caret { color: var(--muted); font-weight: 800; flex-shrink: 0; }
+  .info-row .cnt { opacity: 0.65; font-size: 0.72rem; font-weight: 500; }
+  .info-row .ev { color: var(--ok); font-size: 0.72rem; font-weight: 700; }
+  .info-srcs { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+  .info-src { font-size: 0.7rem; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--accent); text-decoration: none; background: var(--deep); font-weight: 600; }
+  .info-src:hover { border-color: var(--accent); text-decoration: underline; }
+  details.source-card summary.cluster-hdr { cursor: pointer; list-style: none; }
+  details.source-card summary.cluster-hdr::-webkit-details-marker { display: none; }
+  details.source-card[open] summary.cluster-hdr .tree-caret { transform: rotate(90deg); }
+  details.source-card > .source-results { margin-top: 6px; }
+
   /* Points de rupture stricts (Spec 06 §2.1) */
   @media (max-width: 1279px) {
     .app-shell { grid-template-columns: 72px minmax(0, 1fr); }
@@ -3816,10 +3833,15 @@ function _aggregateChips(items) {
     (lf.display_chips || []).forEach(c => {
       const key = String(c.token || c.label || '').toLowerCase();
       if (!key) return;
-      const cur = map.get(key) || {token: String(c.token || c.label), label: c.label || String(c.token || ''), icon: c.icon || '🔎', kind: c.kind || 'keyword', tier: c.tier || 'common', count: 0};
+      const cur = map.get(key) || {token: String(c.token || c.label), label: c.label || String(c.token || ''), icon: c.icon || '🔎', kind: c.kind || 'keyword', tier: c.tier || 'common', count: 0, sources: []};
       cur.count++;
       if ((_TIER_RANK[c.tier] || 0) > (_TIER_RANK[cur.tier] || 0)) cur.tier = c.tier;
       if (c.kind && c.kind !== 'keyword') cur.kind = c.kind;
+      const host = (() => { try { return new URL(lf.url).hostname; } catch { return ''; } })();
+      if (cur.sources.length < 4 && (lf.url || lf.source)) {
+        const s = {url: lf.url || '', title: lf.title || '', source: lf.source || '', host};
+        if (!cur.sources.some(x => x.url === s.url)) cur.sources.push(s);
+      }
       map.set(key, cur);
     });
   });
@@ -3831,11 +3853,19 @@ function _rarityScore(c, total) {
   const freq = (c.count || 1) / Math.max(1, total || 1);
   return tierW * 10 - freq * 8 + (c.evidence || 0);
 }
+function _infoSourcesHtml(c) {
+  const srcs = (c.sources || []).slice(0, 3);
+  if (!srcs.length) return '';
+  return `<span class="info-srcs" title="Source(s) de cette information — lien cliquable vers la page source">` + srcs.map(s => s.url
+    ? `<a class="info-src" href="${esc(s.url)}" target="_blank" rel="noreferrer" title="${esc(s.title || s.url)} — ${esc(s.source || '')}">🔗 ${esc(s.host || 'source')}</a>`
+    : `<span class="info-src" title="${esc(s.source || '')}">⚙ ${esc(s.source || 'src')}</span>`).join('') + '</span>';
+}
 function renderInfoChip(c) {
   return `<button type="button" class="micro-tag tier-${esc(c.tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}" data-kind="${esc(c.kind || '')}"
     title="Valider « ${esc(c.token)} » (${esc(fluxKindLabel(c.kind))}) — ajouter aux informations recherchées${c.count > 1 ? ` · ${c.count} source(s)` : ''}${c.evidence ? ' · preuve ★' + c.evidence : ''}">
     <span class="tag-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}" data-kind="${esc(c.kind || '')}" title="Changer le type de cette information">${esc(fluxKindLabel(c.kind))}</span>
     ${esc(c.icon || '🔎')} ${esc(c.label)}${c.count > 1 ? ` <span class="cnt">×${c.count}</span>` : ''}${c.evidence ? ` <span class="ev">★${c.evidence}</span>` : ''}
+    ${_infoSourcesHtml(c)}
     <span class="tag-act ok" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur CETTE information seule (ajoutée aux recherchées)">🔀</span>
     <span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Rejeter cette information">−</span>
   </button>`;
@@ -3886,22 +3916,23 @@ function _groupBySource(items) {
     return {key, items: its, best};
   }).sort((a, b) => ((b.best.validated_count || 0) - (a.best.validated_count || 0)) || ((b.best.confidence || 0) - (a.best.confidence || 0)) || (b.items.length - a.items.length));
 }
-function renderSourceCard(key, items) {
+function renderSourceCard(key, items, open) {
   const icon = _sourceIcon(key);
   const best = items.reduce((a, b) => (((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0))) >= 0 ? b : a, items[0] || {});
   const bestVal = best.validated_count || 0;
   const bestConf = Math.round((best.confidence ?? best.anchor_score ?? 0) * 100);
   const confCls = bestConf >= 85 ? 'conf-high' : (bestConf >= 60 ? 'conf-mid' : 'conf-low');
-  return `<div class="cluster-card source-card">
-    <div class="cluster-hdr">
+  return `<details class="cluster-card source-card"${open ? ' open' : ''}>
+    <summary class="cluster-hdr">
       <span class="src-avatar">${icon}</span>
       <strong class="cluster-label">${esc(key)}</strong>
       <span class="badge b-info">${items.length} résultat(s)</span>
       ${bestVal >= 2 ? `<span class="corr-badge" title="Quantité de combinaisons d'informations validées de la recherche — ordre d'affichage">✓ ${bestVal} infos validées combinées</span>` : ''}
       <span class="conf-badge ${confCls}" title="Confiance du meilleur résultat">🎯 ${bestConf}%</span>
-    </div>
+      <span class="tree-caret">▸</span>
+    </summary>
     <div class="source-results">${items.map(renderFluxCard).join('')}</div>
-  </div>`;
+  </details>`;
 }
 function renderClusterCard(node) {
   const leaves = _walkLeaves(node).filter(_fluxCardMatchesLocalFilter);
@@ -4016,6 +4047,67 @@ function isValidatedResult(lf) {
 }
 
 // Cluster « Profil » : tous les résultats validés, consultables et exportables
+// Ordre de rareté des informations : unique > rare > characteristic/ère > commun,
+// puis priorité de type (SIREN/SIRET > UID > e-mail > … > nom > date > âge/lieu > métier > terme)
+const _KIND_PRIO = {siren: 0, siret: 0, uid: 1, archive: 2, email: 3, phone: 4, handle: 5, domain: 6, ip: 7, person: 10, name: 10, date: 12, era: 13, postal: 14, location: 15, role: 16, art: 17, vitality: 18, type: 18, keyword: 20};
+function _infoSortKey(c) {
+  const tierW = {unique: 0, rare: 1, characteristic: 2, era: 2, common: 3}[c.tier] ?? 3;
+  return tierW * 100 + (_KIND_PRIO[c.kind] ?? 19) * 10 - Math.min(c.count || 1, 9) - (c.evidence || 0);
+}
+
+// Arborescence du profil : le profil n'est que l'information PARENT ULTIME de toutes les autres
+function renderProfilTree(items) {
+  const evid = {};
+  Object.values(HubState.termGroups || {}).forEach(arr => (arr || []).forEach(t => { evid[String(t.term || '').toLowerCase()] = t.evidence || 0; }));
+  const infos = _aggregateChips(items).map(c => { c.evidence = evid[String(c.token).toLowerCase()] || 0; return c; });
+  const searched = HubState.tokens.filter(t => t.mode !== 'exclude');
+  let parent = searched.find(t => t.kind === 'person' || t.kind === 'name' || t.kind === 'handle')
+    || infos.find(c => c.kind === 'person' || c.kind === 'name')
+    || null;
+  if (!parent) {
+    const dom = HubState.treeData && HubState.treeData.stats && HubState.treeData.stats.dominant_profile;
+    if (dom && dom.label) parent = {token: String(dom.label), label: String(dom.label), kind: 'person', tier: 'rare', count: items.length, sources: []};
+  }
+  if (!parent) parent = {token: HubState.invTarget || 'Profil', label: HubState.invTarget || 'Profil', kind: 'person', tier: 'rare', count: items.length, sources: []};
+  const parentInfo = infos.find(c => String(c.token).toLowerCase() === String(parent.token).toLowerCase());
+  if (parentInfo) { parent.count = parentInfo.count; parent.sources = parentInfo.sources; if (parentInfo.tier) parent.tier = parentInfo.tier; }
+  const children = infos
+    .filter(c => String(c.token).toLowerCase() !== String(parent.token).toLowerCase())
+    .sort((a, b) => _infoSortKey(a) - _infoSortKey(b)); // du PLUS rare au moins rare
+  const rowHtml = (c, isParent) => `<div class="info-row tier-${esc(c.tier)}${isParent ? ' info-parent' : ''}" data-action="filter-info" data-token="${esc(c.token)}"
+    title="Clic : agréger les résultats contenant cette information · clic sur le type : changer le type · 🔀 pivoter · − rejeter">
+    <span class="info-caret">${isParent ? '👤' : '└─'}</span>
+    <span class="tag-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}" data-kind="${esc(c.kind || '')}" title="Changer le type de cette information">${esc(fluxKindLabel(c.kind))}</span>
+    <strong>${esc(c.icon || '🔎')} ${esc(c.label)}</strong>
+    <span class="cnt">×${c.count}</span>${c.evidence ? ` <span class="ev">★${c.evidence}</span>` : ''}
+    ${_infoSourcesHtml(c)}
+    <span class="tag-act ok" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur CETTE information seule (ajoutée aux recherchées)">🔀</span>
+    <span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Rejeter cette information">−</span>
+  </div>`;
+  return `<div class="profil-tree">
+    <div class="feed-section-title">🌳 Arborescence du profil — parent ultime 👤 ${esc(parent.label)}, enfants classés du PLUS RARE au moins rare (clic sur une info = agréger les résultats qui la contiennent)</div>
+    ${rowHtml(parent, true)}
+    ${children.slice(0, 80).map(c => rowHtml(c, false)).join('')}
+    ${children.length > 80 ? `<div class="muted" style="font-size:0.76rem; padding:2px 0 6px 18px;">… et ${children.length - 80} autres informations</div>` : ''}
+  </div>`;
+}
+
+// Clic sur une information = agrégateur : on n'affiche plus que les résultats qui la contiennent
+function fluxFilterInfo(token) {
+  const lt = String(token || '').toLowerCase();
+  if (!lt) return;
+  if (HubState.localFilterTags.length === 1 && HubState.localFilterTags[0] === lt) {
+    HubState.localFilterTags = [];
+  } else {
+    HubState.localFilterTags = [lt];
+  }
+  renderFluxFeed();
+  const feed = document.getElementById('flux-feed');
+  if (feed) feed.scrollIntoView({behavior: 'smooth', block: 'start'});
+  toast(HubState.localFilterTags.length ? `Agrégation sur l'information « ${token} » — résultats filtrés.` : 'Filtre retiré — tous les résultats réaffichés.');
+}
+
+// Cluster « Profil » : arborescence d'informations + tous les résultats validés consultables + export
 function renderProfilCluster(items) {
   const totalVal = items.reduce((n, x) => n + (x.validated_count || 0), 0);
   const invId = HubState.invId || '';
@@ -4029,7 +4121,10 @@ function renderProfilCluster(items) {
       ${invId ? `<a class="sec sm" href="/api/investigations/${encodeURIComponent(invId)}/export?format=json" title="Export scellé HMAC-SHA256 du dossier complet (JSON)">📄 Dossier JSON</a>
       <a class="sec sm" href="/api/investigations/${encodeURIComponent(invId)}/export?format=md" title="Rapport Markdown scellé du dossier">📝 Rapport MD</a>` : ''}
     </div>
-    <div class="source-results">${items.map(renderFluxCard).join('')}</div>
+    ${renderProfilTree(items)}
+    <details class="cluster-sources" open><summary>📄 ${items.length} résultat(s) validé(s) du profil — consultables</summary>
+      <div class="source-results">${items.map(renderFluxCard).join('')}</div>
+    </details>
   </div>`;
 }
 
@@ -4112,7 +4207,7 @@ function renderFluxFeed() {
   if (_clusterAxis === 'source') {
     if (searching.length) {
       mainHtml += `<div class="feed-section-title">🔍 En recherche — propositions par source (${searching.length})</div>` +
-        _groupBySource(searching).map(g => renderSourceCard(g.key, g.items)).join('');
+        _groupBySource(searching).map((g, i) => renderSourceCard(g.key, g.items, i < 2 || (((g.best && g.best.validated_count) || 0) >= 2))).join('');
     }
   } else {
     const roots = (HubState.treeData && HubState.treeData.tree) || [];
@@ -4123,10 +4218,12 @@ function renderFluxFeed() {
     const poolSearch = searching.length ? searching : pool;
     mainHtml += clusters.length
       ? clusters.map(renderClusterCard).join('')
-      : `<div class="feed-section-title">🔍 En recherche — propositions par source (${poolSearch.length})</div>` + _groupBySource(poolSearch).map(g => renderSourceCard(g.key, g.items)).join('');
+      : `<div class="feed-section-title">🔍 En recherche — propositions par source (${poolSearch.length})</div>` + _groupBySource(poolSearch).map((g, i) => renderSourceCard(g.key, g.items, i < 2 || (((g.best && g.best.validated_count) || 0) >= 2))).join('');
   }
-  if (!mainHtml.trim()) mainHtml = _groupBySource(pool).map(g => renderSourceCard(g.key, g.items)).join('');
-  feedEl.innerHTML = mainHtml;
+  if (!mainHtml.trim()) mainHtml = _groupBySource(pool).map((g, i) => renderSourceCard(g.key, g.items, i < 2 || (((g.best && g.best.validated_count) || 0) >= 2))).join('');
+  const nInfos = _aggregateChips(pool).length;
+  const toolbar = `<div class="feed-toolbar">📊 ${all.length} résultat(s) · <strong style="color:var(--ok);">${validated.length} validé(s)</strong> dans le Profil · ${nInfos} information(s) agrégées${HubState.localFilterTags.length ? ` · <span class="badge b-info">filtre actif : ${esc(HubState.localFilterTags.join(', '))} — <button class="sec sm" onclick="HubState.localFilterTags=[];renderFluxFeed()">✕ tout</button></span>` : ''}</div>`;
+  feedEl.innerHTML = toolbar + mainHtml;
   noiseEl.innerHTML = quiet.length && main.length
     ? `<details><summary>🧹 ${quiet.length} homonymes / résultats périphériques — [Afficher]</summary>${quiet.map(renderFluxCard).join('')}</details>`
     : (quiet.length ? `<details open><summary>🧹 ${quiet.length} homonymes / résultats périphériques</summary>${quiet.map(renderFluxCard).join('')}</details>` : '');
@@ -4372,6 +4469,8 @@ function fluxDelegatedClick(e) {
     fluxOpenKindMenu(el, {id: el.getAttribute('data-id') || '', token: el.getAttribute('data-token') || '', tier: el.getAttribute('data-tier') || 'common', kind: el.getAttribute('data-kind') || ''});
   } else if (action === 'pivot-info') {
     fluxPivotInfo(el.getAttribute('data-token'), el.getAttribute('data-kind'));
+  } else if (action === 'filter-info') {
+    fluxFilterInfo(el.getAttribute('data-token'));
   } else if (action === 'export-validated') {
     fluxExportValidated();
   } else if (action === 'enrich-result') {
