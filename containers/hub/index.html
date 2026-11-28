@@ -463,7 +463,7 @@
   .bottom-bar {
     display: none; position: fixed; bottom: 0; left: 0; right: 0; z-index: 40;
     background: var(--bg); border-top: 1px solid var(--border); height: 56px;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(3, 1fr);
   }
   .bottom-bar button {
     background: transparent; color: var(--muted); border: none; border-radius: 0;
@@ -525,6 +525,56 @@
   .term-chip .ev { color: var(--ok); font-size: 0.72rem; font-weight: 700; }
   .term-chip .n { color: var(--muted); font-size: 0.72rem; font-variant-numeric: tabular-nums; }
 
+  /* ===== Page Investigation fusionnée : 4 zones séparées + statut recherche + clusters/source ===== */
+  .token-zone { margin-top: 8px; border-radius: 12px; padding: 8px 12px; border: 1px solid transparent; }
+  .token-zone.zone-bar { background: var(--deep); border-color: var(--accent); position: relative; }
+  .token-zone.zone-searched { background: rgba(0,186,124,0.07); border-color: rgba(0,186,124,0.35); }
+  .token-zone.zone-searched .token-zone-label { color: var(--ok); }
+  .token-zone.zone-excluded { background: rgba(244,33,46,0.06); border-color: rgba(244,33,46,0.3); }
+  #zone-excluded .token-zone-label { color: var(--err); }
+  .chip-kind { cursor: pointer; }
+  .chip-kind:hover { color: var(--accent); }
+  .flux-autocomplete { left: 0; right: 0; }
+  .ac-item.ac-active { background: rgba(29,155,240,0.14); color: var(--accent); }
+  .search-status-banner {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 9px;
+    padding: 8px 14px; border-radius: 10px; font-size: 0.84rem;
+    background: rgba(29,155,240,0.12); border: 1px solid var(--accent); color: var(--text);
+  }
+  .spinner { display: inline-block; animation: spinPulse 1s linear infinite; }
+  @keyframes spinPulse { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+  .ss-target { font-weight: 700; color: var(--accent); word-break: break-all; }
+  .live-console-card { margin: 10px 14px 0; }
+  .rarity-panel { margin: 10px 14px 0; padding: 10px 14px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; }
+  .rarity-head { font-size: 0.8rem; margin-bottom: 8px; line-height: 1.4; }
+  .cluster-toolbar { padding: 10px 14px 0; }
+  .cluster-card { border: 1px solid var(--border); border-radius: 14px; background: var(--card); margin: 10px 14px 0; padding: 10px 14px; }
+  .cluster-hdr { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .cluster-lvl { font-size: 0.68rem; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .cluster-label { font-size: 0.98rem; word-break: break-word; }
+  .cluster-infos { margin-top: 8px; }
+  .cluster-sources { margin-top: 8px; }
+  .cluster-sources summary { cursor: pointer; color: var(--muted); font-size: 0.8rem; font-weight: 600; list-style: none; }
+  .source-card { border-left: 3px solid var(--accent); }
+  .source-results { margin-top: 2px; }
+  .result-row { border-bottom: none !important; border-top: 1px dashed var(--border); border-radius: 8px; }
+  .corr-row { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-size: 0.76rem; }
+  .micro-tag .cnt { opacity: 0.65; font-size: 0.68rem; font-weight: 500; }
+  .micro-tag .ev { color: var(--ok); font-size: 0.7rem; font-weight: 700; }
+  .tag-act.ok:hover { color: var(--accent) !important; }
+  .kind-menu {
+    position: absolute; z-index: 90; width: 230px; background: var(--card);
+    border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+    padding: 6px; max-height: 300px; overflow-y: auto;
+  }
+  .kind-menu-title { font-size: 0.7rem; font-weight: 800; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; padding: 4px 8px 6px; word-break: break-word; }
+  .kind-menu-item {
+    display: block; width: 100%; text-align: left; background: transparent; border: none;
+    color: var(--text); padding: 6px 10px; border-radius: 7px; font-size: 0.82rem; font-weight: 600; cursor: pointer;
+  }
+  .kind-menu-item:hover { background: rgba(29,155,240,0.12); color: var(--accent); }
+  .kind-menu-item.active { color: var(--accent); background: rgba(29,155,240,0.12); }
+
   /* Points de rupture stricts (Spec 06 §2.1) */
   @media (max-width: 1279px) {
     .app-shell { grid-template-columns: 72px minmax(0, 1fr); }
@@ -574,8 +624,7 @@
 <div class="app-shell">
   <aside class="rail-left" id="rail-left">
     <nav class="rail-nav">
-      <button class="rail-btn active" data-tab="flux" onclick="switchTab('flux', this)"><span class="ric">🏠</span><span class="lbl">Flux</span></button>
-      <button class="rail-btn" data-tab="search" onclick="switchTab('search', this)"><span class="ric">🔍</span><span class="lbl">Recherche</span></button>
+      <button class="rail-btn active" data-tab="flux" onclick="switchTab('flux', this)"><span class="ric">🔍</span><span class="lbl">Investigation</span></button>
       <button class="rail-btn" data-tab="vault" onclick="switchTab('vault', this)"><span class="ric">📚</span><span class="lbl">Coffre &amp; Archives</span></button>
       <button class="rail-btn" data-tab="graph" onclick="switchTab('graph', this)"><span class="ric">🕸️</span><span class="lbl">Graphe &amp; Timeline</span></button>
       <button class="rail-btn" data-tab="spiderfoot" onclick="switchTab('spiderfoot', this)"><span class="ric">🕷️</span><span class="lbl">Scans SpiderFoot</span></button>
@@ -600,171 +649,91 @@
 
   <main class="main-col" id="main-col">
 
-  <!-- ==================== FLUX CENTRAL « Twitter-like » & Boucle Tag-Driven (Spec 06) ==================== -->
+  <!-- ============ PAGE UNIQUE « INVESTIGATION » (fusion ex-Flux + ex-Recherche — cœur du projet) ============
+       4 zones séparées dans l'en-tête sticky : 1) barre de recherche + autocomplétion,
+       2) informations recherchées, 3) informations rejetées, 4) actions + état de la recherche.
+       Résultats = clusters à informations (chaque source décomposée en tags d'information croisés). -->
   <div id="tab-flux" class="tab-panel active">
     <div class="flux-header" id="flux-header">
-      <div class="token-zone" id="zone-input">
+      <!-- Zone 1 — Barre de recherche d'informations (autocomplétion attachée dessous) -->
+      <div class="token-zone zone-bar" id="zone-input">
         <span class="token-zone-label">✏️ Barre de recherche</span>
-        <div class="tokenbar-row" style="flex:1; min-width:0;">
-        <span class="tokenbar-icon">#</span>
-        <input type="text" id="flux-input" autocomplete="off" placeholder="Ajouter un terme recherché : nom, lieu, @pseudo, CP, année, métier… ( / )" oninput="scheduleFluxParse()" onkeydown="if(event.key==='Enter'){event.preventDefault();fluxAddInputToken();}">
-        <button class="sec sm" onclick="fluxAddInputToken()" title="Ajouter le terme saisi aux tags validés">＋</button>
+        <div class="tokenbar-row" style="flex:1; min-width:0; position:relative;">
+          <span class="tokenbar-icon">#</span>
+          <input type="text" id="flux-input" autocomplete="off" placeholder="Ajouter une information recherchée : nom, lieu, @pseudo, CP, année, métier, e-mail… ( / )" oninput="scheduleFluxParse()" onkeydown="if(event.key==='Enter'){event.preventDefault();fluxInputEnter();} if(event.key==='ArrowDown'){event.preventDefault();fluxAcNav(1);} if(event.key==='ArrowUp'){event.preventDefault();fluxAcNav(-1);}">
+          <button class="sec sm" onclick="fluxAddInputToken()" title="Ajouter l'information saisie aux informations recherchées">＋</button>
+          <div id="flux-autocomplete" class="flux-autocomplete" style="display:none;"></div>
         </div>
-      </div>
-      <div class="token-zone" id="zone-active">
-        <span class="token-zone-label">✅ Tags validés</span>
-        <div class="token-chips" id="token-chips-active"><span class="muted" style="font-size:0.76rem;">—</span></div>
-      </div>
-      <div class="token-zone" id="zone-excluded">
-        <span class="token-zone-label">🚫 Tags refusés</span>
-        <div class="token-chips" id="token-chips-excluded"><span class="muted" style="font-size:0.76rem;">—</span></div>
       </div>
       <div id="flux-parse-preview" class="flux-parse-preview" style="display:none;"></div>
-      <div id="flux-autocomplete" class="flux-autocomplete" style="display:none;"></div>
+      <!-- Zone 2 — Informations recherchées -->
+      <div class="token-zone zone-searched" id="zone-active">
+        <span class="token-zone-label">✅ Recherchées</span>
+        <div class="token-chips" id="token-chips-active"><span class="muted" style="font-size:0.76rem;">—</span></div>
+      </div>
+      <!-- Zone 3 — Informations rejetées -->
+      <div class="token-zone zone-excluded" id="zone-excluded">
+        <span class="token-zone-label">🚫 Rejetées</span>
+        <div class="token-chips" id="token-chips-excluded"><span class="muted" style="font-size:0.76rem;">—</span></div>
+      </div>
+      <!-- Zone 4 — Actions + état VPN + état de la recherche -->
       <div class="tokenbar-actions">
-        <button id="btn-flux-complete" onclick="fluxComplete()" title="Lancer la recherche — les tags saisis passent en « Tags validés »">🔍 Rechercher</button>
-        <button class="sec" onclick="fluxNew()">🆕 Nouveau dossier</button>
-        <label class="chk" style="font-size:0.76rem;"><input type="checkbox" id="chk-autocomplete" onchange="HubState.autoCompleteOnTagClick=this.checked"> Auto-complétion au clic sur un tag</label>
+        <button id="btn-flux-complete" onclick="fluxComplete()" title="Lancer la recherche (1 recherche max à la fois — l'état est toujours affiché dans la bannière)">🔍 Rechercher</button>
+        <button class="sec" id="btn-autopivot-run" onclick="triggerAutoPivot(HubState.invId || '')" title="Auto-Pivot : pivote automatiquement sur toutes les informations découvertes pour compléter la recherche">🔀 Auto-Pivot</button>
+        <button class="sec" onclick="fluxNew()">🗕 Nouveau dossier</button>
+        <label class="chk" style="font-size:0.76rem;"><input type="checkbox" id="chk-autocomplete" onchange="HubState.autoCompleteOnTagClick=this.checked"> Auto-recherche au clic sur une info</label>
         <span class="muted" id="flux-inv-label" style="font-size:0.76rem;"></span>
+        <span class="muted" id="search-vpn-hint">Tunnel VPN en cours de vérification...</span>
       </div>
       <div class="engine-toggles" id="engine-toggles"></div>
+      <!-- Bannière d'état : TOUJOURS visible pendant une recherche (1 max à la fois) -->
+      <div id="search-status-banner" class="search-status-banner" style="display:none;"></div>
     </div>
+
     <div id="flux-new-banner" class="new-banner" style="display:none;" onclick="fluxConsumeNew()"></div>
     <div id="flux-conflicts"></div>
+    <div id="autopivot-live-bar" style="display:none; margin:10px 14px 0; padding:10px 14px; background:rgba(56,189,248,0.09); border:1px solid var(--accent); border-radius:10px; font-size:0.84rem;"></div>
+    <div id="search-correlations-banner"></div>
+    <div id="bg-scan-banner" style="display:none; margin:10px 14px 0; padding:9px 12px; background:var(--deep); border:1px solid var(--warn); border-radius:8px; font-size:0.84rem;"></div>
+
+    <!-- Journal en direct : une recherche en cours y est toujours affichée -->
+    <div class="card live-console-card" id="live-scan-console">
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <div class="row" style="gap:10px;">
+          <strong style="color:var(--accent); font-size:0.88rem;">📟 Journal de recherche en direct</strong>
+          <span id="live-scan-badge" class="badge b-info">PRÊT</span>
+          <span id="live-scan-meta" class="muted">En attente d'une recherche...</span>
+        </div>
+        <button id="btn-stop-live-scan" class="danger sm" onclick="stopLiveScan()" disabled>⏹️ Arrêter le scan</button>
+      </div>
+      <pre id="live-scan-lines" style="margin:0; min-height:120px; max-height:180px; line-height:1.45; color:var(--accent); font-family:monospace;">$ osint-hub --ready (les actions de recherche &amp; de scan s'affichent ici en temps réel)</pre>
+    </div>
+
     <div id="flux-signal" style="padding:10px 14px 0;"></div>
+
+    <!-- Panneau de rareté globale des informations du dossier (termes discriminants d'abord) -->
+    <div id="flux-rarity" class="rarity-panel" style="display:none;"></div>
+
+    <!-- Organisation des clusters de résultats + termes appris du dossier -->
+    <div class="cluster-toolbar" id="cluster-toolbar">
+      <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
+        <span class="muted" style="font-size:0.76rem; font-weight:700;">Organiser les clusters par :</span>
+        <div class="axis-seg" id="flux-axis-bar">
+          <button type="button" class="active" data-axis="source" onclick="setClusterAxis('source')">🌐 Source</button>
+          <button type="button" data-axis="profiles" onclick="setClusterAxis('profiles')">🧬 Profils</button>
+          <button type="button" data-axis="identity" onclick="setClusterAxis('identity')">🎯 Identité</button>
+          <button type="button" data-axis="rarity" onclick="setClusterAxis('rarity')">💎 Rareté</button>
+          <button type="button" data-axis="time" onclick="setClusterAxis('time')">🕒 Temps</button>
+          <button type="button" data-axis="evidence" onclick="setClusterAxis('evidence')">⚖️ Preuve</button>
+        </div>
+      </div>
+    </div>
     <div class="term-browser-bar" id="term-browser-bar"></div>
     <div id="flux-term-browser" class="term-browser" style="display:none;"></div>
+
+    <!-- Résultats : clusters à informations (chaque source est décomposée en informations taguées et croisées) -->
     <div id="flux-feed" class="feed"></div>
     <div id="flux-noise" class="noise-accordion"></div>
-  </div>
-
-  <!-- ==================== TAB 1 : RECHERCHE UNIFIÉE ==================== -->
-  <div id="tab-search" class="tab-panel">
-    <div class="card">
-      <h2>
-        <span>Lancer une investigation unifiée (SearXNG + SpiderFoot)</span>
-        <span class="muted" id="search-vpn-hint">Tunnel VPN en cours de vérification...</span>
-      </h2>
-      <div class="row" style="margin-bottom: 8px; align-items:flex-start;">
-        <textarea id="target-input" class="grow" rows="1" style="min-height:38px; max-height:140px; resize:vertical; font-family:inherit;" placeholder="Omni-Input OSINT : saisie simple, indices en vrac ou paragraphe brut collé (ex. guillaume anguenot 1998 developpeur web colmar -stage)..." oninput="autoResizeOmniInput(this);scheduleTargetParsePreview()" onkeydown="if(event.key==='Enter' && !event.shiftKey){event.preventDefault();launchInvestigation();}"></textarea>
-        <input type="text" id="name-input" style="min-width: 200px;" placeholder="Nom du dossier (optionnel)">
-        <button id="btn-launch" onclick="launchInvestigation()">🚀 Lancer l'investigation</button>
-      </div>
-      <div class="omni-hints">
-        <span class="muted">Exemples rapides :</span>
-        <span class="omni-hint-chip" onclick="fillOmniExample('guillaume anguenot 1998 developpeur web colmar')">👤 Identité composée</span>
-        <span class="omni-hint-chip" onclick="fillOmniExample('contact@exemple.fr')">✉️ E-mail</span>
-        <span class="omni-hint-chip" onclick="fillOmniExample('06 12 34 56 78')">📞 Téléphone E.164</span>
-        <span class="omni-hint-chip" onclick="fillOmniExample('exemple.fr')">🌐 Domaine</span>
-        <span class="omni-hint-chip" onclick="fillOmniExample('Jean Dupont travaille comme ingenieur devops a Lyon depuis 2021. Contact: jean.dupont@acme.fr @jdupont69')">📝 Paragraphe brut</span>
-      </div>
-      <div id="target-parse-preview" style="display:none; margin-bottom:12px; padding:8px 12px; background:var(--deep); border:1px solid var(--border); border-radius:8px; font-size:0.8rem;"></div>
-      <div class="row" style="gap: 14px;">
-        <label class="chk"><input type="checkbox" id="chk-searx" checked> 🔍 SearXNG (Meta-recherche &amp; Dorks)</label>
-        <select id="dork-preset" title="Préréglage OSINT Dorks" onchange="scheduleTargetParsePreview()">
-          <option value="general">Dork : Recherche générale</option>
-          <option value="all_dorks">Dork : Pack complet automatique (Web + Docs + Sous-domaines + Fuites)</option>
-          <option value="docs">Dork : Documents sensibles (PDF, DOCX, XLSX)</option>
-          <option value="subdomains">Dork : Sous-domaines &amp; surfaces exposées</option>
-          <option value="leaks">Dork : E-mails, Pastebin &amp; fuites</option>
-          <option value="social">Dork : Réseaux sociaux &amp; GitHub / Reddit</option>
-        </select>
-
-        <label class="chk"><input type="checkbox" id="chk-sf" checked> 🕷️ SpiderFoot (Scan automatisé)</label>
-        <select id="sf-usecase" title="Profil de scan SpiderFoot">
-          <option value="passive">SpiderFoot : Passive (discret)</option>
-          <option value="footprint">SpiderFoot : Footprint (empreinte)</option>
-          <option value="investigate">SpiderFoot : Investigate (approfondi)</option>
-          <option value="all">SpiderFoot : All (+200 modules)</option>
-        </select>
-
-        <select id="autopivot-depth" title="Nombre de niveaux de pivots automatiques récursifs">
-          <option value="0">🔄 Auto-Pivot : Désactivé (0)</option>
-          <option value="1">🔄 Auto-Pivot : 1 niveau</option>
-          <option value="2" selected>🔄 Auto-Pivot : 2 niveaux (recommandé)</option>
-          <option value="3">🔄 Auto-Pivot : 3 niveaux (approfondi)</option>
-          <option value="4">🔄 Auto-Pivot : 4 niveaux (très profond)</option>
-          <option value="5">🔄 Auto-Pivot : 5 niveaux (exhaustif)</option>
-        </select>
-
-        <label class="chk"><input type="checkbox" id="chk-auto-archive" checked> 📦 Archiver auto Top 5</label>
-        <label class="chk"><input type="checkbox" id="chk-auto-forensics" checked> 🔬 Forensics auto Top 3 PDF</label>
-      </div>
-
-      <!-- Bannière discrète si un scan SpiderFoot d'une session précédente tourne encore -->
-      <div id="bg-scan-banner" style="display:none; margin-top:12px; padding:9px 12px; background:var(--deep); border:1px solid var(--warn); border-radius:8px; font-size:0.84rem;"></div>
-
-      <!-- Console évolutive des 10 dernières actions (intégrée dans la div d'investigation) -->
-      <div id="live-scan-console" style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border);">
-        <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-          <div class="row" style="gap:10px;">
-            <strong style="color:var(--accent); font-size:0.88rem;">📟 Journal de commandes en direct (10 dernières actions)</strong>
-            <span id="live-scan-badge" class="badge b-info">PRÊT</span>
-            <span id="live-scan-meta" class="muted">En attente d'une investigation...</span>
-          </div>
-          <button id="btn-stop-live-scan" class="danger sm" onclick="stopLiveScan()" disabled>⏹️ Arrêter le scan</button>
-        </div>
-        <pre id="live-scan-lines" style="margin:0; min-height:208px; max-height:228px; line-height:1.45; color:var(--accent); font-family:monospace;">$ osint-hub --ready (les 10 dernières actions de recherche &amp; scan s'afficheront ici en temps réel)</pre>
-      </div>
-    </div>
-
-    <div id="active-investigation-area" style="display:none;">
-      <div id="autopivot-live-bar" style="display:none; margin-bottom:12px; padding:10px 14px; background:rgba(56,189,248,0.09); border:1px solid var(--accent); border-radius:10px; font-size:0.84rem;"></div>
-      <div id="search-correlations-banner"></div>
-      <div class="grid-2">
-        <div>
-          <div class="card">
-            <h2>
-              <span>🔍 Résultats classés automatiquement (<span id="res-count">0</span>)</span>
-              <div class="row">
-                <div class="view-toggle" id="search-view-toggle">
-                  <button type="button" class="active" data-mode="tree" onclick="setSearchViewMode('tree')">🌲 Arbre</button>
-                  <button type="button" data-mode="list" onclick="setSearchViewMode('list')">📋 Liste</button>
-                </div>
-                <button class="sm" id="btn-autopivot" onclick="triggerAutoPivot(_activeInv ? _activeInv.id : '')">🔄 Auto-Pivot (+1)</button>
-                <button class="sec sm" onclick="reclassifyInv(_activeInv ? _activeInv.id : '', 'search')">⚡ Reclassifier</button>
-                <button class="sec sm" onclick="openGraphForInv(_activeInv ? _activeInv.id : '')">🕸️ Graphe</button>
-                <button class="sec sm" onclick="openVaultForInv(_activeInv ? _activeInv.id : '')">📚 Coffre</button>
-                <button class="sec sm" onclick="runWebCheckPrompt(_activeInv ? _activeInv.target : '')">🌐 Web-Check</button>
-                <span id="res-queries" class="muted"></span>
-              </div>
-            </h2>
-            <div class="row" style="margin-bottom:10px; gap:8px; align-items:center;">
-              <span class="muted" style="font-size:0.78rem;">Organiser par :</span>
-              <div class="axis-seg" id="search-axis-bar">
-                <button type="button" class="active" data-axis="profiles" onclick="setSearchTreeAxis('profiles')">🧬 Profils</button>
-                <button type="button" data-axis="identity" onclick="setSearchTreeAxis('identity')">🎯 Identité</button>
-                <button type="button" data-axis="art" onclick="setSearchTreeAxis('art')">🎨 Art</button>
-                <button type="button" data-axis="time" onclick="setSearchTreeAxis('time')">🕒 Temps</button>
-                <button type="button" data-axis="rarity" onclick="setSearchTreeAxis('rarity')">💎 Rareté</button>
-                <button type="button" data-axis="evidence" onclick="setSearchTreeAxis('evidence')">⚖️ Preuve</button>
-              </div>
-            </div>
-            <div id="search-tax-bar" class="tax-bar" style="display:none;"></div>
-            <div id="search-signal-bar"></div>
-            <div id="res-cat-filters" class="chips" style="margin-bottom:12px;"></div>
-            <div id="searx-errors"></div>
-            <div id="searx-tree-view"></div>
-            <div id="searx-results" style="display:none;"></div>
-          </div>
-        </div>
-
-        <div>
-          <div class="card">
-            <h2><span>🧩 Entités extraites (Pivot en 1 clic)</span></h2>
-            <div id="entities-box" class="muted">Aucune entité extraite pour le moment.</div>
-          </div>
-
-          <div class="card">
-            <h2>
-              <span>🕷️ Scan SpiderFoot lié</span>
-              <button class="sec sm" onclick="refreshLinkedSf()">Actualiser</button>
-            </h2>
-            <div id="linked-sf-box" class="muted">Aucun scan SpiderFoot lancé.</div>
-          </div>
-        </div>
-      </div>
-    </div>
   </div>
 
   <!-- ==================== TAB 1B : COFFRE CLASSÉ & ARCHIVES HORS-LIGNE ==================== -->
@@ -1111,12 +1080,12 @@
     <div class="rail-card" id="flux-opsec"><h4>🛡️ État VPN / OpSec</h4><div class="muted" style="font-size:0.78rem;">Chargement…</div></div>
     <div class="rail-card"><h4>🔑 Clés uniques du dossier</h4><div id="flux-keys" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
     <div class="rail-card"><h4>📈 Tendances du dossier</h4><div id="flux-top-tags" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
+    <div class="rail-card"><h4>🕷️ Scan SpiderFoot lié</h4><div id="linked-sf-box" class="muted" style="font-size:0.78rem;">Aucun scan SpiderFoot lancé.</div></div>
   </aside>
 </div>
 
 <nav class="bottom-bar" id="bottom-bar">
-  <button data-tab="flux" onclick="switchTab('flux', this)"><span class="ric">🏠</span>Flux</button>
-  <button data-tab="search" onclick="switchTab('search', this)"><span class="ric">🔍</span>Recherche</button>
+  <button data-tab="flux" onclick="switchTab('flux', this)"><span class="ric">🔍</span>Investigation</button>
   <button onclick="togglePortraitSheet()"><span class="ric">🧑‍🎤</span>Portrait</button>
   <button data-tab="vault" onclick="switchTab('vault', this)"><span class="ric">📚</span>Coffre</button>
 </nav>
@@ -1130,6 +1099,9 @@
 </div>
 
 <div id="toast" class="toast"></div>
+
+<!-- Menu contextuel : changer le type d'une information à la volée (date, lieu, métier…) -->
+<div id="kind-menu" class="kind-menu" style="display:none;"></div>
 
 <!-- Modal Clés API -->
 <div id="apikeys-modal" class="modal-backdrop" onclick="if(event.target===this) closeApiKeysModal()">
@@ -1218,6 +1190,7 @@ async function api(path, opts) {
 }
 
 function switchTab(name, btn) {
+  if (name === 'search') name = 'flux'; // page unique « Investigation » (ex-Recherche fusionnée dans Flux)
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn, .rail-btn, .bottom-bar button').forEach(b => b.classList.remove('active'));
   const panel = document.getElementById('tab-' + name);
@@ -1236,96 +1209,19 @@ function switchTab(name, btn) {
 }
 
 function pivotTarget(val, preset = 'general') {
-  document.getElementById('target-input').value = val;
-  document.getElementById('dork-preset').value = preset;
-  switchTab('search');
-  scheduleTargetParsePreview();
-  window.scrollTo({top: 0, behavior: 'smooth'});
-  toast('Cible chargée pour pivot : ' + val);
+  // Pivot sur UNE seule information : elle est ajoutée aux informations recherchées, puis recherchée
+  switchTab('flux');
+  fluxPivotInfo(String(val || ''), fluxInferKind(String(val || '')));
 }
 
-let _parsePreviewTimer = null;
 const _QUAL_ICONS = {
   email: '📧', domain: '🌐', ip: '🖥️', username: '🏷️',
   location: '📍', role: '💼', year: '📅', postal_code: '📮', keyword: '🔎',
 };
-const _KIND_LABELS = {
-  person: '👤 Personne', domain: '🌐 Domaine', email: '📧 E-mail',
-  ip: '🖥️ IP', username: '🏷️ Pseudo', keyword: '🔎 Mot-clé',
-};
 
-function fillOmniExample(text) {
-  const inp = document.getElementById('target-input');
-  if (!inp) return;
-  inp.value = text;
-  autoResizeOmniInput(inp);
-  scheduleTargetParsePreview();
-  inp.focus();
-}
 
-function autoResizeOmniInput(el) {
-  if (!el) return;
-  el.style.height = 'auto';
-  el.style.height = Math.min(140, Math.max(38, el.scrollHeight)) + 'px';
-}
 
-function toggleExcludeToken(val) {
-  const inp = document.getElementById('target-input');
-  if (!inp || !val) return;
-  const clean = String(val).replace(/^-/, '').trim();
-  if (!clean) return;
-  const cur = inp.value;
-  if (cur.includes('-' + clean)) {
-    inp.value = cur.replace(new RegExp('\\s*-' + clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '').trim();
-  } else {
-    inp.value = (cur.trim() + ' -' + clean).trim();
-  }
-  scheduleTargetParsePreview();
-}
 
-function scheduleTargetParsePreview() {
-  clearTimeout(_parsePreviewTimer);
-  const q = (document.getElementById('target-input') ? document.getElementById('target-input').value.trim() : '');
-  const box = document.getElementById('target-parse-preview');
-  if (!box) return;
-  if (q.length < 3) {
-    box.style.display = 'none';
-    box.innerHTML = '';
-    return;
-  }
-  _parsePreviewTimer = setTimeout(async () => {
-    try {
-      const preset = document.getElementById('dork-preset') ? document.getElementById('dork-preset').value : 'general';
-      const data = await api('/api/parse-target?q=' + encodeURIComponent(q) + '&preset=' + encodeURIComponent(preset));
-      if (!data.ok || !data.parsed) return;
-      const p = data.parsed;
-      const resv = p.resolvability || {score: 0.5, mode: 'cible'};
-      const modeMap = {
-        chirurgical: ['b-ok', '🎯 Chirurgical'],
-        cible: ['b-info', '🔎 Ciblé'],
-        exploration: ['b-warn', '🧭 Exploration'],
-      };
-      const [mCls, mLbl] = modeMap[resv.mode] || ['b-info', resv.mode];
-      const tt = p.tiered_tokens || {unique: [], rare: [], common: [], characteristics: []};
-      const pillHtml = [
-        `<span class="badge ${mCls}" title="Indice de résolvabilité R_Q = ${Math.round((resv.score || 0) * 100)}%">${mLbl} (${Math.round((resv.score || 0) * 100)}%)</span>`,
-        ...(tt.unique || []).map(x => `<span class="badge" style="background:rgba(245,158,11,0.18); color:#fbbf24; border:1px solid #f59e0b;">🔑 ${esc(x.value)}</span>`),
-        ...(tt.rare || []).map(x => `<span class="badge" style="background:rgba(167,139,250,0.18); color:#c4b5fd; border:1px solid #8b5cf6;">💎 ${esc(x.value)}</span>`),
-        ...(tt.common || []).map(x => `<span class="badge" style="background:rgba(100,116,139,0.22); color:#cbd5e1; border:1px solid #475569; cursor:pointer;" title="Cliquer pour exclure (-${esc(x.value)})" onclick="toggleExcludeToken('${esc(x.value)}')">🏷️ ${esc(x.value)}</span>`),
-        ...(tt.characteristics || []).map(x => `<span class="badge" style="background:transparent; color:#94a3b8; border:1px dashed #64748b;">🧭 ${esc(x.value)}</span>`),
-      ].join(' ');
-      const qPreview = (p.queries_preview || []).slice(0, 2).map(s => `<code>${esc(s)}</code>`).join(' · ');
-      const conns = ((p.execution_plan || {}).connectors_to_run || []).join(', ');
-      box.style.display = 'block';
-      box.innerHTML = `
-        <div class="row" style="gap:6px; margin-bottom:${qPreview ? '5px' : '0'}; flex-wrap:wrap;">
-          <span class="muted">Entropie :</span> ${pillHtml}
-        </div>
-        ${qPreview ? `<div class="muted" style="font-size:0.74rem;">Plan : ${qPreview} · Connecteurs : <code>${esc(conns || 'searxng')}</code></div>` : ''}
-      `;
-    } catch (e) {}
-  }, 180);
-}
 
 async function refreshHealth() {
   try {
@@ -1394,86 +1290,6 @@ function pushCmdLog(line) {
   if (el) el.textContent = _cmdHistory.join('\n');
 }
 
-async function launchInvestigation() {
-  const target = document.getElementById('target-input').value.trim();
-  if (!target) { toast('Veuillez saisir une cible OSINT.'); return; }
-  const btn = document.getElementById('btn-launch');
-  const runSearx = document.getElementById('chk-searx').checked;
-  const runSf = document.getElementById('chk-sf').checked;
-  const autoArchive = document.getElementById('chk-auto-archive').checked;
-  const autoForensics = document.getElementById('chk-auto-forensics') ? document.getElementById('chk-auto-forensics').checked : true;
-  const dorkPreset = document.getElementById('dork-preset').value;
-  const sfUsecase = document.getElementById('sf-usecase').value;
-  const autopivotDepth = parseInt(document.getElementById('autopivot-depth') ? document.getElementById('autopivot-depth').value : '2', 10) || 0;
-
-  btn.disabled = true;
-  btn.textContent = '⏳ Investigation en cours...';
-  _cmdHistory = [];
-  document.getElementById('live-scan-badge').textContent = 'EN COURS';
-  document.getElementById('live-scan-badge').className = 'badge b-info';
-  document.getElementById('live-scan-meta').textContent = `Cible : ${target}`;
-
-  pushCmdLog(`investigate --target "${target}" --dork=${dorkPreset} --spiderfoot=${sfUsecase} --autopivot-depth=${autopivotDepth}`);
-  if (runSearx) pushCmdLog(`searxng-query --preset ${dorkPreset} "${target}" (exécution en cours...)`);
-  if (runSf) pushCmdLog(`spiderfoot-start --profile ${sfUsecase} "${target}"`);
-
-  try {
-    const res = await api('/api/investigate', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        target,
-        name: document.getElementById('name-input').value.trim(),
-        run_searxng: runSearx,
-        run_spiderfoot: runSf,
-        auto_archive: autoArchive,
-        auto_forensics: autoForensics,
-        dork_preset: dorkPreset,
-        sf_usecase: sfUsecase,
-        autopivot_depth: autopivotDepth,
-      })
-    });
-
-    if (!res.ok) {
-      pushCmdLog(`[WARN] Erreur partielle : ${res.error || 'inconnue'} — prêt pour nouvelle tentative.`);
-      toast(res.error || 'Erreur lors du lancement.');
-      return;
-    }
-
-    if (res.searxng) {
-      if (res.searxng.errors && res.searxng.errors.length) {
-        pushCmdLog(`[WARN] searxng : ${res.searxng.errors[0]} (poursuite avec ${res.searxng.count || 0} résultats)`);
-      } else {
-        pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultats dédupliqués`);
-      }
-    }
-    if (res.spiderfoot) {
-      if (res.spiderfoot.ok) {
-        pushCmdLog(`spiderfoot-running --id ${res.spiderfoot.scan_id} --target ${res.spiderfoot.effective_target || target}`);
-      } else {
-        pushCmdLog(`[WARN] spiderfoot : ${res.spiderfoot.error} (les résultats SearXNG restent disponibles)`);
-      }
-    }
-
-    if (res.auto_archiving) {
-      pushCmdLog(`vault-archive --auto-top5 --target "${target}" (capture hors-ligne + SHA-256 + ArchiveBox en arrière-plan)`);
-    }
-
-    renderInvestigationResult(res.investigation, res.searxng, res.spiderfoot, res.correlations || [], res.tree || null);
-    if (res.autopivot && res.autopivot.started && res.investigation && res.investigation.id) {
-      pushCmdLog(`autopivot-auto --inv ${res.investigation.id} --depth ${autopivotDepth} (expansion récursive du plus probable au moins probable)`);
-      pollAutoPivot(res.investigation.id);
-    }
-    refreshHealth();
-    toast('Investigation lancée, classée et sauvegardée dans ./hub-data/.');
-  } catch (err) {
-    pushCmdLog(`[WARN] Erreur réseau temporaire : ${err.message || err} (système résilient actif)`);
-    toast('Erreur réseau temporaire — vérifiez le journal.');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "🚀 Lancer l'investigation";
-  }
-}
 
 const CAT_LABELS = {
   all: '📋 Tous',
@@ -1485,73 +1301,9 @@ const CAT_LABELS = {
   web: '🔗 Sources Web',
 };
 let _activeInv = null;
-let _activeCatFilter = 'all';
-let _searchViewMode = 'tree';
-let _searchSelectedTags = new Set();
 let _vaultViewMode = 'tree';
 let _vaultSelectedTags = new Set();
 
-function renderInvestigationResult(inv, searx, sf, correlations = [], treeData = null) {
-  _activeInv = inv;
-  _activeCatFilter = 'all';
-  _searchSelectedTags.clear();
-  document.getElementById('active-investigation-area').style.display = 'block';
-  renderCorrelationsBanner('search-correlations-banner', correlations);
-  const results = inv.searxng_results || [];
-  document.getElementById('res-count').textContent = results.length;
-  document.getElementById('res-queries').textContent = (inv.searxng_queries || []).join(' · ');
-
-  const errBox = document.getElementById('searx-errors');
-  if (searx && searx.errors && searx.errors.length) {
-    errBox.innerHTML = `<div class="badge b-warn" style="margin-bottom:10px;">Avertissement SearXNG : ${esc(searx.errors.join(' | '))}</div>`;
-  } else {
-    errBox.innerHTML = '';
-  }
-
-  renderFilteredSearxResults();
-  if (treeData && treeData.tree) {
-    _renderSearchTreePayload(treeData);
-  } else if (inv && inv.id) {
-    loadSearchTree();
-  }
-  setSearchViewMode(_searchViewMode);
-
-  // Entités extraites
-  const ent = inv.entities || {};
-  const entSections = [
-    ['📧 E-mails', ent.emails || []],
-    ['🌐 Domaines', ent.domains || []],
-    ['🖥️ Adresses IP', ent.ips || []],
-  ].filter(x => x[1].length > 0);
-
-  document.getElementById('entities-box').innerHTML = entSections.length
-    ? entSections.map(([label, arr]) => `
-        <h3>${label} (${arr.length})</h3>
-        <div class="chips">
-          ${arr.slice(0, 30).map(v => `<span class="chip">${esc(v)} <button class="sec" onclick="pivotTarget('${esc(v)}')">Pivot</button></span>`).join('')}
-        </div>
-      `).join('')
-    : '<p class="muted">Aucune entité extraite.</p>';
-
-  // SpiderFoot lié + suivi temps réel 10 lignes résilient
-  currentLinkedSfId = inv.spiderfoot_scan_id || null;
-  if (currentLinkedSfId) {
-    refreshLinkedSf();
-    startLiveScanMonitor(currentLinkedSfId, inv.target);
-  } else if (sf && !sf.ok) {
-    stopLiveScanMonitor();
-    document.getElementById('live-scan-badge').textContent = 'PARTIEL';
-    document.getElementById('live-scan-badge').className = 'badge b-warn';
-    document.getElementById('btn-stop-live-scan').disabled = true;
-    document.getElementById('linked-sf-box').innerHTML = `<span class="badge b-warn">SpiderFoot non démarré : ${esc(sf.error)}</span>`;
-  } else {
-    stopLiveScanMonitor();
-    document.getElementById('live-scan-badge').textContent = 'TERMINÉ';
-    document.getElementById('live-scan-badge').className = 'badge b-ok';
-    document.getElementById('btn-stop-live-scan').disabled = true;
-    document.getElementById('linked-sf-box').innerHTML = '<span class="muted">Scan SpiderFoot non activé pour cette recherche.</span>';
-  }
-}
 
 let _liveScanTimer = null;
 let _liveScanStartMs = null;
@@ -1918,58 +1670,6 @@ async function autoConfigSpiderfoot() {
   toast(res.message || 'Terminé.');
 }
 
-function renderFilteredSearxResults(cat = _activeCatFilter) {
-  _activeCatFilter = cat;
-  const results = (_activeInv && _activeInv.searxng_results) ? _activeInv.searxng_results : [];
-  const counts = {all: results.length};
-  for (const r of results) {
-    const c = r.category || 'web';
-    counts[c] = (counts[c] || 0) + 1;
-  }
-
-  document.getElementById('res-cat-filters').innerHTML = Object.keys(CAT_LABELS)
-    .filter(k => k === 'all' || counts[k] > 0)
-    .map(k => `<button class="${k === cat ? '' : 'sec'} sm" onclick="renderFilteredSearxResults('${k}')">${CAT_LABELS[k]} (${counts[k] || 0})</button>`)
-    .join('');
-
-  const filtered = cat === 'all' ? results : results.filter(r => (r.category || 'web') === cat);
-  const resBox = document.getElementById('searx-results');
-  if (!filtered.length) {
-    resBox.innerHTML = '<p class="muted">Aucun résultat dans cette catégorie (vérifiez qu\'un tunnel VPN est connecté).</p>';
-    return;
-  }
-  const invId = _activeInv ? _activeInv.id : '';
-  const target = _activeInv ? _activeInv.target : '';
-  resBox.innerHTML = filtered.map(r => {
-    const host = (() => { try { return new URL(r.url).hostname; } catch { return ''; } })();
-    const catLabel = CAT_LABELS[r.category || 'web'] || '🔗 Web';
-    const ak = regData({url: r.url || '', title: r.title || '', invId, target});
-    const hk = host ? regData(host) : '';
-    const confPct = r.confidence != null ? Math.round(r.confidence * 100) : null;
-    const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
-    const mqHtml = (r.matched_qualifiers || []).map(m => `<span class="badge b-ok">✓ ${esc(m)}</span>`).join('');
-    return `
-      <div class="result-item">
-        <div class="row" style="justify-content:space-between;">
-          <div class="title"><a href="${esc(r.url)}" target="_blank" rel="noreferrer">${esc(r.title || r.url)}</a></div>
-          ${confPct != null ? `<span class="badge ${confCls}">${confPct}%</span>` : ''}
-        </div>
-        <div class="url">${esc(r.url)}</div>
-        <div class="snippet">${esc(r.content || '')}</div>
-        <div class="meta">
-          <span class="badge b-ok">${catLabel}</span>
-          ${mqHtml}
-          <span class="badge b-info">${esc(r.engine || (r.engines || []).join(', ') || 'searxng')}</span>
-          <button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,false)})(_actionStore.get('${ak}'),this)">📦 Archiver hors-ligne</button>
-          <button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,true)})(_actionStore.get('${ak}'),this)">📸 Capture Visuelle</button>
-          <button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${ak}'))">🌐 Web-Check</button>
-          ${(r.category === 'document') ? `<button class="sec sm" onclick="(function(d,b){inspectDocumentForensics(d.url,d.invId,d.target,b)})(_actionStore.get('${ak}'),this)">🔬 Analyser métadonnées</button>` : ''}
-          ${host ? `<button class="sec sm" onclick="pivotTarget(_actionStore.get('${hk}'))">Pivoter domaine</button>` : ''}
-        </div>
-      </div>
-    `;
-  }).join('');
-}
 
 async function archiveOneUrl(url, title, invId, target, btn, visualCapture = false) {
   if (btn) { btn.disabled = true; btn.textContent = visualCapture ? '⏳ Rendu PNG...' : '⏳ Capture...'; }
@@ -2005,24 +1705,6 @@ async function syncSfToVault(scanId, invId, target, silent = false) {
 // ==============================================================================
 // Moteur UI Arbre Récursif Multi-Paliers & Filtrage Bi-Axial
 // ==============================================================================
-function setSearchViewMode(mode) {
-  _searchViewMode = mode === 'list' ? 'list' : 'tree';
-  const toggle = document.getElementById('search-view-toggle');
-  if (toggle) {
-    toggle.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.mode === _searchViewMode));
-  }
-  const treeEl = document.getElementById('searx-tree-view');
-  const listEl = document.getElementById('searx-results');
-  const catEl = document.getElementById('res-cat-filters');
-  const taxEl = document.getElementById('search-tax-bar');
-  const sigEl = document.getElementById('search-signal-bar');
-  if (treeEl) treeEl.style.display = _searchViewMode === 'tree' ? 'block' : 'none';
-  if (listEl) listEl.style.display = _searchViewMode === 'list' ? 'block' : 'none';
-  if (catEl) catEl.style.display = _searchViewMode === 'list' ? 'flex' : 'none';
-  if (sigEl) sigEl.style.display = _searchViewMode === 'tree' ? 'block' : 'none';
-  if (taxEl && _searchViewMode === 'list') taxEl.style.display = 'none';
-  if (taxEl && _searchViewMode === 'tree' && taxEl.innerHTML.trim()) taxEl.style.display = 'flex';
-}
 
 function setVaultViewMode(mode) {
   _vaultViewMode = mode === 'list' ? 'list' : 'tree';
@@ -2040,54 +1722,10 @@ function setVaultViewMode(mode) {
   if (sigEl) sigEl.style.display = _vaultViewMode === 'tree' ? 'block' : 'none';
 }
 
-let _searchTreeAxis = 'profiles';
 
-function setSearchTreeAxis(axis) {
-  _searchTreeAxis = axis || 'profiles';
-  const bar = document.getElementById('search-axis-bar');
-  if (bar) {
-    bar.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.getAttribute('data-axis') === _searchTreeAxis));
-  }
-  loadSearchTree();
-}
 
-async function loadSearchTree() {
-  if (!_activeInv || !_activeInv.id) return;
-  const tagsParam = Array.from(_searchSelectedTags).join(',');
-  const [treeData, tagsData] = await Promise.all([
-    api('/api/vault/tree?inv_id=' + encodeURIComponent(_activeInv.id) + '&axis=' + encodeURIComponent(_searchTreeAxis) + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '')),
-    api('/api/vault/tags?inv_id=' + encodeURIComponent(_activeInv.id)),
-  ]);
-  _renderSearchTreePayload(treeData, tagsData);
-}
 
-function _renderSearchTreePayload(treeData, tagsData = null) {
-  const stats = (treeData && treeData.stats) ? treeData.stats : {};
-  const labels = (treeData && treeData.labels) ? treeData.labels : {};
-  const effectiveTags = tagsData || {
-    by_domain: stats.by_domain || {},
-    by_type: stats.by_type || {},
-    labels,
-  };
-  renderBiaxialFilterBar('search-tax-bar', effectiveTags, _searchSelectedTags, 'toggleSearchTag', 'clearSearchTags');
-  renderSignalBar('search-signal-bar', stats);
-  renderRecursiveTree('searx-tree-view', (treeData && treeData.tree) || [], {
-    invId: _activeInv ? _activeInv.id : '',
-    target: _activeInv ? _activeInv.target : '',
-    context: 'search',
-  });
-}
 
-function toggleSearchTag(tag) {
-  if (_searchSelectedTags.has(tag)) _searchSelectedTags.delete(tag);
-  else _searchSelectedTags.add(tag);
-  loadSearchTree();
-}
-
-function clearSearchTags() {
-  _searchSelectedTags.clear();
-  loadSearchTree();
-}
 
 function toggleVaultTag(tag) {
   if (_vaultSelectedTags.has(tag)) _vaultSelectedTags.delete(tag);
@@ -2367,7 +2005,7 @@ async function mergeIdentityWithMain(mainId, nodeId, invId, context, btn) {
       body: JSON.stringify({inv_id: invId})
     });
     toast('Identité fusionnée avec l\'identité principale et arbre recalculé !');
-    if (context === 'search') loadSearchTree();
+    if (context === 'search' || context === 'flux') loadFluxFeed();
     else loadVault();
   } else {
     if (btn) { btn.disabled = false; btn.textContent = '🔗 Fusionner avec principale'; }
@@ -2384,7 +2022,7 @@ async function reclassifyInv(invId, context = 'vault') {
   });
   if (res.ok) {
     toast(`Reclassification terminée : ${res.reclassified || 0} découverte(s) mise(s) à jour.`);
-    if (context === 'search') loadSearchTree();
+    if (context === 'search' || context === 'flux') loadFluxFeed();
     else loadVault();
   } else {
     toast(res.error || 'Erreur lors de la reclassification.');
@@ -2418,7 +2056,7 @@ async function confirmProfileHyp(invId, findingId, profilePath, action) {
   if (res.ok) {
     toast(action === 'confirm' ? '✓ Hypothèse confirmée dans ce sous-profil' : '✕ Hypothèse écartée');
     if (document.getElementById('tab-vault').classList.contains('active')) loadVault();
-    if (document.getElementById('tab-search').classList.contains('active') && _activeInv && _activeInv.id) loadSearchTree();
+    if (document.getElementById('tab-flux') && document.getElementById('tab-flux').classList.contains('active') && HubState.invId) loadFluxFeed();
   } else {
     toast('❌ ' + (res.error || 'Erreur confirmation'));
   }
@@ -2610,7 +2248,7 @@ async function triggerAutoPivot(invId, customDepth = null) {
   const id = invId || (_activeInv ? _activeInv.id : '');
   if (!id) { toast('Sélectionnez ou lancez d\'abord une investigation.'); return; }
   const selEl = document.getElementById('autopivot-depth');
-  const selVal = selEl ? (parseInt(selEl.value, 10) || 0) : 2;
+  const selVal = selEl ? (parseInt(selEl.value, 10) || 0) : (HubState.autopivotDepth || 2);
   const maxDepth = customDepth || (selVal > 0 ? selVal : 2);
   pushCmdLog(`autopivot --inv ${id} --depth ${maxDepth} --max-pivots 5 --min-confidence 0.55`);
   const res = await api('/api/investigate/autopivot', {
@@ -3231,7 +2869,7 @@ function refreshActiveViews() {
   refreshHealth();
   if (document.getElementById('tab-vault').classList.contains('active')) loadVault();
   if (document.getElementById('tab-graph').classList.contains('active')) loadGraph();
-  if (document.getElementById('tab-search').classList.contains('active') && _activeInv && _activeInv.id) loadSearchTree();
+  if (document.getElementById('tab-flux') && document.getElementById('tab-flux').classList.contains('active') && HubState.invId) loadFluxFeed();
 }
 
 async function openGraphForInv(invId) {
@@ -3390,6 +3028,9 @@ const HubState = {
   lastTotalFindings: 0,
   selectedCardId: null,
   feed: [],
+  treeData: null,
+  termGroups: {},
+  searchRunning: null,   // {target, startedAt, invId} — UNE recherche max à la fois, toujours affichée
   confBefore: {},
   theme: 'dim',
   engines: {web: true, social: true, archives: true, deep: false, spiderfoot: false, darkweb: false},
@@ -3429,6 +3070,58 @@ function fluxInferKind(token) {
 }
 const _QUAL_KIND = {email: 'email', phone: 'phone', username: 'handle', handle: 'handle', domain: 'domain', ip: 'ip', location: 'location', role: 'role', year: 'date', postal_code: 'postal', keyword: 'keyword'};
 function fluxQualKind(t) { return _QUAL_KIND[t] || 'keyword'; }
+
+// Changement du type d'une information à la volée : clic sur le type du tag -> menu (date, lieu, métier…)
+const _EDITABLE_KINDS = [
+  ['person', '👤 Nom'], ['email', '✉️ E-mail'], ['phone', '📞 Tél.'], ['handle', '@ Pseudo'],
+  ['domain', '🌐 Domaine'], ['ip', '🖥️ IP'], ['date', '📅 Date'], ['postal', '🏷️ CP'],
+  ['location', '📍 Lieu'], ['role', '💼 Métier'], ['art', '🎨 Art'], ['keyword', '🔎 Terme'],
+];
+let _kindMenuFor = null;
+function fluxOpenKindMenu(anchorEl, payload) {
+  _kindMenuFor = payload || null;
+  const m = document.getElementById('kind-menu');
+  if (!m || !_kindMenuFor) return;
+  const r = anchorEl.getBoundingClientRect();
+  m.style.display = 'block';
+  m.style.left = Math.max(8, Math.min(window.innerWidth - 230, r.left + window.scrollX)) + 'px';
+  m.style.top = (r.bottom + window.scrollY + 4) + 'px';
+  const cur = _kindMenuFor.kind || '';
+  m.innerHTML = `<div class="kind-menu-title">Type de l'information « ${esc(_kindMenuFor.token || _kindMenuFor.label || '')} »</div>` +
+    _EDITABLE_KINDS.map(([k, l]) =>
+      `<button type="button" class="kind-menu-item ${cur === k ? 'active' : ''}" onclick="fluxSetKind('${k}')">${esc(l)}${cur === k ? ' ✓' : ''}</button>`
+    ).join('');
+}
+function fluxSetKind(kind) {
+  const p = _kindMenuFor;
+  closeKindMenu();
+  if (!p || !kind) return;
+  if (p.id) {
+    const t = HubState.tokens.find(x => x.id === p.id);
+    if (t) {
+      t.kind = kind;
+      renderTokenChips();
+      scheduleFluxParse();
+      fluxConfirmTerm(t.token, '', kind, t.label);
+      toast(`Type de « ${t.label} » → ${fluxKindLabel(kind)}`);
+    }
+  } else if (p.token) {
+    const existing = HubState.tokens.find(t => t.token.toLowerCase() === String(p.token).toLowerCase());
+    if (existing) {
+      existing.kind = kind;
+      renderTokenChips();
+      fluxConfirmTerm(existing.token, '', kind, existing.label);
+    } else {
+      fluxAddToken(p.token, p.tier || 'common', kind);
+    }
+    toast(`Information « ${p.token} » typée ${fluxKindLabel(kind)}`);
+  }
+}
+function closeKindMenu() {
+  const m = document.getElementById('kind-menu');
+  if (m) m.style.display = 'none';
+  _kindMenuFor = null;
+}
 const _SRC_AVATAR = {
   searxng: '🔍', spiderfoot: '🕷️', socmint: '🧑‍💻', webcheck: '🌐', forensics: '🧬',
   gravatar: '🖼️', github: '💻', opendata: '🏛️', ahmia: '🕶️', tor: '🧅', autopivot: '🔀',
@@ -3549,12 +3242,12 @@ function renderTokenChips() {
   const excluded = HubState.tokens.filter(t => t.mode === 'exclude');
   elA.innerHTML = active.length ? active.map(t => {
     const m = _TOKEN_MODE_UI[t.mode] || _TOKEN_MODE_UI.required;
-    return `<span class="chip-token tier-${esc(t.tier)} mode-${esc(t.mode)}" title="${esc(m.tip)} — clic : changer de mode · 🚫 : refuser"
-      onclick="fluxCycleToken('${esc(t.id)}')"><span class="chip-kind">${esc(fluxKindLabel(t.kind))}</span>${esc(m.ic)} ${esc(t.label)}<span class="tag-act" title="Refuser ce terme" onclick="event.stopPropagation();fluxRefuseToken('${esc(t.id)}')">🚫</span><span class="tok-x" onclick="event.stopPropagation();fluxRemoveToken('${esc(t.id)}')">×</span></span>`;
+    return `<span class="chip-token tier-${esc(t.tier)} mode-${esc(t.mode)}" data-action="cycle-token" data-id="${esc(t.id)}" title="${esc(m.tip)} — clic : changer de mode (noyau/contexte) · clic sur le type : changer le type de l'info · 🚫 : refuser"
+      ><span class="chip-kind" data-action="set-kind" data-id="${esc(t.id)}" data-kind="${esc(t.kind)}" title="Changer le type de cette information (date, lieu, métier…)">${esc(fluxKindLabel(t.kind))}</span>${esc(m.ic)} ${esc(t.label)}<span class="tag-act" data-action="refuse-chip" data-id="${esc(t.id)}" title="Rejeter cette information">🚫</span><span class="tok-x" data-action="remove-token" data-id="${esc(t.id)}" title="Retirer">×</span></span>`;
   }).join('') : '<span class="muted" style="font-size:0.76rem;">—</span>';
   elX.innerHTML = excluded.length ? excluded.map(t => {
-    return `<span class="chip-token tier-${esc(t.tier)} mode-exclude" title="Terme refusé — clic : réintégrer aux recherchés"
-      onclick="fluxUnrefuseToken('${esc(t.id)}')"><span class="chip-kind">${esc(fluxKindLabel(t.kind))}</span>− ${esc(t.label)}<span class="tag-act" title="Réintégrer" onclick="event.stopPropagation();fluxUnrefuseToken('${esc(t.id)}')">↺</span><span class="tok-x" onclick="event.stopPropagation();fluxRemoveToken('${esc(t.id)}')">×</span></span>`;
+    return `<span class="chip-token tier-${esc(t.tier)} mode-exclude" data-action="unrefuse-token" data-id="${esc(t.id)}" title="Information rejetée — clic : réintégrer aux recherchées"
+      ><span class="chip-kind" data-action="set-kind" data-id="${esc(t.id)}" data-kind="${esc(t.kind)}" title="Changer le type de cette information">${esc(fluxKindLabel(t.kind))}</span>− ${esc(t.label)}<span class="tag-act" data-action="unrefuse-token" data-id="${esc(t.id)}" title="Réintégrer">↺</span><span class="tok-x" data-action="remove-token" data-id="${esc(t.id)}" title="Retirer définitivement">×</span></span>`;
   }).join('') : '<span class="muted" style="font-size:0.76rem;">—</span>';
 }
 
@@ -3587,8 +3280,9 @@ async function fluxAutocomplete() {
     const terms = res.terms || [];
     if (!terms.length || inp.value.trim().split(/\s+/).pop() !== last) { box.style.display = 'none'; return; }
     box.style.display = 'block';
+    _acIndex = -1;
     box.innerHTML = terms.slice(0, 8).map(t =>
-      `<button type="button" class="ac-item" onclick="fluxPickSuggestion('${esc(t.term)}')">${esc(t.label)} <span style="color:var(--muted); font-size:0.72rem; font-weight:500;">${esc((t.expansions || []).map(e => '→ ' + e).join(' '))}</span>${t.evidence ? ` <span style="color:var(--ok); font-size:0.72rem;">★${t.evidence}</span>` : ''}</button>`
+      `<button type="button" class="ac-item" data-term="${esc(t.term)}" onclick="fluxPickSuggestion('${esc(t.term)}')"><span class="chip-kind">${esc(fluxKindLabel(fluxQualKind(t.kind || '')))}</span>${esc(t.label)} <span style="color:var(--muted); font-size:0.72rem; font-weight:500;">${esc((t.expansions || []).map(e => '→ ' + e).join(' '))}</span>${t.evidence ? ` <span style="color:var(--ok); font-size:0.72rem;">★${t.evidence}</span>` : ''}</button>`
     ).join('');
   } catch (e) {}
 }
@@ -3683,14 +3377,22 @@ async function fluxSyncSearchedTags(target) {
 }
 
 async function fluxComplete() {
+  // Fiabilité : UNE seule recherche à la fois, et son état est TOUJOURS affiché (bannière + bouton + journal)
+  if (HubState.searchRunning) {
+    toast('Une recherche est déjà en cours (1 max à la fois) — elle est affichée dans la bannière en haut de page.');
+    renderSearchStatus();
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    return;
+  }
   const target = fluxComposeTarget();
-  if (!target) { toast('Ajoutez au moins un tag ou une cible dans la barre…'); return; }
+  if (!target) { toast('Ajoutez au moins une information ou une cible dans la barre…'); return; }
   await fluxSyncSearchedTags(target);
   const newTokens = HubState.tokens
     .filter(t => t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0)
     .map(t => t.token);
-  const btn = document.getElementById('btn-flux-complete');
-  if (btn) { btn.disabled = true; btn.textContent = '⏳ Recherche en cours…'; }
+  HubState.searchRunning = {target, startedAt: Date.now(), invId: HubState.invId || ''};
+  renderSearchStatus();
+  pushCmdLog(`investigate --target "${target}" --inv ${HubState.invId || 'nouveau'} --append ${newTokens.join(' + ') || '-'}`);
   try {
     const res = await api('/api/investigate', {
       method: 'POST',
@@ -3708,21 +3410,37 @@ async function fluxComplete() {
         autopivot_depth: HubState.autopivotDepth || 0,
       })
     });
-    if (!res.ok) { toast(res.error || 'Erreur lors de la recherche.'); return; }
+    if (res.busy) {
+      // Le serveur confirme qu'une recherche tourne déjà : on la ré-affiche au lieu de l'ignorer
+      toast(res.error || 'Une recherche est déjà en cours.');
+      pushCmdLog('[WARN] recherche rejetée : une recherche est déjà en cours côté serveur');
+      const rs = res.running || {};
+      HubState.searchRunning = {target: rs.target || target, startedAt: Date.parse(rs.started_at) || Date.now(), invId: rs.inv_id || HubState.invId};
+      renderSearchStatus();
+      pollInvestigateUntilDone();
+      return;
+    }
+    if (!res.ok) { toast(res.error || 'Erreur lors de la recherche.'); pushCmdLog(`[WARN] ${res.error || 'erreur'}`); return; }
     const inv = res.investigation || {};
     const isDelta = !!res.delta;
     HubState.invId = inv.id || HubState.invId;
     HubState.invTarget = inv.target || target;
+    _activeInv = {id: HubState.invId, target: HubState.invTarget, searxng_results: inv.searxng_results || []};
     HubState.tokens.forEach(t => { if (t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0) HubState.appliedTokens.push(t.token); });
-    document.getElementById('flux-input').value = '';
+    const inp = document.getElementById('flux-input');
+    if (inp) inp.value = '';
     updateFluxInvLabel();
     loadRailDossiers();
+    renderCorrelationsBanner('search-correlations-banner', res.correlations || []);
     if (isDelta && res.delta) {
       fluxNotifyNew(res.delta.new_findings || 0, 'via +' + (res.delta.append_tokens || []).join(' +'));
       toast(`Complément : +${res.delta.new_findings || 0} source(s) nouvelle(s), ${res.delta.reclassified || 0} re-scorées.`);
+      pushCmdLog(`investigate-done -> delta +${res.delta.new_findings || 0} source(s) (${res.delta.reclassified || 0} re-scorées)`);
     } else {
-      toast('Investigation lancée — dossier ' + (HubState.invId || ''));
+      toast('Recherche lancée — dossier ' + (HubState.invId || ''));
+      pushCmdLog(`investigate-done -> dossier ${HubState.invId}`);
     }
+    if (res.searxng) pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)`);
     if (HubState.engines.deep && HubState.invId) {
       api('/api/deep/enrich', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'all', query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
     }
@@ -3730,12 +3448,25 @@ async function fluxComplete() {
       api('/api/darkweb/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
     }
     await loadFluxFeed();
-    if (res.autopivot && res.autopivot.started && HubState.invId) pollAutoPivot(HubState.invId);
+    const sf = res.spiderfoot || {};
+    const scanId = inv.spiderfoot_scan_id || (sf.ok && sf.scan_id) || null;
+    if (scanId) {
+      currentLinkedSfId = scanId;
+      refreshLinkedSf();
+      startLiveScanMonitor(scanId, target);
+      pushCmdLog(`spiderfoot-running --id ${scanId} --target ${target}`);
+    }
+    if (res.autopivot && res.autopivot.started && HubState.invId) {
+      pushCmdLog(`autopivot-auto --inv ${HubState.invId} --depth ${HubState.autopivotDepth} (pivot automatique sur tous les termes)`);
+      pollAutoPivot(HubState.invId);
+    }
     refreshHealth();
   } catch (err) {
+    pushCmdLog(`[WARN] Erreur réseau temporaire : ${err.message || err}`);
     toast('Erreur réseau temporaire — réessayez.');
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = '🔍 Rechercher'; }
+    HubState.searchRunning = null;
+    renderSearchStatus();
   }
 }
 
@@ -3750,6 +3481,10 @@ function fluxNew() {
   HubState.confBefore = {};
   HubState.pendingNewCount = 0;
   HubState.lastTotalFindings = 0;
+  HubState.treeData = null;
+  HubState.termGroups = {};
+  const rp = document.getElementById('flux-rarity');
+  if (rp) { rp.style.display = 'none'; rp.innerHTML = ''; }
   const inp = document.getElementById('flux-input');
   if (inp) inp.value = '';
   renderTokenChips();
@@ -3791,6 +3526,7 @@ async function fluxLoadInv(invId) {
     if (!inv) { toast('Dossier introuvable.'); return; }
     HubState.invId = inv.id;
     HubState.invTarget = inv.target || '';
+    _activeInv = {id: inv.id, target: inv.target || ''};
     HubState.tokens = [];
     HubState.appliedTokens = [];
     HubState.localFilterTags = [];
@@ -3883,15 +3619,14 @@ function renderFluxEmpty() {
   const el = document.getElementById('flux-feed');
   if (!el) return;
   el.innerHTML = `<div class="feed-empty">
-    <span class="big">🏠</span>
-    <strong>Flux d'investigation</strong><br>
-    <div style="max-width:520px; margin:10px auto 14px; text-align:left; font-size:0.88rem;" class="muted">
-      <div style="margin-bottom:6px;"><strong style="color:var(--text);">①</strong> Tapez qui ou quoi chercher : un nom, un e-mail, un pseudo, un lieu, une année… <span style="opacity:0.8;">(ex. <code>guillaume anguenot colmar 68000</code>)</span></div>
-      <div style="margin-bottom:6px;"><strong style="color:var(--text);">②</strong> Cliquez sur <em>🔍 Rechercher</em> — les pilules se colorent selon leur rareté et les termes appris s'affichent en dessous.</div>
-      <div><strong style="color:var(--text);">③</strong> Cliquez sur n'importe quel <strong>micro-tag</strong> sous une source (📍 Colmar, 🏷️ 68000, @pseudo…) pour l'ajouter et affiner sans rien perdre. « Organiser par : » regroupe les termes du dossier par catégorie.</div>
+    <span class="big">🔍</span>
+    <strong>Investigation</strong><br>
+    <div style="max-width:600px; margin:10px auto 14px; text-align:left; font-size:0.88rem;" class="muted">
+      <div style="margin-bottom:6px;"><strong style="color:var(--text);">①</strong> <strong>Barre de recherche</strong> : tapez qui ou quoi chercher — nom, e-mail, pseudo, lieu, année… <span style="opacity:0.8;">(ex. <code>guillaume anguenot colmar 68000</code>)</span>. L'autocomplétion propose les informations connues (↑/↓ puis Entrée).</div>
+      <div style="margin-bottom:6px;"><strong style="color:var(--text);">②</strong> Cliquez sur <em>🔍 Rechercher</em> (1 recherche max à la fois, toujours affichée en bannière) : chaque saisie devient une <strong>information recherchée</strong>, décomposée, croisée et classée par <strong>rareté</strong>.</div>
+      <div><strong style="color:var(--text);">③</strong> Résultats = <strong>cartes par source</strong> (Facebook, GitHub…), ordonnées par combinaisons d'informations validées. Chaque résultat porte son <strong>lien</strong>, les <strong>termes corrélés</strong> (✓) et les <strong>termes restants</strong> à valider (clic) ou rejeter (−). 🔀 pivote sur UNE information ; le <strong>type</strong> de chaque info se change au clic ; « 🔀 Auto-Pivot » pivote automatiquement sur tous les termes.</div>
     </div>
-    <button onclick="document.getElementById('flux-input').focus()">✍️ Commencer à taper</button>
-    <button class="sec" style="margin-left:8px;" onclick="switchTab('search')">🔍 Recherche avancée</button>
+    <button onclick="document.getElementById('flux-input').focus()">✏️ Commencer à taper</button>
   </div>`;
   document.getElementById('flux-noise').innerHTML = '';
 }
@@ -3910,29 +3645,274 @@ function fluxSkeletons() {
   </div>`).join('');
 }
 
+// ===== Page Investigation : helpers, rareté, regroupement par source, statut recherche =====
+let _clusterAxis = 'source';
+let _acIndex = -1;
+
+async function setClusterAxis(axis) {
+  _clusterAxis = axis || 'source';
+  document.querySelectorAll('#flux-axis-bar button').forEach(b => b.classList.toggle('active', b.getAttribute('data-axis') === _clusterAxis));
+  await loadFluxFeed();
+}
+
+// Navigation clavier dans l'autocomplétion de la barre de recherche
+function fluxAcNav(dir) {
+  const box = document.getElementById('flux-autocomplete');
+  if (!box || box.style.display !== 'block') return;
+  const items = Array.from(box.querySelectorAll('.ac-item'));
+  if (!items.length) return;
+  _acIndex = Math.min(items.length - 1, Math.max(0, _acIndex + dir));
+  items.forEach((it, i) => it.classList.toggle('ac-active', i === _acIndex));
+  const t = items[_acIndex] && items[_acIndex].getAttribute('data-term');
+  if (t) {
+    const inp = document.getElementById('flux-input');
+    if (inp) {
+      const parts = inp.value.trim().split(/\s+/);
+      parts[parts.length - 1] = t;
+      inp.value = parts.join(' ') + ' ';
+    }
+  }
+}
+
+function fluxInputEnter() {
+  const box = document.getElementById('flux-autocomplete');
+  if (box && box.style.display === 'block' && _acIndex >= 0) {
+    const it = box.querySelectorAll('.ac-item')[_acIndex];
+    const t = it && it.getAttribute('data-term');
+    if (t) { fluxPickSuggestion(t); return; }
+  }
+  fluxAddInputToken();
+}
+
+// Pivot sur UNE seule information : elle est ajoutée aux informations recherchées, puis recherchée (priorité manuelle)
+async function fluxPivotInfo(token, kind) {
+  token = String(token || '').trim();
+  if (!token) return;
+  if (HubState.searchRunning) {
+    toast('Une recherche est déjà en cours (1 max à la fois) — elle est affichée dans la bannière en haut de page.');
+    renderSearchStatus();
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    return;
+  }
+  fluxAddToken(token, 'rare', kind || fluxInferKind(token));
+  fluxConfirmTerm(token, '', kind || '', '');
+  toast(`Pivot sur « ${token} » — information ajoutée aux recherchées.`);
+  await fluxComplete();
+}
+
+// ---- Fiabilité : 1 recherche max à la fois, et son état est TOUJOURS affiché ----
+let _searchStatusTimer = null;
+let _reattachTimer = null;
+function renderSearchStatus() {
+  const b = document.getElementById('search-status-banner');
+  const btn = document.getElementById('btn-flux-complete');
+  const badge = document.getElementById('live-scan-badge');
+  if (!b) return;
+  clearInterval(_searchStatusTimer);
+  if (HubState.searchRunning) {
+    const r = HubState.searchRunning;
+    b.style.display = 'flex';
+    const paint = () => {
+      const el = document.getElementById('search-elapsed');
+      if (el && r.startedAt) el.textContent = Math.max(0, Math.round((Date.now() - r.startedAt) / 1000)) + 's';
+    };
+    b.innerHTML = `<span class="spinner">⏳</span><strong>Recherche en cours</strong><span class="ss-target">« ${esc(r.target)} »</span><span class="badge b-info">1 recherche max à la fois</span><span class="muted">depuis <span id="search-elapsed">0s</span></span>`;
+    paint();
+    _searchStatusTimer = setInterval(paint, 1000);
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Recherche en cours…'; }
+    if (badge) { badge.textContent = 'EN COURS'; badge.className = 'badge b-info'; }
+    const meta = document.getElementById('live-scan-meta');
+    if (meta) meta.textContent = `Cible : ${r.target}`;
+  } else {
+    b.style.display = 'none';
+    b.innerHTML = '';
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 Rechercher'; }
+  }
+}
+
+function pollInvestigateUntilDone() {
+  clearInterval(_reattachTimer);
+  _reattachTimer = setInterval(async () => {
+    try {
+      const res = await api('/api/investigate/status');
+      const st = res.status || {};
+      if (!st.running) {
+        clearInterval(_reattachTimer);
+        HubState.searchRunning = null;
+        renderSearchStatus();
+        refreshHealth();
+        if (HubState.invId) await loadFluxFeed();
+      } else {
+        HubState.searchRunning = {target: st.target || '', invId: st.inv_id || HubState.invId, startedAt: Date.parse(st.started_at) || Date.now()};
+        renderSearchStatus();
+      }
+    } catch (e) {}
+  }, 3000);
+}
+
+async function reattachInvestigation() {
+  // Au rechargement de page : si une recherche tourne encore côté serveur, on la ré-affiche ici
+  try {
+    const res = await api('/api/investigate/status');
+    if (res.status && res.status.running) {
+      HubState.searchRunning = {target: res.status.target || '', invId: res.status.inv_id || '', startedAt: Date.parse(res.status.started_at) || Date.now()};
+      renderSearchStatus();
+      toast('Une recherche est déjà en cours côté serveur — ré-affichée ici (1 max à la fois).');
+      pollInvestigateUntilDone();
+    }
+  } catch (e) {}
+}
+
+// ---- Agrégation des informations (tags) et système de rareté ----
+function _walkLeaves(node) {
+  const out = [];
+  (node.leaves || []).forEach(l => out.push(l));
+  (node.children || []).forEach(c => { _walkLeaves(c).forEach(l => out.push(l)); });
+  return out;
+}
+function _aggregateChips(items) {
+  const map = new Map();
+  (items || []).forEach(lf => {
+    (lf.display_chips || []).forEach(c => {
+      const key = String(c.token || c.label || '').toLowerCase();
+      if (!key) return;
+      const cur = map.get(key) || {token: String(c.token || c.label), label: c.label || String(c.token || ''), icon: c.icon || '🔎', kind: c.kind || 'keyword', tier: c.tier || 'common', count: 0};
+      cur.count++;
+      if ((_TIER_RANK[c.tier] || 0) > (_TIER_RANK[cur.tier] || 0)) cur.tier = c.tier;
+      if (c.kind && c.kind !== 'keyword') cur.kind = c.kind;
+      map.set(key, cur);
+    });
+  });
+  return Array.from(map.values());
+}
+// Rareté : tier élevé + faible fréquence + preuves ★ = terme discriminant (intéressant) ; fréquent/commun = moins intéressant
+function _rarityScore(c, total) {
+  const tierW = {unique: 4, rare: 3, characteristic: 2, era: 2, common: 1}[c.tier] || 1;
+  const freq = (c.count || 1) / Math.max(1, total || 1);
+  return tierW * 10 - freq * 8 + (c.evidence || 0);
+}
+function renderInfoChip(c) {
+  return `<button type="button" class="micro-tag tier-${esc(c.tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}" data-kind="${esc(c.kind || '')}"
+    title="Valider « ${esc(c.token)} » (${esc(fluxKindLabel(c.kind))}) — ajouter aux informations recherchées${c.count > 1 ? ` · ${c.count} source(s)` : ''}${c.evidence ? ' · preuve ★' + c.evidence : ''}">
+    <span class="tag-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}" data-kind="${esc(c.kind || '')}" title="Changer le type de cette information">${esc(fluxKindLabel(c.kind))}</span>
+    ${esc(c.icon || '🔎')} ${esc(c.label)}${c.count > 1 ? ` <span class="cnt">×${c.count}</span>` : ''}${c.evidence ? ` <span class="ev">★${c.evidence}</span>` : ''}
+    <span class="tag-act ok" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur CETTE information seule (ajoutée aux recherchées)">🔀</span>
+    <span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Rejeter cette information">−</span>
+  </button>`;
+}
+function renderFluxRarity(findings) {
+  const el = document.getElementById('flux-rarity');
+  if (!el) return;
+  const evid = {};
+  Object.values(HubState.termGroups || {}).forEach(arr => (arr || []).forEach(t => { evid[String(t.term || '').toLowerCase()] = t.evidence || 0; }));
+  const total = Math.max(1, (findings || []).length);
+  const chips = _aggregateChips(findings)
+    .map(c => { c.evidence = evid[String(c.token).toLowerCase()] || 0; return c; })
+    .sort((a, b) => _rarityScore(b, total) - _rarityScore(a, total));
+  if (!chips.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  el.style.display = 'block';
+  el.innerHTML = `<div class="rarity-head">💎 <strong>Rareté des informations</strong> <span class="muted">— ${chips.length} information(s) décomposées et croisées sur ${total} source(s) : les plus discriminantes (rares, typées, ★) d'abord, les communes ensuite. Clic = valider · 🔀 = pivoter · − = rejeter · le type se change au clic.</span></div>
+    <div class="micro-tags">${chips.slice(0, 40).map(renderInfoChip).join('')}</div>`;
+}
+
+// ---- Regroupement par SOURCE : une carte par source (ex. Facebook) avec tous ses résultats ----
+function _sourceKey(lf) {
+  try { const h = new URL(lf.url).hostname.replace(/^www\./, ''); if (h) return h; } catch (e) {}
+  const m = String(Array.isArray(lf.tags) ? lf.tags.join(' ') : (lf.tags || '')).match(/domain:([a-z0-9._-]+)/i);
+  if (m) return m[1];
+  return String(lf.source || 'hub').toLowerCase();
+}
+function _sourceIcon(key) {
+  const k = String(key || '').toLowerCase();
+  if (k.includes('facebook')) return '📘';
+  if (k.includes('linkedin')) return '💼';
+  if (k.includes('github')) return '🐙';
+  if (k.includes('twitter') || k.includes('x.com')) return '🐦';
+  if (k.includes('instagram')) return '📸';
+  if (k.includes('reddit')) return '🤖';
+  if (k.includes('youtube')) return '📺';
+  if (k.includes('telegram') || k.includes('t.me')) return '✈️';
+  return _SRC_AVATAR[Object.keys(_SRC_AVATAR).find(x => k.includes(x))] || '🌐';
+}
+function _groupBySource(items) {
+  const groups = new Map();
+  (items || []).forEach(lf => {
+    const k = _sourceKey(lf);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(lf);
+  });
+  return Array.from(groups.entries()).map(([key, its]) => {
+    const best = its.slice().sort((a, b) => ((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0)))[0];
+    return {key, items: its, best};
+  }).sort((a, b) => ((b.best.validated_count || 0) - (a.best.validated_count || 0)) || ((b.best.confidence || 0) - (a.best.confidence || 0)) || (b.items.length - a.items.length));
+}
+function renderSourceCard(key, items) {
+  const icon = _sourceIcon(key);
+  const best = items.reduce((a, b) => (((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0))) >= 0 ? b : a, items[0] || {});
+  const bestVal = best.validated_count || 0;
+  const bestConf = Math.round((best.confidence ?? best.anchor_score ?? 0) * 100);
+  const confCls = bestConf >= 85 ? 'conf-high' : (bestConf >= 60 ? 'conf-mid' : 'conf-low');
+  return `<div class="cluster-card source-card">
+    <div class="cluster-hdr">
+      <span class="src-avatar">${icon}</span>
+      <strong class="cluster-label">${esc(key)}</strong>
+      <span class="badge b-info">${items.length} résultat(s)</span>
+      ${bestVal >= 2 ? `<span class="corr-badge" title="Quantité de combinaisons d'informations validées de la recherche — ordre d'affichage">✓ ${bestVal} infos validées combinées</span>` : ''}
+      <span class="conf-badge ${confCls}" title="Confiance du meilleur résultat">🎯 ${bestConf}%</span>
+    </div>
+    <div class="source-results">${items.map(renderFluxCard).join('')}</div>
+  </div>`;
+}
+function renderClusterCard(node) {
+  const leaves = _walkLeaves(node).filter(_fluxCardMatchesLocalFilter);
+  const total = leaves.length || 1;
+  const chips = _aggregateChips(leaves).sort((a, b) => _rarityScore(b, total) - _rarityScore(a, total)).slice(0, 24);
+  const confPct = Math.round((node.max_confidence ?? 0) * 100);
+  const confCls = confPct >= 85 ? 'conf-high' : (confPct >= 60 ? 'conf-mid' : 'conf-low');
+  const chance = (node.chance_pct !== undefined && node.chance_pct !== null)
+    ? `<span class="badge b-info" title="Chance cible estimée">🎯 ${node.chance_pct}%</span>`
+    : `<span class="conf-badge ${confCls}">🎯 ${confPct}%</span>`;
+  const rel = node.reliability;
+  return `<div class="cluster-card">
+    <div class="cluster-hdr">
+      <span class="cluster-lvl">${esc(node.level_label || node.node_type || 'cluster')}</span>
+      <strong class="cluster-label">${esc(node.label || 'Cluster')}</strong>
+      <span class="badge b-info">${node.total_leaves || leaves.length} source(s)</span>
+      ${chance}
+      ${rel && rel.reliability_pct !== undefined ? `<span class="badge b-ok" title="Fiabilité de la chaîne tags → sources → profil">🔗 ${rel.reliability_pct}%</span>` : ''}
+    </div>
+    ${chips.length ? `<div class="micro-tags cluster-infos" title="Informations extraites et croisées de ce cluster — triées par rareté">${chips.map(renderInfoChip).join('')}</div>` : '<div class="muted" style="font-size:0.76rem;">Aucune information décomposée dans ce cluster.</div>'}
+    ${leaves.length ? `<details class="cluster-sources"><summary>📄 ${leaves.length} source(s) de ce cluster</summary>${leaves.slice(0, 40).map(renderFluxCard).join('')}</details>` : ''}
+  </div>`;
+}
+
 async function loadFluxFeed() {
   if (!HubState.invId) { renderFluxEmpty(); return; }
   fluxSkeletons();
   try {
     const inv = HubState.invId;
-    const [search, treeData, tagsData, portrait, conflicts] = await Promise.all([
+    const [search, treeData, tagsData, portrait, conflicts, terms] = await Promise.all([
       api('/api/vault/search?inv_id=' + encodeURIComponent(inv)),
-      api('/api/vault/tree?inv_id=' + encodeURIComponent(inv) + '&axis=identity'),
+      api('/api/vault/tree?inv_id=' + encodeURIComponent(inv) + '&axis=' + encodeURIComponent(_clusterAxis === 'source' ? 'identity' : _clusterAxis)),
       api('/api/vault/tags?inv_id=' + encodeURIComponent(inv)),
       api('/api/investigations/' + encodeURIComponent(inv) + '/portrait'),
       api('/api/vault/conflicts?inv_id=' + encodeURIComponent(inv)),
+      api('/api/terms?inv_id=' + encodeURIComponent(inv)),
     ]);
-    // Ordre = probabilité du bon résultat : confiance C(v) d'abord, puis quantité de tags validés combinés
+    // Ordre des résultats = quantité de combinaisons d'informations validées de la recherche, puis confiance
     HubState.feed = (search.findings || []).slice().sort((a, b) =>
-      ((b.confidence || 0) - (a.confidence || 0)) || ((b.validated_count || 0) - (a.validated_count || 0)));
+      ((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0)));
+    HubState.treeData = treeData;
+    HubState.termGroups = (terms && terms.groups) || {};
     HubState.lastTotalFindings = (treeData.stats && treeData.stats.total_findings) || HubState.feed.length;
     renderFluxSignal(treeData.stats || {});
     renderFluxConflicts(conflicts.conflicts || []);
+    renderFluxRarity(HubState.feed);
     renderFluxFeed();
     renderFluxRails(portrait, tagsData);
   } catch (e) {
     const el = document.getElementById('flux-feed');
-    if (el) el.innerHTML = '<div class="feed-empty"><span class="big">⚠️</span>Impossible de charger le flux — <button class="sec sm" onclick="loadFluxFeed()">Réessayer</button></div>';
+    if (el) el.innerHTML = '<div class="feed-empty"><span class="big">⚠️</span>Impossible de charger les résultats — <button class="sec sm" onclick="loadFluxFeed()">Réessayer</button></div>';
   }
 }
 
@@ -3989,20 +3969,35 @@ function renderFluxFeed() {
   const noiseEl = document.getElementById('flux-noise');
   if (!feedEl) return;
   const all = HubState.feed.filter(_fluxCardMatchesLocalFilter);
-  const main = all.filter(f => (f.family || '').indexOf('family:homonym') !== 0 && (f.family || '').indexOf('family:noise') !== 0);
-  const quiet = all.filter(f => (f.family || '').indexOf('family:homonym') === 0 || (f.family || '').indexOf('family:noise') === 0);
   if (!all.length) {
-    feedEl.innerHTML = '<div class="feed-empty"><span class="big">🕳️</span>Aucune source dans ce dossier pour le moment.<br><span class="muted">Ajoutez des tags dans la barre puis <em>🔍 Rechercher</em>.</span></div>';
+    feedEl.innerHTML = '<div class="feed-empty"><span class="big">🔎</span>Aucun résultat dans ce dossier pour le moment.<br><span class="muted">Ajoutez des informations dans la barre puis <em>🔍 Rechercher</em>.</span></div>';
     noiseEl.innerHTML = '';
     return;
   }
-  feedEl.innerHTML = main.map(renderFluxCard).join('');
+  const isQuiet = lf => (lf.family || '').startsWith('family:homonym') || (lf.family || '').startsWith('family:noise');
+  const quiet = all.filter(isQuiet);
+  const main = all.filter(lf => !isQuiet(lf));
+  let mainHtml = '';
+  if (_clusterAxis === 'source') {
+    // Vue par défaut : une carte par source (Facebook, GitHub…) avec tous ses résultats dedans,
+    // cartes ordonnées par quantité de combinaisons d'informations validées de la recherche
+    mainHtml = _groupBySource(main).map(g => renderSourceCard(g.key, g.items)).join('');
+  } else {
+    const roots = (HubState.treeData && HubState.treeData.tree) || [];
+    const mainRoots = roots.filter(r => !String(r.key || '').startsWith('family:homonym') && !String(r.key || '').startsWith('family:noise'));
+    const clusters = [];
+    mainRoots.forEach(r => { if ((r.children || []).length) clusters.push(...r.children); else clusters.push(r); });
+    clusters.sort((a, b) => ((b.max_confidence ?? 0) - (a.max_confidence ?? 0)) || ((b.total_leaves || 0) - (a.total_leaves || 0)));
+    mainHtml = clusters.length
+      ? clusters.map(renderClusterCard).join('')
+      : _groupBySource(main).map(g => renderSourceCard(g.key, g.items)).join('');
+  }
+  feedEl.innerHTML = mainHtml || '<div class="feed-empty muted">Aucun résultat exploitable.</div>';
   noiseEl.innerHTML = quiet.length
-    ? `<details><summary>🧹 ${quiet.length} homonymes potentiels et résultats périphériques — [Afficher]</summary>${quiet.map(renderFluxCard).join('')}</details>`
+    ? `<details><summary>🧹 ${quiet.length} homonymes / résultats périphériques — [Afficher]</summary>${quiet.map(renderFluxCard).join('')}</details>`
     : '';
   if (HubState.localFilterTags.length) {
-    feedEl.insertAdjacentHTML('afterbegin', `<div class="conflict-banner" style="margin:8px 14px;">🔍 Filtre local actif : ${HubState.localFilterTags.map(t => `<span class="badge b-info">${esc(t)}</span>`).join(' ')}
-      <button class="sec sm" onclick="HubState.localFilterTags=[];renderFluxFeed()">✕ Retirer</button></div>`);
+    feedEl.insertAdjacentHTML('afterbegin', `<div class="conflict-banner" style="margin:8px 14px;">🔍 Filtre local actif : ${HubState.localFilterTags.map(t => `<span class="badge b-info">${esc(t)}</span>`).join(' ')} <button class="sec sm" onclick="HubState.localFilterTags=[];renderFluxFeed()">✕ Retirer</button></div>`);
   }
 }
 
@@ -4012,6 +4007,7 @@ function _fluxConfBadge(lf) {
   return {pct, cls};
 }
 
+// Un résultat = lien de la source + termes qui ont corrélé + termes restants (valider ✓ / rejeter − / pivoter 🔀 / changer de type au clic)
 function renderFluxCard(lf) {
   const id = lf.id || '';
   const src = String(lf.source || 'hub').toLowerCase();
@@ -4023,23 +4019,22 @@ function renderFluxCard(lf) {
   const prev = HubState.confBefore[id];
   const corroborated = (prev !== undefined && (lf.confidence || 0) > prev + 0.02);
   HubState.confBefore[id] = lf.confidence || 0;
-  const chips = (lf.display_chips || []).slice(0, 18);
-  const chipsHtml = chips.map(c =>
-    `<button type="button" class="micro-tag tier-${esc(c.tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}" data-kind="${esc(c.kind || '')}"
-      title="Clic : ajouter « ${esc(c.token)} » (${esc(fluxKindLabel(c.kind))}) aux termes recherchés — ${esc(c.label)} · clic sur − : refuser">${esc(c.icon)} <span class="tag-kind">${esc(fluxKindLabel(c.kind))}</span> ${esc(c.label)}<span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Refuser ce terme (−)">−</span></button>`
-  ).join('');
-  const rawTags = (Array.isArray(lf.tags) ? lf.tags : String(tagsStr || '').split(/[\s,]+/))
-    .filter(t => /^(type|domain|qual|art|family|src|vitality|era|tier):/.test(t))
-    .filter((t, i, arr) => arr.indexOf(t) === i)
-    .slice(0, 8);
-  const rawTagsHtml = rawTags.length ? `<div class="raw-tags">${rawTags.map(t =>
-    `<button type="button" class="raw-tag" data-action="add-token" data-token="${esc(t)}" data-kind="type" title="Ajouter le tag « ${esc(t)} » aux recherchés">${esc(t)}<span class="tag-act" data-action="refuse-token" data-token="${esc(t)}" data-kind="type" title="Refuser">−</span></button>`
-  ).join('')}</div>` : '';
+  const validated = lf.validated_count || 0;
+  const matched = lf.matched_qualifiers || [];
+  const chips = lf.display_chips || [];
+  const searched = new Set(HubState.tokens.filter(t => t.mode !== 'exclude').map(t => t.token.toLowerCase()));
+  const correlated = chips.filter(c => searched.has(String(c.token || '').toLowerCase()));
+  const remaining = chips.filter(c => !searched.has(String(c.token || '').toLowerCase())).slice(0, 18);
   const ak = regData({url: lf.url || '', title: lf.title || '', invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget});
   const pk = regData(lf.value || lf.url || lf.title || '');
   const ok = regData({id: lf.archive_id || '', title: lf.title || lf.url || ''});
   const isDoc = lf.category === 'document' || /\.pdf($|\?)/i.test(lf.url || '');
-  return `<div class="src-card ${HubState.selectedCardId === id ? 'kbd-focus' : ''}" data-card-id="${esc(id)}" data-action="select-card">
+  const corrBadges = [
+    ...matched.map(m => `<span class="badge b-ok" title="Terme de la recherche qui a corrélé ce résultat">✓ ${esc(m)}</span>`),
+    ...correlated.map(c => `<span class="badge b-ok" title="Information recherchée retrouvée dans ce résultat">✓ ${esc(c.label || c.token)}</span>`),
+  ].join('');
+  const remainingHtml = remaining.map(c => renderInfoChip(Object.assign({count: 1}, c))).join('');
+  return `<div class="src-card result-row ${HubState.selectedCardId === id ? 'kbd-focus' : ''}" data-card-id="${esc(id)}" data-action="select-card">
     <div class="src-head">
       <div class="src-avatar">${avatar}</div>
       <div class="src-main">
@@ -4047,21 +4042,22 @@ function renderFluxCard(lf) {
           <span class="src-title">${lf.url ? `<a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value || '—')}</span>
           <span class="conf-badge ${cls}" title="Confiance C(v)">🎯 ${pct}%</span>
         </div>
-        <div class="src-sub">${esc(host || '')}${host && lf.engine ? ' · ' : ''}${esc(lf.engine || lf.source || '')}${lf.observed_at ? ' · 🕒 ' + esc(String(lf.observed_at).slice(0, 16)) : ''}${(lf.tags_count || chips.length) ? ` · 🏷 ${lf.tags_count || chips.length} tags` : ''}</div>
+        ${lf.url
+          ? `<div class="src-sub">🔗 <a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.url)}</a>${host ? ` · ${esc(host)}` : ''}${lf.engine || lf.source ? ' · ' + esc(lf.engine || lf.source) : ''}${lf.observed_at ? ' · 🕒 ' + esc(String(lf.observed_at).slice(0, 16)) : ''}</div>`
+          : `<div class="src-sub">${esc(lf.value || '')}</div>`}
         ${lf.snippet ? `<div class="src-snippet">${esc(lf.snippet)}</div>` : ''}
-        ${chipsHtml ? `<div class="micro-tags">${chipsHtml}</div>` : ''}
-        ${rawTagsHtml}
+        ${corrBadges ? `<div class="meta corr-row" title="Termes de la recherche qui ont corrélé ce résultat">Corrélation : ${corrBadges}</div>` : ''}
+        ${validated >= 2 ? `<span class="corr-badge" title="Quantité de combinaisons d'informations validées de la recherche — sert à l'ordre d'affichage">✓ ${validated} infos validées combinées</span>` : ''}
+        ${remainingHtml ? `<div class="micro-tags" title="Termes restants de ce résultat : clic = valider (ajouter aux recherchées) · − = rejeter · 🔀 = pivoter sur cette info · le type se change au clic">${remainingHtml}</div>` : ''}
         ${isDelta ? `<span class="delta-badge">✨ Nouveau</span>` : ''}
-        ${corroborated ? `<span class="corr-badge">✓ Corroboré (+${Math.round(((lf.confidence || 0) - prev) * 100)} %)</span>` : ''}
-        ${(lf.validated_count || 0) >= 2 ? `<span class="corr-badge" title="Nombre de tags d'information validés combinés, corroborés par les sources — plus il y en a, plus c'est probablement le bon résultat">✓ ${(lf.validated_count || 0)} tags validés</span>` : ''}
+        ${corroborated ? `<span class="corr-badge">✓ Corroboré (+${Math.round(((lf.confidence || 0) - prev) * 100)}%)</span>` : ''}
         <div class="src-actions">
           ${lf.archive_id ? `<button type="button" data-action="offline" data-reg="${ok}" title="Lecture 100 % hors-ligne">📖 Lire hors-ligne</button>` : (lf.url ? `<button type="button" data-action="archive" data-reg="${ak}" title="Archiver (SHA-256 + HMAC)">🗄️ Archiver</button>` : '')}
           ${lf.url ? `<button type="button" data-action="png" data-reg="${ak}" title="Capture PNG via headless-renderer">📸 PNG</button>` : ''}
           ${lf.url ? `<button type="button" data-action="webcheck" data-reg="${ak}" title="Audit passif TLS/HTTP">🌐 Web-Check</button>` : ''}
           ${isDoc && lf.url ? `<button type="button" data-action="forensics" data-reg="${ak}" title="EXIF / PDF / OCR">🧬 Forensics</button>` : ''}
-          <button type="button" data-action="filter-local" data-reg="${pk}" title="Filtrer le flux localement sur ce contenu">🔍 Filtrer ici</button>
-          <button type="button" data-action="pivot-branch" data-reg="${pk}" title="Ajouter ce tag aux tags validés (les pivots sont automatiques)">➕ Tag</button>
-          <button type="button" data-action="refuse-card" data-reg="${pk}" title="Refuser cette information : passe en « Termes refusés » et disparaît du flux">🚫 Refuser</button>
+          <button type="button" data-action="pivot-branch" data-reg="${pk}" title="Pivoter sur cette information seule (ajoutée aux recherchées, puis recherchée)">🔀 Pivoter</button>
+          <button type="button" data-action="refuse-card" data-reg="${pk}" title="Rejeter cette information : passe en « Rejetées » et sort du flux">🚫 Rejeter</button>
           <button type="button" data-action="inspect" data-card-id="${esc(id)}" title="Ouvrir le tiroir d'inspection (Entrée)">•••</button>
         </div>
       </div>
@@ -4219,13 +4215,28 @@ function fluxDelegatedClick(e) {
     const ac = document.getElementById('flux-autocomplete');
     if (ac && ac.style.display === 'block' && e.target && !(e.target.closest && e.target.closest('.flux-autocomplete')) && e.target.id !== 'flux-input') {
       ac.style.display = 'none';
+      _acIndex = -1;
     }
+    const km = document.getElementById('kind-menu');
+    if (km && km.style.display === 'block' && e.target && !(e.target.closest && e.target.closest('#kind-menu'))) closeKindMenu();
     const el = e.target.closest('[data-action]');
     if (!el) return;
   const action = el.getAttribute('data-action');
   const reg = el.getAttribute('data-reg');
   const data = reg ? _actionStore.get(reg) : null;
-  if (action === 'add-token') {
+  if (action === 'cycle-token') {
+    fluxCycleToken(el.getAttribute('data-id'));
+  } else if (action === 'refuse-chip') {
+    fluxRefuseToken(el.getAttribute('data-id'));
+  } else if (action === 'unrefuse-token') {
+    fluxUnrefuseToken(el.getAttribute('data-id'));
+  } else if (action === 'remove-token') {
+    fluxRemoveToken(el.getAttribute('data-id'));
+  } else if (action === 'set-kind') {
+    fluxOpenKindMenu(el, {id: el.getAttribute('data-id') || '', token: el.getAttribute('data-token') || '', tier: el.getAttribute('data-tier') || 'common', kind: el.getAttribute('data-kind') || ''});
+  } else if (action === 'pivot-info') {
+    fluxPivotInfo(el.getAttribute('data-token'), el.getAttribute('data-kind'));
+  } else if (action === 'add-token') {
     fluxAddToken(el.getAttribute('data-token'), el.getAttribute('data-tier') || 'common', el.getAttribute('data-kind') || '');
   } else if (action === 'refuse-token') {
     fluxRefuseValue(el.getAttribute('data-token'), el.getAttribute('data-kind') || '');
@@ -4239,9 +4250,9 @@ function fluxDelegatedClick(e) {
     if (i >= 0) HubState.localFilterTags.splice(i, 1); else HubState.localFilterTags.push(tok);
     renderFluxFeed();
   } else if (action === 'pivot-branch') {
-    // Plus de pivot manuel : on ajoute l'élément aux tags validés (les pivots restent automatiques)
+    // Pivot manuel sur UNE seule information : ajoutée aux recherchées puis recherchée (priorité)
     const val = String(data || el.getAttribute('data-token') || '').trim();
-    if (val) { fluxAddToken(val, 'rare'); fluxConfirmTerm(val); toast(`Tag « ${val} » ajouté aux tags validés.`); }
+    if (val) fluxPivotInfo(val, el.getAttribute('data-kind') || '');
   } else if (action === 'archive') {
     if (data && data.url) archiveOneUrl(data.url, data.title || '', data.invId || '', data.target || '', el, false);
   } else if (action === 'png') {
@@ -4333,6 +4344,7 @@ _safeInit(updateFluxInvLabel);
 _safeInit(renderFluxEmpty);
 refreshHealth();
 reattachRunningScan();
+reattachInvestigation();
 loadRailDossiers();
 setInterval(refreshHealth, 15000);
 setInterval(fluxWatchTick, 15000);

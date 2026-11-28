@@ -59,6 +59,44 @@ _VPN_ROTATE_LOCK = threading.Lock()
 _LAST_VPN_ROTATE_TS = 0.0
 _SEARX_EMPTY_STREAK = 0
 
+# Une seule recherche (/api/investigate) à la fois, avec état exposé pour que l'UI
+# puisse toujours ré-afficher une recherche en cours (même après rechargement de page).
+_INVESTIGATE_LOCK = threading.Lock()
+_INVESTIGATE_STATE = {"running": False, "target": "", "inv_id": "", "started_at": "", "finished_at": "", "ok": None, "error": ""}
+
+
+def investigate_status():
+    with _INV_LOCK:
+        return dict(_INVESTIGATE_STATE)
+
+
+def _investigate_begin(target, inv_id=""):
+    """Tente de verrouiller la recherche : False si une recherche est déjà en cours (1 max)."""
+    if not _INVESTIGATE_LOCK.acquire(blocking=False):
+        return False
+    with _INV_LOCK:
+        _INVESTIGATE_STATE.update({
+            "running": True,
+            "target": str(target or ""),
+            "inv_id": str(inv_id or ""),
+            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "finished_at": "",
+            "ok": None,
+            "error": "",
+        })
+    return True
+
+
+def _investigate_end(ok=None, error=""):
+    with _INV_LOCK:
+        _INVESTIGATE_STATE.update({
+            "running": False,
+            "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ok": ok,
+            "error": str(error or ""),
+        })
+    _INVESTIGATE_LOCK.release()
+
 
 def log_activity(component, message, level="info"):
     """Enregistre une action dans le journal temps réel unifié du Hub (50 dernières entrées)."""
@@ -2577,6 +2615,10 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "conflicts": vault.get_conflicts(inv_id=inv_id)})
             return
 
+        if parsed.path == "/api/investigate/status":
+            self._send_json({"ok": True, "status": investigate_status()})
+            return
+
         if parsed.path == "/api/investigate/autopivot/status":
             inv_id = qs.get("inv_id", [""])[0]
             with _AUTOPIVOT_LOCK:
@@ -2675,6 +2717,8 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         # --- Recherche unifiée (SearXNG + SpiderFoot + Web-Check + SOCMINT) ---
+        # Une seule recherche à la fois (verrou non bloquant) : 409 + état si déjà en cours,
+        # pour que l'UI affiche toujours la recherche en cours et n'en lance jamais deux.
         if parsed.path == "/api/investigate":
             target = str(body.get("target", "")).strip()
             if not target:
@@ -2684,20 +2728,35 @@ class HubHandler(BaseHTTPRequestHandler):
             append_tokens = body.get("append_tokens")
             if not isinstance(append_tokens, list):
                 append_tokens = [str(append_tokens)] if append_tokens else []
-            res = perform_investigation(
-                target=target,
-                name=str(body.get("name", "")).strip(),
-                run_searx=bool(body.get("run_searxng", True)),
-                run_sf=bool(body.get("run_spiderfoot", not bool(inv_id_req and append_tokens))),
-                auto_archive=bool(body.get("auto_archive", True)),
-                auto_forensics=bool(body.get("auto_forensics", True)),
-                preset=str(body.get("dork_preset", "general")),
-                categories=str(body.get("categories", "general")),
-                sf_usecase=str(body.get("sf_usecase", "passive")),
-                autopivot_depth=int(body.get("autopivot_depth", 0) if body.get("autopivot_depth") is not None else (2 if not inv_id_req else 0)),
-                inv_id=inv_id_req or None,
-                append_tokens=append_tokens,
-            )
+            if not _investigate_begin(target, inv_id_req):
+                self._send_json({
+                    "ok": False,
+                    "busy": True,
+                    "error": "Une recherche est déjà en cours (1 recherche max à la fois) — elle est affichée dans la page Investigation.",
+                    "running": investigate_status(),
+                }, status=409)
+                return
+            try:
+                res = perform_investigation(
+                    target=target,
+                    name=str(body.get("name", "")).strip(),
+                    run_searx=bool(body.get("run_searxng", True)),
+                    run_sf=bool(body.get("run_spiderfoot", not bool(inv_id_req and append_tokens))),
+                    auto_archive=bool(body.get("auto_archive", True)),
+                    auto_forensics=bool(body.get("auto_forensics", True)),
+                    preset=str(body.get("dork_preset", "general")),
+                    categories=str(body.get("categories", "general")),
+                    sf_usecase=str(body.get("sf_usecase", "passive")),
+                    autopivot_depth=int(body.get("autopivot_depth", 0) if body.get("autopivot_depth") is not None else (2 if not inv_id_req else 0)),
+                    inv_id=inv_id_req or None,
+                    append_tokens=append_tokens,
+                )
+            except Exception as exc:  # la recherche ne doit jamais laisser le verrou bloqué
+                res = {"ok": False, "error": f"Erreur interne pendant la recherche : {exc}"}
+                _investigate_end(ok=False, error=str(exc))
+                self._send_json(res, status=500)
+                return
+            _investigate_end(ok=bool(res.get("ok")), error=str(res.get("error", "")))
             self._send_json(res)
             return
 
