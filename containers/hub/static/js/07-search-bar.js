@@ -126,6 +126,9 @@ function fluxRefuseToken(id) {
   renderTokenChips();
   renderFluxFeed();
   scheduleFluxParse();
+  if (HubState.invId && typeof dispatchAsyncAction === 'function') {
+    dispatchAsyncAction('reject_term', {term: t.token, item_type: 'term'}, {targetBlock: 'bloc-2-triage'});
+  }
   toast(`« ${t.label} » déplacé dans l'Arbre Refusé (−${t.token}).`);
 }
 
@@ -137,22 +140,26 @@ function fluxUnrefuseToken(id) {
   renderTokenChips();
   renderFluxFeed();
   scheduleFluxParse();
+  if (HubState.invId && typeof dispatchAsyncAction === 'function') {
+    dispatchAsyncAction('unreject_term', {term: t.token, item_type: 'term'}, {targetBlock: 'bloc-2-triage'});
+  }
   toast(`« ${t.label} » réintégré dans l'Arbre Validé.`);
 }
 
 function fluxRefuseValue(token, kind, meta = null) {
   token = String(token || '').trim();
   if (!token) return;
+  const nk = normMatchKey(token);
   const normTier = _normTier(meta && meta.tier);
-  const existing = HubState.tokens.find(t => t.token.toLowerCase() === token.toLowerCase());
+  const existing = HubState.tokens.find(t => normMatchKey(t.token) === nk);
   if (existing) {
     existing.mode = 'exclude';
     if (meta && meta.sourceUrl && !existing.sourceUrl) existing.sourceUrl = meta.sourceUrl;
-    if (meta && meta.sourceHost && !existing.sourceHost) existing.sourceHost = meta.sourceHost;
+    if (meta && meta.sourceHost && !existing.sourceHost) existing.sourceHost = extractRootDomain(meta.sourceHost) || meta.sourceHost;
     if (meta && meta.citation && !existing.citation) existing.citation = meta.citation;
   } else {
     const srcUrl = (meta && meta.sourceUrl) || '';
-    const srcHost = (meta && meta.sourceHost) || (() => { try { return srcUrl ? new URL(srcUrl).hostname.replace(/^www\./, '') : ''; } catch { return ''; } })();
+    const srcHost = extractRootDomain((meta && meta.sourceHost) || srcUrl) || '';
     HubState.tokens.push({
       id: 'tk' + (++_fluxTokenSeq),
       label: (meta && meta.label) || token,
@@ -171,7 +178,10 @@ function fluxRefuseValue(token, kind, meta = null) {
   renderTokenChips();
   renderFluxFeed();
   scheduleFluxParse();
-  toast(`Information refusée : « ${token} » — ajoutée à l'Arbre Refusé.`);
+  if (HubState.invId && typeof dispatchAsyncAction === 'function') {
+    dispatchAsyncAction('reject_term', {term: token, item_type: 'term'}, {targetBlock: 'bloc-2-triage'});
+  }
+  toast(`Information refusée : « ${token} » — ajoutée définitivement à l'Arbre Refusé.`);
 }
 
 function fluxRemoveToken(id) {
@@ -212,13 +222,18 @@ async function fluxAutocomplete() {
   const last = raw.split(/\s+/).pop();
   try {
     const res = await api('/api/terms?q=' + encodeURIComponent(last));
-    const terms = res.terms || [];
+    const rejSet = new Set(HubState.tokens.filter(t => t.mode === 'exclude').map(t => normMatchKey(t.token)));
+    const terms = (res.terms || []).filter(t => !rejSet.has(normMatchKey(t.term)));
     if (!terms.length || inp.value.trim().split(/\s+/).pop() !== last) { box.style.display = 'none'; return; }
+    const infoByNorm = new Map((typeof _lastAggregatedInfos !== 'undefined' ? _lastAggregatedInfos : []).map(c => [normMatchKey(c.token), c]));
     box.style.display = 'block';
     _acIndex = -1;
-    box.innerHTML = terms.slice(0, 8).map(t =>
-      `<button type="button" class="ac-item" data-term="${esc(t.term)}" onclick="fluxPickSuggestion('${esc(t.term)}')"><span class="chip-kind">${esc(fluxKindLabel(fluxQualKind(t.kind || '')))}</span>${esc(t.label)} <span style="color:var(--muted); font-size:0.72rem; font-weight:500;">${esc((t.expansions || []).map(e => '→ ' + e).join(' '))}</span>${t.evidence ? ` <span style="color:var(--ok); font-size:0.72rem;">★${t.evidence}</span>` : ''}</button>`
-    ).join('');
+    box.innerHTML = terms.slice(0, 8).map(t => {
+      const info = infoByNorm.get(normMatchKey(t.term));
+      const lc = info && info.linkedCitations && info.linkedCitations[0];
+      const citeHint = lc ? `<div class="muted" style="font-size:0.7rem; margin-top:2px; font-style:italic;">🔗 ${esc(lc.host || 'source')} : « ${esc(String(lc.snippet || lc.title || '').slice(0, 90))} »</div>` : '';
+      return `<button type="button" class="ac-item" data-term="${esc(t.term)}" onclick="fluxPickSuggestion('${esc(t.term)}')"><span class="chip-kind">${esc(fluxKindLabel(fluxQualKind(t.kind || '')))}</span>${esc(t.label)} <span style="color:var(--muted); font-size:0.72rem; font-weight:500;">${esc((t.expansions || []).map(e => '→ ' + e).join(' '))}</span>${t.evidence ? ` <span style="color:var(--ok); font-size:0.72rem;">★${t.evidence}</span>` : ''}${citeHint}</button>`;
+    }).join('');
   } catch (e) {}
 }
 
@@ -244,15 +259,15 @@ async function fluxParsePreview() {
     const mm = modeMap[resv.mode] || ['b-info', resv.mode];
     const tt = p.tiered_tokens || {unique: [], rare: [], common: [], characteristics: []};
     const pills = [
-      ...(tt.unique || []).map(x => `<button type="button" class="hint-pill" style="color:#fbbf24;border-color:rgba(245,158,11,.5);" title="Unique — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','unique')">🔑 ${esc(x.value)}</button>`),
-      ...(tt.rare || []).map(x => `<button type="button" class="hint-pill" style="color:#c4b5fd;border-color:rgba(167,139,250,.5);" title="Rare — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','rare')">💎 ${esc(x.value)}</button>`),
+      ...(tt.unique || []).map(x => `<button type="button" class="hint-pill" title="Unique — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','unique')">🔑 ${esc(x.value)}</button>`),
+      ...(tt.rare || []).map(x => `<button type="button" class="hint-pill" title="Rare — cliquer pour ajouter" onclick="fluxAddToken('${esc(x.value)}','rare')">💎 ${esc(x.value)}</button>`),
       ...(tt.common || []).map(x => `<button type="button" class="hint-pill" title="Commun — cliquer pour ajouter (clic sur la pilule = exclure)" onclick="fluxAddToken('${esc(x.value)}','common')">🏷️ ${esc(x.value)}</button>`),
       ...(tt.characteristics || []).slice(0, 4).map(x => `<span class="hint-pill" style="border-style:dashed;cursor:default;">🧩 ${esc(x.value)}</span>`),
     ].join('');
     const conns = ((p.execution_plan || {}).connectors_to_run || []).join(', ');
     const expansions = p.term_expansions || [];
     const expPills = expansions.slice(0, 5).map(e =>
-      `<button type="button" class="hint-pill" style="color:#5eead4; border-color:rgba(45,212,191,0.5);" title="Expansion apprise par la boucle de termes — cliquer pour ajouter" onclick="fluxAddToken('${esc(e)}','rare')">➕ ${esc(e)}</button>`
+      `<button type="button" class="hint-pill" title="Expansion apprise par la boucle de termes — cliquer pour ajouter" onclick="fluxAddToken('${esc(e)}','rare')">➕ ${esc(e)}</button>`
     ).join('');
     box.style.display = 'flex';
     box.innerHTML = `<span class="badge ${mm[0]}">${mm[1]} · R_Q ${Math.round((resv.score || 0) * 100)}%</span>

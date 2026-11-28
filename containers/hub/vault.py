@@ -182,6 +182,11 @@ def _detect_value_kind(val):
     return vault_correlator.detect_value_kind(val)
 
 
+extract_root_domain = vault_correlator.extract_root_domain
+normalize_rejection_key = vault_correlator.normalize_rejection_key
+canonical_query_norm = vault_correlator.canonical_query_norm
+
+
 def classify_finding(title="", value="", url="", snippet="", sf_type="", source="searxng", target=""):
     """Classe automatiquement une découverte OSINT via la taxonomie multi-axes (compatible 6 catégories)."""
     res = taxonomy.classify_and_tag(
@@ -2303,6 +2308,9 @@ def enqueue_pivot(inv_id, entity_type, entity_raw, entity_norm="", source_findin
     norm = (entity_norm or str(entity_raw or "")).strip().lower()
     if not inv_id or not entity_type or not norm:
         return {"ok": False, "enqueued": False}
+    # Ne jamais remettre en file un terme ou domaine déjà refusé par l'utilisateur
+    if is_rejected_value(inv_id, entity_raw):
+        return {"ok": True, "enqueued": False, "rejected": True}
     now = _utc_now_iso()
     with _DB_LOCK:
         conn = _connect()
@@ -2519,11 +2527,9 @@ def set_finding_triage(inv_id, finding_id, triage_state, promote_pivots=True):
 
 
 def reject_findings_by_source_domain(inv_id, domain):
-    """Marque triage_state='rejected' en lot tous les findings untriaged partageant le même domaine hôte."""
+    """Marque triage_state='rejected' en lot tous les findings untriaged partageant le même domaine racine (eTLD+1)."""
     init_db()
-    dom = re.sub(r"^https?://", "", str(domain or "").strip().lower()).split("/")[0]
-    if dom.startswith("www."):
-        dom = dom[4:]
+    dom = extract_root_domain(domain)
     if not inv_id or not dom:
         return {"ok": False, "error": "inv_id et domain requis", "cascade_ids": []}
 
@@ -2533,16 +2539,20 @@ def reject_findings_by_source_domain(inv_id, domain):
     with _DB_LOCK:
         conn = _connect()
         try:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO rejected_items (inv_id, item_type, value_norm, value_raw, created_at)
+                VALUES (?, 'domain', ?, ?, ?)
+                """,
+                (inv_id, dom, dom, now),
+            )
             rows = conn.execute(
                 "SELECT id, url, tags FROM findings WHERE inv_id = ? AND COALESCE(triage_state, 'untriaged') = 'untriaged'",
                 (inv_id,),
             ).fetchall()
             for r in rows:
-                u = str(r["url"] or "").lower()
-                host = re.sub(r"^https?://", "", u).split("/")[0].split(":")[0]
-                if host.startswith("www."):
-                    host = host[4:]
-                if host == dom or host.endswith("." + dom):
+                host = extract_root_domain(r["url"] or "")
+                if host and host == dom:
                     fid = r["id"]
                     new_tags = _merge_tag(r["tags"] or "", add_tag="qual:human_rejected", remove_tag="qual:human_validated")
                     conn.execute(
@@ -2569,3 +2579,188 @@ def reject_findings_by_source_domain(inv_id, domain):
         "rejected_count": len(cascade_ids),
         "skipped_pivots": skipped_pivots,
     }
+
+
+# ==============================================================================
+# Déduplication des requêtes déjà exécutées & persistance stricte des refus
+# ==============================================================================
+def has_executed_query(inv_id, engine, query):
+    init_db()
+    qnorm = canonical_query_norm(query)
+    if not inv_id or not qnorm:
+        return False
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM executed_queries WHERE inv_id = ? AND engine = ? AND query_norm = ?",
+                (str(inv_id), str(engine or "searxng"), qnorm),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+
+def record_executed_query(inv_id, engine, query, result_count=0):
+    init_db()
+    qnorm = canonical_query_norm(query)
+    if not inv_id or not qnorm:
+        return False
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO executed_queries (inv_id, engine, query_norm, query_raw, result_count, executed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(inv_id, engine, query_norm) DO UPDATE SET
+                    result_count = MAX(executed_queries.result_count, excluded.result_count),
+                    executed_at = excluded.executed_at
+                """,
+                (str(inv_id), str(engine or "searxng"), qnorm, str(query)[:500], int(result_count or 0), now),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def filter_unexecuted_queries(inv_id, engine, queries):
+    """Filtre une liste de requêtes pour ne conserver que celles jamais émises pour (inv_id, engine)."""
+    init_db()
+    fresh = []
+    skipped = []
+    seen_batch = set()
+    for q in queries or []:
+        qnorm = canonical_query_norm(q)
+        if not qnorm:
+            continue
+        if qnorm in seen_batch or (inv_id and has_executed_query(inv_id, engine, qnorm)):
+            skipped.append(q)
+            continue
+        seen_batch.add(qnorm)
+        fresh.append(q)
+    return fresh, skipped
+
+
+def list_executed_queries(inv_id, engine="", limit=200):
+    init_db()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if engine:
+                rows = conn.execute(
+                    "SELECT * FROM executed_queries WHERE inv_id = ? AND engine = ? ORDER BY executed_at DESC LIMIT ?",
+                    (str(inv_id), str(engine), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM executed_queries WHERE inv_id = ? ORDER BY executed_at DESC LIMIT ?",
+                    (str(inv_id), int(limit)),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def add_rejected_item(inv_id, item_type, value_raw):
+    init_db()
+    itype = str(item_type or "term").strip().lower()
+    if itype == "domain":
+        norm = extract_root_domain(value_raw)
+    else:
+        norm = normalize_rejection_key(value_raw)
+    if not inv_id or not norm:
+        return {"ok": False, "error": "inv_id et valeur requis"}
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO rejected_items (inv_id, item_type, value_norm, value_raw, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(inv_id), itype, norm, str(value_raw)[:300], now),
+            )
+            # Annuler les pivots pending correspondant à cette valeur refusée
+            conn.execute(
+                """
+                UPDATE pivot_queue SET status = 'skipped', updated_at = ?
+                WHERE inv_id = ? AND status = 'pending' AND LOWER(entity_norm) = ?
+                """,
+                (now, str(inv_id), norm),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return {"ok": True, "inv_id": inv_id, "item_type": itype, "value_norm": norm, "value_raw": str(value_raw)}
+
+
+def remove_rejected_item(inv_id, item_type, value_raw):
+    init_db()
+    itype = str(item_type or "term").strip().lower()
+    norm = extract_root_domain(value_raw) if itype == "domain" else normalize_rejection_key(value_raw)
+    if not inv_id or not norm:
+        return {"ok": False}
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                "DELETE FROM rejected_items WHERE inv_id = ? AND item_type = ? AND value_norm = ?",
+                (str(inv_id), itype, norm),
+            )
+            conn.commit()
+            return {"ok": True, "deleted": cur.rowcount}
+        finally:
+            conn.close()
+
+
+def get_rejected_items(inv_id):
+    init_db()
+    if not inv_id:
+        return {"terms": [], "domains": [], "findings": []}
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT item_type, value_norm, value_raw, created_at FROM rejected_items WHERE inv_id = ? ORDER BY id DESC",
+                (str(inv_id),),
+            ).fetchall()
+            out = {"terms": [], "domains": [], "findings": []}
+            for r in rows:
+                d = dict(r)
+                if d["item_type"] == "domain":
+                    out["domains"].append(d)
+                elif d["item_type"] == "finding":
+                    out["findings"].append(d)
+                else:
+                    out["terms"].append(d)
+            return out
+        finally:
+            conn.close()
+
+
+def is_rejected_value(inv_id, value_raw):
+    init_db()
+    if not inv_id or not value_raw:
+        return False
+    norm = normalize_rejection_key(value_raw)
+    dom = extract_root_domain(value_raw) if "." in str(value_raw) else ""
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT 1 FROM rejected_items
+                WHERE inv_id = ? AND (
+                    (item_type = 'term' AND value_norm = ?)
+                    OR (? != '' AND item_type = 'domain' AND value_norm = ?)
+                ) LIMIT 1
+                """,
+                (str(inv_id), norm, dom, dom),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()

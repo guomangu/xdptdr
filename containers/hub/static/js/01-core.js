@@ -265,6 +265,8 @@ const HubState = {
   invTarget: '',
   tokens: [],            // [{id, label, token, tier, mode: 'required'|'context'|'exclude'}]
   appliedTokens: [],     // tokens déjà envoyés au backend pour le dossier courant
+  rejectedDomains: new Set(),  // domaines racines (eTLD+1) refusés
+  executedQueries: new Set(),  // requêtes déjà émises pour le dossier courant
   localFilterTags: [],   // filtrage instantané en mémoire (< 5 ms)
   autoCompleteOnTagClick: false,
   pendingNewCount: 0,
@@ -279,6 +281,53 @@ const HubState = {
   engines: {web: true, social: true, archives: true, deep: false, spiderfoot: false, darkweb: false},
   autopivotDepth: 2,
 };
+
+// Normalisation canonique anti-retour des refus (sans accents, minuscules, sans @ ni ponctuation)
+function normMatchKey(val) {
+  return String(val || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/[\s_\-]+/g, ' ')
+    .replace(/^[,.;:"'()\[\]{}]+|[,.;:"'()\[\]{}]+$/g, '');
+}
+
+// Extraction du domaine racine (eTLD+1) sans sous-domaines ni sous-sous-domaines
+const _MULTI_TLDS = new Set([
+  'co.uk','org.uk','ac.uk','gov.uk','me.uk','net.uk',
+  'gouv.fr','asso.fr','com.fr','nom.fr','tm.fr',
+  'com.au','net.au','org.au','edu.au','gov.au',
+  'co.jp','ne.jp','or.jp','ac.jp','go.jp',
+  'com.br','org.br','net.br','gov.br',
+  'co.nz','org.nz','net.nz','govt.nz',
+  'co.in','org.in','net.in','gov.in',
+  'com.mx','org.mx','gob.mx',
+  'com.cn','org.cn','net.cn','gov.cn',
+  'co.za','org.za','gov.za',
+  'com.es','org.es','gob.es',
+]);
+function extractRootDomain(urlOrHost) {
+  let raw = String(urlOrHost || '').trim().toLowerCase();
+  if (!raw) return '';
+  let host = raw;
+  if (raw.includes('://')) {
+    try { host = new URL(raw).hostname.toLowerCase(); } catch (e) { host = raw; }
+  } else {
+    host = raw.split(/[\/?#]/)[0];
+    if (host.includes('@')) host = host.split('@').pop();
+    if (host.includes(':') && !host.startsWith('[')) host = host.split(':')[0];
+  }
+  host = host.replace(/^\.+|\.+$/g, '');
+  if (!host) return '';
+  if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host) || host.includes(':')) return host;
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const last2 = parts.slice(-2).join('.');
+  if (_MULTI_TLDS.has(last2) && parts.length >= 3) return parts.slice(-3).join('.');
+  return last2;
+}
 let _fluxTokenSeq = 0;
 let _fluxParseTimer = null;
 let _lastScrollY = 0;

@@ -119,6 +119,72 @@ class TestAsyncActionsAndSSE(unittest.TestCase):
         pending = vault.list_pivot_queue("inv_tri", status="pending")
         self.assertEqual([p["entity_raw"] for p in pending], ["alice@trusted.example.org"])
 
+    def test_root_domain_dedup_queries_and_persistent_rejections(self):
+        # 1. Domaine racine eTLD+1 (ignore sous-domaines et sous-sous-domaines)
+        self.assertEqual(vault.extract_root_domain("https://fr.m.linkedin.com/in/alice"), "linkedin.com")
+        self.assertEqual(vault.extract_root_domain("blog.sub.example.co.uk"), "example.co.uk")
+        self.assertEqual(vault.extract_root_domain("192.168.1.42"), "192.168.1.42")
+
+        # 2. Rejet de domaine par sous-domaine rejette tous les sous-domaines du domaine racine
+        vault.store_findings("inv_dom", "Alice", [
+            {"source": "searxng", "title": "A", "value": "https://fr.linkedin.com/in/a", "url": "https://fr.linkedin.com/in/a", "snippet": "A"},
+            {"source": "searxng", "title": "B", "value": "https://m.uk.linkedin.com/in/b", "url": "https://m.uk.linkedin.com/in/b", "snippet": "B"},
+            {"source": "searxng", "title": "C", "value": "https://github.com/alice", "url": "https://github.com/alice", "snippet": "C"},
+        ])
+        r = vault.reject_findings_by_source_domain("inv_dom", "fr.linkedin.com")
+        self.assertEqual(r["domain"], "linkedin.com")
+        self.assertEqual(r["rejected_count"], 2)
+
+        # 3. Persistance des refus (normalisée) bloque tout retour dans pivot_queue
+        vault.add_rejected_item("inv_dom", "term", "Éléphant-Bleu")
+        self.assertTrue(vault.is_rejected_value("inv_dom", "elephant bleu"))
+        self.assertTrue(vault.is_rejected_value("inv_dom", "@Elephant_Bleu"))
+        enq = vault.enqueue_pivot("inv_dom", "type:keyword", "elephant bleu")
+        self.assertFalse(enq["enqueued"])
+        self.assertTrue(enq.get("rejected"))
+
+        # 4. Déduplication des requêtes déjà exécutées
+        fresh1, skip1 = vault.filter_unexecuted_queries("inv_dom", "searxng", ['"Alice" Colmar', '"Alice"  colmar'])
+        self.assertEqual(len(fresh1), 1)
+        self.assertEqual(len(skip1), 1)
+        vault.record_executed_query("inv_dom", "searxng", fresh1[0], result_count=3)
+        fresh2, skip2 = vault.filter_unexecuted_queries("inv_dom", "searxng", ['"Alice" Colmar', '"Alice" Lyon'])
+        self.assertEqual(fresh2, ['"Alice" Lyon'])
+        self.assertEqual(skip2, ['"Alice" Colmar'])
+
+    def test_darkweb_query_cleanup_and_fallback_when_ahmia_form_gated(self):
+        import darkweb
+        self.assertEqual(darkweb._clean_darkweb_query('"Alice Martin" -bruit -spam'), "Alice Martin")
+
+        # Simule un fallback SearXNG lorsque Ahmia Clearnet est indisponible ou renvoie le formulaire
+        old_opener = darkweb.urllib.request.build_opener
+        old_tor = darkweb.check_tor_socks
+        try:
+            class _FakeResp:
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+                def read(self, n=-1): return b'<html><form id="searchForm"></form></html>'
+            class _FakeOpener:
+                def open(self, req, timeout=10.0): return _FakeResp()
+            darkweb.urllib.request.build_opener = lambda *a, **kw: _FakeOpener()
+            darkweb.check_tor_socks = lambda *a, **kw: {"up": False, "host": "127.0.0.1", "port": 9050}
+
+            res = darkweb.search_ahmia_passive(
+                '"Alice Martin" -spam',
+                inv_id="inv_dw",
+                target="Alice Martin",
+                force_refresh=True,
+                fallback_searxng_fn=lambda q: {"ok": True, "results": [{"title": "Onion leak", "url": "https://example.org/onion-ref", "content": "mention"}]},
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["engine"], "searxng-darkweb-fallback")
+            self.assertEqual(len(res["results"]), 1)
+            self.assertEqual(res["findings_added"], 1)
+            self.assertIn("formulaire", res["warning"].lower())
+        finally:
+            darkweb.urllib.request.build_opener = old_opener
+            darkweb.check_tor_socks = old_tor
+
 
 if __name__ == "__main__":
     unittest.main()

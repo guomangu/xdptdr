@@ -167,6 +167,29 @@ CREATE TABLE IF NOT EXISTS pivot_queue (
     UNIQUE(inv_id, entity_type, entity_norm)
 );
 CREATE INDEX IF NOT EXISTS idx_pivot_queue_inv_status ON pivot_queue(inv_id, status, priority_score DESC);
+
+CREATE TABLE IF NOT EXISTS executed_queries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inv_id TEXT NOT NULL,
+    engine TEXT NOT NULL DEFAULT 'searxng',
+    query_norm TEXT NOT NULL,
+    query_raw TEXT NOT NULL,
+    result_count INTEGER DEFAULT 0,
+    executed_at TEXT NOT NULL,
+    UNIQUE(inv_id, engine, query_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_executed_queries_inv ON executed_queries(inv_id, engine);
+
+CREATE TABLE IF NOT EXISTS rejected_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inv_id TEXT NOT NULL,
+    item_type TEXT NOT NULL DEFAULT 'term',
+    value_norm TEXT NOT NULL,
+    value_raw TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(inv_id, item_type, value_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_rejected_items_inv ON rejected_items(inv_id, item_type);
 """
 
 MIGRATION_COLUMNS = (

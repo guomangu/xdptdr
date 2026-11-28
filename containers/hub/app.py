@@ -77,7 +77,8 @@ _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_ACTIONS = set()
 _SUPPORTED_ACTIONS = frozenset({
     "pivot_entity", "archive_url", "enrich_deep", "webcheck",
-    "socmint", "forensics", "triage_set", "triage_reject_source", "confirm_term",
+    "socmint", "forensics", "triage_set", "triage_reject_source",
+    "confirm_term", "reject_term", "unreject_term",
 })
 
 
@@ -91,8 +92,8 @@ def _canonical_action_target(action, payload):
         return f"{p.get('entity_type', '')}:{str(p.get('entity_raw') or p.get('token') or '').strip().lower()}"
     if action in ("archive_url", "webcheck", "forensics"):
         return str(p.get("url") or "").strip().lower()
-    if action == "confirm_term":
-        return str(p.get("term") or p.get("token") or "").strip().lower()
+    if action in ("confirm_term", "reject_term", "unreject_term"):
+        return str(p.get("term") or p.get("token") or p.get("value") or "").strip().lower()
     return str(p.get("query") or p.get("target") or p.get("value") or "").strip().lower()
 
 
@@ -147,7 +148,24 @@ def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight
             if isinstance(exp, str):
                 exp = [exp] if exp else []
             vault.learn_term(term, kind=kind, label=label, expansions=exp, source="user_action", inv_id=inv_id)
+            if inv_id and term:
+                vault.remove_rejected_item(inv_id, "term", term)
             sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"confirmed_term": term}, "client_seq": client_seq})
+
+        elif action == "reject_term":
+            term = str(p.get("term") or p.get("token") or p.get("value") or "").strip()
+            itype = str(p.get("item_type") or "term").strip()
+            result = vault.add_rejected_item(inv_id, itype, term)
+            if result.get("ok"):
+                sse_bus.publish(inv_id, "triage.updated", {
+                    "inv_id": inv_id, "finding_id": "", "triage_state": "rejected",
+                    "rejected_term": result.get("value_norm"), "item_type": itype, "client_seq": client_seq,
+                })
+
+        elif action == "unreject_term":
+            term = str(p.get("term") or p.get("token") or p.get("value") or "").strip()
+            itype = str(p.get("item_type") or "term").strip()
+            result = vault.remove_rejected_item(inv_id, itype, term)
 
         elif action == "pivot_entity":
             etype = str(p.get("entity_type") or p.get("kind") or "type:keyword").strip()
@@ -176,7 +194,11 @@ def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight
             def _run_sx(q):
                 if not inv_id:
                     return 0
+                fresh, _ = vault.filter_unexecuted_queries(inv_id, "searxng", [q])
+                if not fresh:
+                    return 0
                 sx = searxng_search(q, categories="general")
+                vault.record_executed_query(inv_id, "searxng", q, len(sx.get("results") or []))
                 rows = [
                     {
                         "source": "searxng",
@@ -191,11 +213,7 @@ def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight
                 if not rows:
                     return 0
                 st_res = vault.store_findings(inv_id, core or eraw, rows)
-                added_ids = st_res.get("inserted_ids") or []
-                if src_fid:
-                    for dst_id in added_ids:
-                        vault.add_extracted_from_relation(inv_id, src_fid, dst_id, evidence=f"pivot:{eraw}")
-                return int(st_res.get("inserted", len(added_ids)) or 0)
+                return int(st_res or 0)
 
             exec_res = pivot_playbooks.execute_pivot_playbook(plan, searxng_fn=_run_sx)
             if piv_id:
@@ -250,9 +268,26 @@ def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight
                     "chips": [], "extracted_count": 0, "client_seq": client_seq,
                 })
 
-        elif action in ("enrich_deep", "socmint", "forensics"):
-            # Exécution non-bloquante sur le pool dédié
-            result = {"ok": True, "action": action}
+        elif action == "enrich_deep":
+            q = str(p.get("query") or p.get("target") or "").strip()
+            if q:
+                spec = taxonomy.parse_target_spec(q)
+                run_deep_sources_async(spec, inv_id or "manual", [])
+                result = {"ok": True, "action": "enrich_deep", "query": q}
+
+        elif action == "socmint":
+            tgt = str(p.get("target") or p.get("query") or p.get("value") or "").strip()
+            mode = str(p.get("mode") or "auto").strip()
+            if tgt:
+                result = run_socmint_sync(tgt, mode=mode, inv_id=inv_id)
+                sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"socmint": tgt}, "client_seq": client_seq})
+
+        elif action == "forensics":
+            url = str(p.get("url") or "").strip()
+            tgt = str(p.get("target") or url).strip()
+            if url:
+                result = run_forensics_inspect(url, inv_id=inv_id, target=tgt)
+                sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"forensics": url}, "client_seq": client_seq})
 
         sse_bus.publish(inv_id, "action.ack", {
             "job_id": job_id, "action": action, "target_id": target_id,
@@ -641,8 +676,12 @@ def sanitize_person_queries(queries, target):
     return out
 
 
-def run_unified_searxng(target, preset="general", categories="general", engines=""):
-    queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target), preset=preset), target)
+def run_unified_searxng(target, preset="general", categories="general", engines="", inv_id=""):
+    raw_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target), preset=preset), target)
+    if inv_id:
+        queries, skipped_queries = vault.filter_unexecuted_queries(inv_id, "searxng", raw_queries)
+    else:
+        queries, skipped_queries = raw_queries, []
     seen_urls = set()
     merged = []
     errors = []
@@ -651,6 +690,8 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
         if not sr["ok"]:
             errors.append(f"{q}: {sr.get('error')}")
             continue
+        if inv_id:
+            vault.record_executed_query(inv_id, "searxng", q, len(sr.get("results") or []))
         for item in sr["results"]:
             u = item.get("url", "")
             if u and u in seen_urls:
@@ -660,8 +701,9 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
             merged.append(item)
     merged, dropped_names = taxonomy.filter_name_collisions(merged, taxonomy.parse_target_spec(target))
     return {
-        "ok": len(errors) < len(queries),
+        "ok": True if not queries else (len(errors) < len(queries)),
         "queries": queries,
+        "skipped_queries": skipped_queries,
         "count": len(merged),
         "results": merged,
         "entities": extract_entities(merged),
@@ -670,12 +712,11 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     }
 
 
-def run_delta_searxng(base_target, append_tokens, full_target, preset="general", categories="general"):
+def run_delta_searxng(base_target, append_tokens, full_target, preset="general", categories="general", inv_id=""):
     """
     Spec 06 (cahier UX §6.1) — Mode incrémental « Compléter la recherche » :
     ne génère que les requêtes booléennes impliquant les nouveaux `append_tokens`
-    combinés au noyau (`core_entity`), en s'appuyant sur le cache persistant
-    `external_call_cache` (via `searxng_search`) pour un zéro doublon réseau.
+    combinés au noyau (`core_entity`), et bloque toute ré-émission de requête déjà exécutée.
     """
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
     all_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(full_target), preset=preset), full_target)
@@ -688,6 +729,10 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
         core = spec["core_entity"] or base_target
         core_q = f'"{core}"' if " " in core else core
         delta_queries = [f"{core_q} {append_tokens[0]}"]
+    if inv_id:
+        delta_queries, skipped_queries = vault.filter_unexecuted_queries(inv_id, "searxng", delta_queries)
+    else:
+        skipped_queries = []
     seen_urls = set()
     merged = []
     errors = []
@@ -696,6 +741,8 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
         if not sr["ok"]:
             errors.append(f"{q}: {sr.get('error')}")
             continue
+        if inv_id:
+            vault.record_executed_query(inv_id, "searxng", q, len(sr.get("results") or []))
         for item in sr["results"]:
             u = item.get("url", "")
             if u and u in seen_urls:
@@ -705,8 +752,9 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
             merged.append(item)
     merged, dropped_names = taxonomy.filter_name_collisions(merged, taxonomy.parse_target_spec(full_target))
     return {
-        "ok": len(errors) < max(1, len(delta_queries)),
+        "ok": True if not delta_queries else (len(errors) < max(1, len(delta_queries))),
         "queries": delta_queries,
+        "skipped_queries": skipped_queries,
         "delta": True,
         "count": len(merged),
         "results": merged,
@@ -1810,6 +1858,8 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
                     if state.get("stop_requested"):
                         break
                     entity = cand["entity"]
+                    if vault.is_rejected_value(inv_id, entity):
+                        continue
                     ptype = cand["type"]
                     prob = cand["prob_score"]
                     parent_fid = cand["parent_finding_id"]
@@ -1822,19 +1872,19 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
                     to_store = []
                     core_ent = cand.get("core_entity") or inv_target or ""
                     core_q = f'"{core_ent}"' if " " in core_ent else core_ent
-                    # 1. Requêtes SearXNG centrées sur l'identité (JAMAIS un site tiers seul)
+                    # 1. Requêtes SearXNG centrées sur l'identité (JAMAIS un site tiers seul, anti-doublon par inv_id)
                     if ptype == "org_context" and core_ent:
-                        sr = run_unified_searxng(f'{core_q} "{entity}"', preset="general")
+                        sr = run_unified_searxng(f'{core_q} "{entity}"', preset="general", inv_id=inv_id)
                     elif ptype == "site_scoped" and core_ent:
-                        sr = run_unified_searxng(f'site:{entity} {core_q}', preset="general")
+                        sr = run_unified_searxng(f'site:{entity} {core_q}', preset="general", inv_id=inv_id)
                     elif ptype == "domain":
-                        sr = run_unified_searxng(entity, preset="all_dorks")
+                        sr = run_unified_searxng(entity, preset="all_dorks", inv_id=inv_id)
                     elif ptype == "email":
-                        sr = run_unified_searxng(entity, preset="leaks")
+                        sr = run_unified_searxng(entity, preset="leaks", inv_id=inv_id)
                     elif ptype == "username":
-                        sr = run_unified_searxng(entity, preset="social")
+                        sr = run_unified_searxng(entity, preset="social", inv_id=inv_id)
                     else:
-                        sr = run_unified_searxng(f'"{entity}"', preset="general")
+                        sr = run_unified_searxng(f'"{entity}"', preset="general", inv_id=inv_id)
 
                     if sr.get("ok") and sr.get("results"):
                         for r in sr["results"][:20]:
@@ -1970,9 +2020,9 @@ def perform_investigation(
 
     if run_searx:
         if incremental and append_tokens:
-            searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories)
+            searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
         else:
-            searx_res = run_unified_searxng(target, preset=preset, categories=categories)
+            searx_res = run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
     else:
         searx_res = None
     sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
@@ -2718,6 +2768,17 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "items": vault.get_extracted_entities(inv_id, finding_id=finding_id)})
             return
 
+        if parsed.path == "/api/vault/rejected":
+            inv_id = qs.get("inv_id", [""])[0]
+            self._send_json({"ok": True, **vault.get_rejected_items(inv_id)})
+            return
+
+        if parsed.path == "/api/vault/executed-queries":
+            inv_id = qs.get("inv_id", [""])[0]
+            engine = qs.get("engine", [""])[0]
+            self._send_json({"ok": True, "items": vault.list_executed_queries(inv_id, engine=engine)})
+            return
+
         if parsed.path == "/api/investigate/autopivot/status":
             inv_id = qs.get("inv_id", [""])[0]
             with _AUTOPIVOT_LOCK:
@@ -2982,8 +3043,15 @@ class HubHandler(BaseHTTPRequestHandler):
             if not query:
                 self._send_json({"ok": False, "error": "Paramètre 'query' ou 'onion_url' requis."}, status=400)
                 return
-            res = darkweb.search_ahmia_passive(query, inv_id=inv_id, target=target, force_refresh=force_refresh)
-            log_activity("darkweb", f"Recherche Dark Web passive (Ahmia) pour '{query}' : {len(res.get('results') or [])} résultat(s)")
+            res = darkweb.search_ahmia_passive(
+                query, inv_id=inv_id, target=target, force_refresh=force_refresh,
+                fallback_searxng_fn=lambda q_fb: searxng_search(q_fb, categories="general"),
+            )
+            log_activity(
+                "darkweb",
+                f"Recherche Dark Web ({res.get('engine', 'ahmia')}) pour '{query}' : {len(res.get('results') or [])} résultat(s)"
+                + (f" — {res['warning']}" if res.get("warning") else ""),
+            )
             self._send_json(res)
             return
 

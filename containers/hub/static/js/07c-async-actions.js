@@ -240,3 +240,90 @@ document.addEventListener('click', ev => {
 });
 
 window.addEventListener('beforeunload', disconnectSseStream);
+
+// ---- Synchronisation serveur des refus, requêtes exécutées & calcul des liens validés ----
+async function syncServerRejections(invId) {
+  if (!invId) return;
+  try {
+    const res = await api('/api/vault/rejected?inv_id=' + encodeURIComponent(invId));
+    if (!res || !res.ok) return;
+    if (!HubState.rejectedDomains) HubState.rejectedDomains = new Set();
+    (res.domains || []).forEach(d => {
+      const dom = extractRootDomain(d.value_norm || d.value_raw || '');
+      if (dom) HubState.rejectedDomains.add(dom);
+    });
+    const existingNorm = new Set(HubState.tokens.map(t => normMatchKey(t.token)));
+    (res.terms || []).forEach(item => {
+      const raw = String(item.value_raw || item.value_norm || '').trim();
+      const nk = normMatchKey(raw);
+      if (!nk) return;
+      const found = HubState.tokens.find(t => normMatchKey(t.token) === nk);
+      if (found) {
+        found.mode = 'exclude';
+      } else if (!existingNorm.has(nk)) {
+        HubState.tokens.push({
+          id: 'tk' + (++_fluxTokenSeq),
+          label: raw,
+          token: raw,
+          tier: 'common',
+          kind: fluxInferKind(raw),
+          mode: 'exclude',
+          sourceUrl: '',
+          sourceHost: '',
+          citation: 'Refusé précédemment (persisté serveur)',
+          origin: 'triaged',
+        });
+        existingNorm.add(nk);
+      }
+    });
+    savePersonalTree();
+  } catch (e) {}
+}
+
+async function syncExecutedQueries(invId) {
+  if (!invId) return;
+  try {
+    const res = await api('/api/vault/executed-queries?inv_id=' + encodeURIComponent(invId));
+    if (!res || !res.ok) return;
+    if (!HubState.executedQueries) HubState.executedQueries = new Set();
+    (res.items || []).forEach(it => {
+      if (it && it.query_norm) HubState.executedQueries.add(String(it.query_norm));
+    });
+  } catch (e) {}
+}
+
+function countValidatedLinksForFinding(lf) {
+  const valTokens = (HubState.tokens || []).filter(t => t.mode !== 'exclude');
+  if (!valTokens.length || !lf) return {count: 0, matchedTokens: []};
+  const chipNorms = new Set((lf.display_chips || []).map(c => normMatchKey(c.token || c.label || '')).filter(Boolean));
+  const hay = normMatchKey([
+    lf.title || '', lf.snippet || '', lf.value || '', lf.url || '',
+    (lf.matched_qualifiers || []).join(' '),
+  ].join(' '));
+  const matched = [];
+  const seen = new Set();
+  valTokens.forEach(t => {
+    const nk = normMatchKey(t.token || t.label || '');
+    if (!nk || nk.length < 2 || seen.has(nk)) return;
+    if (chipNorms.has(nk) || hay.includes(nk)) {
+      seen.add(nk);
+      matched.push(t.label || t.token);
+    }
+  });
+  return {count: matched.length, matchedTokens: matched};
+}
+
+function renderLinkedCitationsHtml(linkedCitations, maxItems) {
+  const list = (linkedCitations || []).slice(0, maxItems || 2);
+  if (!list.length) return '';
+  return `<div class="linked-citations">${list.map(lc => {
+    const tokensBadge = (lc.matchedTokens && lc.matchedTokens.length)
+      ? `<span class="lc-match">🔗 ${lc.matchedTokens.slice(0, 3).map(esc).join(' · ')}</span>`
+      : '';
+    const linkHtml = lc.url
+      ? `<a href="${esc(lc.url)}" target="_blank" rel="noreferrer" title="${esc(lc.title || lc.url)}">${esc(lc.host || 'source')} ↗</a>`
+      : `<span class="muted">${esc(lc.host || 'source')}</span>`;
+    const quoteText = String(lc.snippet || lc.title || '').slice(0, 180);
+    return `<div class="linked-citation-item"><div class="lc-hdr">${linkHtml} ${tokensBadge}</div>${quoteText ? `<div class="lc-quote">« ${esc(quoteText)} »</div>` : ''}</div>`;
+  }).join('')}</div>`;
+}

@@ -81,22 +81,23 @@
     padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
     border-left: 3px solid var(--border); transition: border-color 0.14s, transform 0.12s;
   }
-  .triage-card:hover { border-color: var(--accent); }
-  .triage-card.tier-unique { border-left-color: #f59e0b; }
-  .triage-card.tier-rare { border-left-color: #a78bfa; }
-  .triage-card.tier-characteristic { border-left-color: #2dd4bf; }
-  .triage-card.tier-common { border-left-color: #64748b; }
+  .triage-card:hover { border-color: var(--text); }
+  .triage-card.tier-unique,
+  .triage-card.tier-rare,
+  .triage-card.tier-characteristic,
+  .triage-card.tier-common { border-left-color: var(--border); }
   .triage-card-top {
     display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 0.72rem;
   }
   .tier-pill {
     display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
     font-size: 0.68rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em;
+    background: var(--deep); color: var(--muted); border: 1px solid var(--border);
   }
-  .tier-pill.tier-unique { background: rgba(245,158,11,0.18); color: #fbbf24; }
-  .tier-pill.tier-rare { background: rgba(167,139,250,0.18); color: #c4b5fd; }
-  .tier-pill.tier-characteristic { background: rgba(45,212,191,0.16); color: #5eead4; }
-  .tier-pill.tier-common { background: rgba(100,116,139,0.22); color: var(--muted); }
+  .tier-pill.tier-unique,
+  .tier-pill.tier-rare,
+  .tier-pill.tier-characteristic,
+  .tier-pill.tier-common { background: var(--deep); color: var(--muted); }
   .triage-val-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .triage-val { font-size: 0.92rem; font-weight: 700; color: var(--text); word-break: break-word; }
   .triage-src {
@@ -195,10 +196,10 @@
     border: 1px solid var(--border); border-radius: 10px; background: var(--deep);
     margin-bottom: 10px; overflow: hidden;
   }
-  .native-branch.tier-unique { border-left: 3px solid #f59e0b; }
-  .native-branch.tier-rare { border-left: 3px solid #a78bfa; }
-  .native-branch.tier-characteristic { border-left: 3px solid #2dd4bf; }
-  .native-branch.tier-common { border-left: 3px solid #64748b; }
+  .native-branch.tier-unique,
+  .native-branch.tier-rare,
+  .native-branch.tier-characteristic,
+  .native-branch.tier-common { border-left: 3px solid var(--border); }
   .native-branch > summary {
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
     padding: 9px 12px; cursor: pointer; list-style: none; user-select: none;
@@ -234,3 +235,18 @@
   .src-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; align-items: center; }
   .load-more-bar { text-align: center; padding: 10px 0 4px; }
 
+
+/* Citations des liens existants sur les propositions de triage & Arbre Natif */
+.linked-citations { display: flex; flex-direction: column; gap: 4px; margin: 4px 0; }
+.linked-citation-item {
+  padding: 4px 7px; border-left: 2px solid var(--border); background: var(--deep);
+  border-radius: 0 6px 6px 0; font-size: 0.74rem; line-height: 1.35;
+}
+.linked-citation-item .lc-hdr { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 2px; }
+.linked-citation-item .lc-hdr a { color: var(--accent); font-weight: 700; text-decoration: none; }
+.linked-citation-item .lc-hdr a:hover { text-decoration: underline; }
+.linked-citation-item .lc-match {
+  font-size: 0.68rem; font-weight: 700; color: var(--ok);
+  background: rgba(0,186,124,0.12); padding: 1px 6px; border-radius: 999px;
+}
+.linked-citation-item .lc-quote { color: var(--muted); font-style: italic; word-break: break-word; }

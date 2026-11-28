@@ -5,6 +5,84 @@ Corrélateur graphe, pivots cryptographiques (SSH/PGP/UID/dHash) et alertes crit
 """
 
 import re
+import unicodedata
+import urllib.parse
+
+
+# Suffixes publics à 2 niveaux courants pour extraire le domaine racine (eTLD+1)
+_MULTI_PART_TLDS = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
+    "gouv.fr", "asso.fr", "com.fr", "nom.fr", "tm.fr",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "com.br", "org.br", "net.br", "gov.br",
+    "co.nz", "org.nz", "net.nz", "govt.nz",
+    "co.in", "org.in", "net.in", "gov.in",
+    "com.mx", "org.mx", "gob.mx",
+    "com.cn", "org.cn", "net.cn", "gov.cn",
+    "co.za", "org.za", "gov.za",
+    "com.es", "org.es", "gob.es",
+    "co.kr", "or.kr", "go.kr",
+    "com.tr", "org.tr", "gov.tr",
+    "com.tw", "org.tw", "gov.tw",
+    "com.ar", "org.ar", "gob.ar",
+    "com.sg", "org.sg", "gov.sg",
+    "com.hk", "org.hk", "gov.hk",
+    "co.il", "org.il", "gov.il",
+})
+
+
+def extract_root_domain(url_or_host: str) -> str:
+    """
+    Extrait le domaine racine (eTLD+1) sans sous-domaines ni sous-sous-domaines.
+    Ex: 'https://fr.m.linkedin.com/in/alice' -> 'linkedin.com'
+        'blog.sub.example.co.uk' -> 'example.co.uk'
+        '192.168.1.1' -> '192.168.1.1'
+    """
+    raw = str(url_or_host or "").strip().lower()
+    if not raw:
+        return ""
+    host = raw
+    if "://" in raw:
+        try:
+            host = urllib.parse.urlparse(raw).hostname or ""
+        except Exception:
+            host = raw
+    else:
+        host = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if "@" in host:
+            host = host.rsplit("@", 1)[-1]
+        if ":" in host and not host.startswith("["):
+            host = host.split(":", 1)[0]
+    host = host.strip(".")
+    if not host:
+        return ""
+    # IPv4 ou IPv6 -> retourner tel quel
+    if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", host) or ":" in host:
+        return host
+    labels = [p for p in host.split(".") if p]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    last2 = f"{labels[-2]}.{labels[-1]}"
+    if last2 in _MULTI_PART_TLDS and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return last2
+
+
+def normalize_rejection_key(val: str) -> str:
+    """Normalisation canonique anti-retour (sans accents, minuscules, sans @ ni espaces multiples)."""
+    s = unicodedata.normalize("NFKD", str(val or ""))
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.lower().strip().lstrip("@")
+    s = re.sub(r"[\s_\-]+", " ", s)
+    return s.strip(" ,.;:\"'()[]{}")
+
+
+def canonical_query_norm(query: str) -> str:
+    """Normalise une requête de recherche pour empêcher toute ré-émission de doublon."""
+    s = unicodedata.normalize("NFKC", str(query or "")).strip().lower()
+    s = re.sub(r"\s+", " ", s)
+    return s
 
 
 def detect_value_kind(val: str) -> str:

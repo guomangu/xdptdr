@@ -65,11 +65,13 @@
   .chip-token:hover { border-color: var(--accent); }
   .chip-token .mode-ic { font-size: 0.72rem; opacity: 0.9; }
   .chip-token .tok-x { opacity: 0.55; font-weight: 700; }
-  .chip-token.tier-unique { border-color: rgba(245,158,11,0.55); background: rgba(245,158,11,0.14); }
-  .chip-token.tier-rare { border-color: rgba(167,139,250,0.55); background: rgba(167,139,250,0.13); }
-  .chip-token.tier-common { border-color: rgba(100,116,139,0.6); background: rgba(100,116,139,0.16); }
-  .chip-token.tier-characteristic, .chip-token.tier-era { border-color: rgba(45,212,191,0.5); background: rgba(45,212,191,0.10); }
-  .chip-token.mode-exclude { border-color: rgba(244,33,46,0.6); background: rgba(244,33,46,0.12); text-decoration: line-through; }
+  .chip-token.tier-unique,
+  .chip-token.tier-rare,
+  .chip-token.tier-common,
+  .chip-token.tier-characteristic,
+  .chip-token.tier-era { border-color: var(--border); background: var(--deep); color: var(--text); }
+  .chip-token.mode-required { border-color: rgba(0,186,124,0.55); background: rgba(0,186,124,0.12); color: var(--ok); }
+  .chip-token.mode-exclude { border-color: rgba(244,33,46,0.6); background: rgba(244,33,46,0.12); color: var(--err); text-decoration: line-through; }
   .chip-token.pulse { animation: chipPulse 0.9s ease infinite; }
   @keyframes chipPulse { 0%,100% { box-shadow: 0 0 0 0 rgba(29,155,240,0.0);} 50% { box-shadow: 0 0 0 5px rgba(29,155,240,0.25);} }
   #flux-input {
@@ -118,26 +120,29 @@
   .src-main { flex: 1; min-width: 0; }
   .src-title-row { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
   .src-title { font-weight: 700; font-size: 15px; color: var(--text); word-break: break-word; }
-  .src-title a { color: var(--text); }
+  .src-title a { color: var(--accent); }
   .src-title a:hover { text-decoration: underline; }
   .src-sub { font-size: 0.78rem; color: var(--muted); word-break: break-all; }
-  .src-sub a { color: var(--muted); }
+  .src-sub a { color: var(--accent); }
+  .src-card.is-validated { border-left: 3px solid var(--ok); }
+  .src-card.is-rejected { border-left: 3px solid var(--err); opacity: 0.65; }
   .conf-badge { margin-left: auto; font-weight: 700; font-size: 0.78rem; padding: 2px 9px; border-radius: 999px; font-variant-numeric: tabular-nums; flex-shrink: 0; }
   .conf-high { background: rgba(0,186,124,0.16); color: var(--ok); }
-  .conf-mid { background: rgba(255,173,31,0.16); color: var(--warn); }
-  .conf-low { background: rgba(113,118,123,0.2); color: var(--muted); }
+  .conf-mid { background: rgba(113,118,123,0.18); color: var(--text); }
+  .conf-low { background: rgba(113,118,123,0.16); color: var(--muted); }
   .src-snippet { font-size: 14px; line-height: 1.45; margin-top: 4px; color: var(--text); overflow-wrap: anywhere; }
   .micro-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
   .micro-tag {
-    border: 1px solid var(--border); background: var(--deep); color: var(--muted);
+    border: 1px solid var(--border); background: var(--deep); color: var(--text);
     border-radius: 6px; padding: 2px 8px; font-size: 12px; font-weight: 600; cursor: pointer;
     font-variant-numeric: tabular-nums; transition: 0.12s;
   }
-  .micro-tag:hover { border-color: var(--accent); color: var(--accent); }
-  .micro-tag.tier-unique { color: #fbbf24; border-color: rgba(245,158,11,0.4); }
-  .micro-tag.tier-rare { color: #c4b5fd; border-color: rgba(167,139,250,0.4); }
-  .micro-tag.tier-common { color: var(--text); }
-  .micro-tag.tier-characteristic, .micro-tag.tier-era { color: #5eead4; border-color: rgba(45,212,191,0.35); }
+  .micro-tag:hover { border-color: var(--text); color: var(--text); }
+  .micro-tag.tier-unique,
+  .micro-tag.tier-rare,
+  .micro-tag.tier-common,
+  .micro-tag.tier-characteristic,
+  .micro-tag.tier-era { color: var(--text); border-color: var(--border); }
   .delta-badge { display: inline-block; margin-top: 6px; font-size: 0.72rem; font-weight: 700; color: var(--accent); background: rgba(29,155,240,0.12); border-radius: 6px; padding: 2px 8px; }
   .corr-badge { display: inline-block; margin-top: 6px; font-size: 0.72rem; font-weight: 700; color: var(--ok); background: rgba(0,186,124,0.12); border-radius: 6px; padding: 2px 8px; }
   .hyp-card { border-style: dashed !important; }

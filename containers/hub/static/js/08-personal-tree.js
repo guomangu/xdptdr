@@ -74,12 +74,16 @@ function _walkLeaves(node) {
 function _aggregateChips(items) {
   const map = new Map();
   const evid = {};
-  Object.values(HubState.termGroups || {}).forEach(arr => (arr || []).forEach(t => { evid[String(t.term || '').toLowerCase()] = t.evidence || 0; }));
+  const rejDomains = HubState.rejectedDomains || new Set();
+  Object.values(HubState.termGroups || {}).forEach(arr => (arr || []).forEach(t => { evid[normMatchKey(t.term)] = t.evidence || 0; }));
   (items || []).forEach(lf => {
-    const host = (() => { try { return lf.url ? new URL(lf.url).hostname.replace(/^www\./, '') : ''; } catch { return ''; } })();
+    if (lf.triage_state === 'rejected') return;
+    const host = extractRootDomain(lf.url || '');
+    if (host && rejDomains.has(host)) return;
     const lfConf = lf.confidence ?? lf.anchor_score ?? 0.5;
+    const vlinks = typeof countValidatedLinksForFinding === 'function' ? countValidatedLinksForFinding(lf) : {count: 0, matchedTokens: []};
     (lf.display_chips || []).forEach(c => {
-      const key = String(c.token || c.label || '').toLowerCase();
+      const key = normMatchKey(c.token || c.label || '');
       if (!key) return;
       const tier = _normTier(c.tier);
       const cur = map.get(key) || {
@@ -94,10 +98,15 @@ function _aggregateChips(items) {
         sources: [],
         bestSource: null,
         citation: '',
+        _valLinksSet: new Set(),
+        validatedLinksCount: 0,
+        linkedCitations: [],
       };
       cur.count++;
       if ((_TIER_RANK[tier] || 0) > (_TIER_RANK[cur.tier] || 0)) cur.tier = tier;
       if (c.kind && c.kind !== 'keyword') cur.kind = c.kind;
+      (vlinks.matchedTokens || []).forEach(mt => cur._valLinksSet.add(mt));
+      cur.validatedLinksCount = cur._valLinksSet.size;
       const s = {
         url: lf.url || '',
         title: lf.title || '',
@@ -106,19 +115,33 @@ function _aggregateChips(items) {
         snippet: lf.snippet || lf.title || '',
         findingId: lf.id || '',
         confidence: lfConf,
+        matchedTokens: vlinks.matchedTokens || [],
       };
-      if (!cur.bestSource || lfConf > cur.maxConf) {
+      if (!cur.bestSource || s.matchedTokens.length > (cur.bestSource.matchedTokens || []).length || (s.matchedTokens.length === (cur.bestSource.matchedTokens || []).length && lfConf > cur.maxConf)) {
         cur.maxConf = lfConf;
         cur.bestSource = s;
         cur.citation = lf.snippet || lf.title || '';
       }
-      if (cur.sources.length < 4 && (lf.url || lf.source)) {
-        if (!cur.sources.some(x => x.url === s.url && x.host === s.host)) cur.sources.push(s);
+      if (cur.sources.length < 6 && (lf.url || lf.source)) {
+        if (!cur.sources.some(x => x.host === s.host && x.url === s.url)) cur.sources.push(s);
+      }
+      if (cur.linkedCitations.length < 3 && (s.snippet || s.title) && !cur.linkedCitations.some(x => x.host === s.host && x.url === s.url)) {
+        cur.linkedCitations.push({host: s.host, url: s.url, title: s.title, snippet: s.snippet, matchedTokens: s.matchedTokens});
       }
       map.set(key, cur);
     });
   });
-  return Array.from(map.values());
+  return Array.from(map.values()).map(cur => {
+    cur.matchedValidatedTokens = Array.from(cur._valLinksSet || []);
+    delete cur._valLinksSet;
+    cur.linkedCitations.sort((a, b) => (b.matchedTokens.length - a.matchedTokens.length));
+    return cur;
+  });
+}
+function _compareInfosByPriority(a, b, total) {
+  return (b.validatedLinksCount - a.validatedLinksCount)
+    || ((b.sources || []).length - (a.sources || []).length)
+    || (_rarityScore(b, total) - _rarityScore(a, total));
 }
 // Rareté : tier élevé + faible fréquence + preuves ★ = terme discriminant (intéressant) ; fréquent/commun = moins intéressant
 function _rarityScore(c, total) {
@@ -220,14 +243,16 @@ function triageResetSkipped() {
 }
 
 function triageRejectDomain(host) {
-  host = String(host || '').toLowerCase().trim();
+  host = extractRootDomain(host);
   if (!host) return;
-  const decided = new Set(HubState.tokens.map(t => t.token.toLowerCase()));
+  if (!HubState.rejectedDomains) HubState.rejectedDomains = new Set();
+  HubState.rejectedDomains.add(host);
+  const decided = new Set(HubState.tokens.map(t => normMatchKey(t.token)));
   let n = 0;
   (_lastAggregatedInfos || []).forEach(c => {
-    const key = String(c.token || '').toLowerCase();
+    const key = normMatchKey(c.token);
     if (!key || decided.has(key)) return;
-    const hosts = (c.sources || []).map(s => String(s.host || '').toLowerCase()).filter(Boolean);
+    const hosts = (c.sources || []).map(s => extractRootDomain(s.host || s.url || '')).filter(Boolean);
     if (hosts.length && hosts.every(h => h === host)) {
       const bs = c.bestSource || {};
       HubState.tokens.push({
@@ -238,22 +263,20 @@ function triageRejectDomain(host) {
         kind: c.kind || fluxInferKind(c.token),
         mode: 'exclude',
         sourceUrl: bs.url || '',
-        sourceHost: bs.host || host,
-        citation: `Rejeté en lot (source ${host})`,
+        sourceHost: host,
+        citation: `Rejeté en lot (domaine racine ${host})`,
         origin: 'triaged',
       });
       decided.add(key);
       n++;
     }
   });
-  if (n > 0) {
-    savePersonalTree();
-    renderPersonalTree();
-    renderFluxFeed();
-    toast(`${n} faux positif(s) exclusifs de « ${host} » déplacés dans l'Arbre Refusé.`);
-  } else {
-    toast(`Aucun autre élément exclusif à « ${host} » à rejeter.`);
-  }
+  savePersonalTree();
+  renderPersonalTree();
+  renderFluxFeed();
+  toast(n > 0
+    ? `Domaine « ${host} » refusé : ${n} élément(s) déplacé(s) dans l'Arbre Refusé.`
+    : `Domaine racine « ${host} » ajouté à la liste des sources refusées.`);
   if (HubState.invId && typeof dispatchAsyncAction === 'function') {
     dispatchAsyncAction('triage_reject_source', {domain: host}, {targetBlock: 'bloc-2-triage'});
   }
@@ -332,17 +355,17 @@ function renderPersonalTree() {
 
   const totalFindings = Math.max(1, (HubState.feed || []).length);
   _lastAggregatedInfos = _aggregateChips(HubState.feed || [])
-    .sort((a, b) => _rarityScore(b, totalFindings) - _rarityScore(a, totalFindings));
-  const infoMap = new Map(_lastAggregatedInfos.map(c => [String(c.token).toLowerCase(), c]));
+    .sort((a, b) => _compareInfosByPriority(a, b, totalFindings));
+  const infoMap = new Map(_lastAggregatedInfos.map(c => [normMatchKey(c.token), c]));
 
-  const decidedSet = new Set(HubState.tokens.map(t => t.token.toLowerCase()));
+  const decidedSet = new Set(HubState.tokens.map(t => normMatchKey(t.token)));
   const skippedSet = HubState.skippedTokens || new Set();
   const pendingAll = _lastAggregatedInfos.filter(c => {
-    const k = String(c.token).toLowerCase();
-    return !decidedSet.has(k) && !skippedSet.has(k);
+    const k = normMatchKey(c.token);
+    return k && !decidedSet.has(k) && !skippedSet.has(k) && !skippedSet.has(String(c.token || '').toLowerCase());
   });
 
-  // 1) File de triage rapide : 1er résultat non validé de CHAQUE niveau de rareté
+  // 1) File de triage rapide : 1er résultat non validé (priorisé par liens validés) de CHAQUE niveau de rareté
   if (_lastAggregatedInfos.length > 0) {
     const cardsHtml = _RARITY_TIERS.map(tierObj => {
       const queue = pendingAll.filter(c => _normTier(c.tier) === tierObj.key);
@@ -355,25 +378,25 @@ function renderPersonalTree() {
       const first = queue[0];
       const rk = regData(first);
       const bs = first.bestSource || {};
-      const quote = first.citation || bs.snippet || bs.title || 'Extrait non disponible';
+      const citesHtml = typeof renderLinkedCitationsHtml === 'function'
+        ? renderLinkedCitationsHtml(first.linkedCitations, 2)
+        : `<div class="triage-quote">« ${esc(first.citation || bs.snippet || bs.title || '')} »</div>`;
       return `<div class="triage-card tier-${tierObj.key}">
         <div class="triage-card-top">
           <span class="tier-pill tier-${tierObj.key}">${tierObj.label}</span>
-          <span class="muted">1 / ${queue.length} à trier · ×${first.count} src</span>
+          ${first.validatedLinksCount > 0 ? `<span class="badge b-ok" title="Nombre de liens avec vos informations validées">🔗 ${first.validatedLinksCount} lien(s)</span>` : ''}
+          <span class="muted">1 / ${queue.length} · ×${first.count} src</span>
         </div>
         <div class="triage-val-row">
           <span class="chip-kind" data-action="set-kind" data-token="${esc(first.token)}" data-tier="${tierObj.key}" data-kind="${esc(first.kind || '')}" title="Changer le type">${esc(fluxKindLabel(first.kind))}</span>
           <span class="triage-val">${esc(first.label)}</span>
         </div>
-        ${bs.url
-          ? `<div class="triage-src"><a href="${esc(bs.url)}" target="_blank" rel="noreferrer" title="${esc(bs.title || bs.url)}">${esc(bs.host || bs.url)} ↗</a></div>`
-          : (bs.source ? `<div class="triage-src muted">Source : ${esc(bs.source)}</div>` : '')}
-        <div class="triage-quote" title="${esc(quote)}">« ${esc(quote)} »</div>
+        ${citesHtml}
         <div class="triage-actions">
           <button type="button" class="btn-ok" onclick="triageValidate('${rk}')">✓ Valider</button>
           <button type="button" class="btn-rej" onclick="triageReject('${rk}')">✕ Refuser</button>
           <button type="button" class="btn-ghost" onclick="triageSkip('${esc(first.token)}')" title="Passer au suivant sans décider">» Passer</button>
-          ${bs.host ? `<button type="button" class="btn-ghost" onclick="triageRejectDomain('${esc(bs.host)}')" title="Refuser tous les éléments non triés provenant uniquement de ${esc(bs.host)}">✕ Source</button>` : ''}
+          ${bs.host ? `<button type="button" class="btn-ghost" onclick="triageRejectDomain('${esc(bs.host)}')" title="Refuser tout le domaine racine ${esc(bs.host)}">✕ ${esc(bs.host)}</button>` : ''}
         </div>
       </div>`;
     }).join('');

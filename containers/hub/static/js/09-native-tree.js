@@ -157,11 +157,12 @@ async function fluxPivotInfo(token, kind) {
 }
 
 
-// ---- Regroupement par SOURCE : une carte par source (ex. Facebook) avec tous ses résultats ----
+// ---- Regroupement par SOURCE (domaine racine eTLD+1, jamais sous-domaine) ----
 function _sourceKey(lf) {
-  try { const h = new URL(lf.url).hostname.replace(/^www\./, ''); if (h) return h; } catch (e) {}
+  const rd = extractRootDomain(lf.url || '');
+  if (rd) return rd;
   const m = String(Array.isArray(lf.tags) ? lf.tags.join(' ') : (lf.tags || '')).match(/domain:([a-z0-9._-]+)/i);
-  if (m) return m[1];
+  if (m) return extractRootDomain(m[1]) || m[1];
   return String(lf.source || 'hub').toLowerCase();
 }
 function _sourceIcon(key) {
@@ -183,10 +184,11 @@ function _groupBySource(items) {
     if (!groups.has(k)) groups.set(k, []);
     groups.get(k).push(lf);
   });
+  const _vl = lf => (typeof countValidatedLinksForFinding === 'function' ? countValidatedLinksForFinding(lf).count : 0);
   return Array.from(groups.entries()).map(([key, its]) => {
-    const best = its.slice().sort((a, b) => ((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0)))[0];
-    return {key, items: its, best};
-  }).sort((a, b) => ((b.best.validated_count || 0) - (a.best.validated_count || 0)) || ((b.best.confidence || 0) - (a.best.confidence || 0)) || (b.items.length - a.items.length));
+    const sorted = its.slice().sort((a, b) => (_vl(b) - _vl(a)) || ((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0)));
+    return {key, items: sorted, best: sorted[0], maxLinks: _vl(sorted[0])};
+  }).sort((a, b) => (b.maxLinks - a.maxLinks) || ((b.best.validated_count || 0) - (a.best.validated_count || 0)) || ((b.best.confidence || 0) - (a.best.confidence || 0)) || (b.items.length - a.items.length));
 }
 function renderSourceCard(key, items, open) {
   const icon = _sourceIcon(key);

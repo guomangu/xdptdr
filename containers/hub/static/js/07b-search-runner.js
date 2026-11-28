@@ -45,6 +45,13 @@ async function fluxComplete() {
   const newTokens = HubState.tokens
     .filter(t => t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0)
     .map(t => t.token);
+  const engSig = Object.keys(HubState.engines || {}).filter(k => HubState.engines[k]).sort().join(',');
+  const qSig = `${HubState.invId || ''}|${normMatchKey(target)}|${engSig}`;
+  if (HubState.invId && !newTokens.length && HubState.executedQueries && HubState.executedQueries.has(qSig)) {
+    toast('Cette requête a déjà été exécutée pour ce dossier (filtrée pour éviter les doublons).');
+    pushCmdLog(`[SKIP] requête déjà exécutée : "${target}"`);
+    return;
+  }
   HubState.searchRunning = {target, startedAt: Date.now(), invId: HubState.invId || ''};
   renderSearchStatus();
   pushCmdLog(`investigate --target "${target}" --inv ${HubState.invId || 'nouveau'} --append ${newTokens.join(' + ') || '-'}`);
@@ -95,12 +102,32 @@ async function fluxComplete() {
       toast('Recherche lancée — dossier ' + (HubState.invId || ''));
       pushCmdLog(`investigate-done -> dossier ${HubState.invId}`);
     }
-    if (res.searxng) pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)`);
+    if (res.searxng) {
+      const sk = (res.searxng.skipped_queries || []).length;
+      pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)${sk ? ` (${sk} requête(s) déjà effectuée(s) ignorée(s))` : ''}`);
+    }
+    if (HubState.executedQueries) {
+      const doneSig = `${HubState.invId || ''}|${normMatchKey(target)}|${engSig}`;
+      HubState.executedQueries.add(doneSig);
+    }
     if (HubState.engines.deep && HubState.invId) {
-      api('/api/deep/enrich', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'all', query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
+      api('/api/deep/enrich', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'all', query: target, inv_id: HubState.invId, target})})
+        .then(r => {
+          pushCmdLog(`deep-web -> ${r && r.ok ? (r.message || 'lancé') : (r && r.error || 'erreur')}`);
+          fluxWatchTick(true);
+        })
+        .catch(e => pushCmdLog(`[WARN] deep-web : ${e && e.message ? e.message : e}`));
     }
     if (HubState.engines.darkweb && HubState.invId) {
-      api('/api/darkweb/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
+      api('/api/darkweb/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: target, inv_id: HubState.invId, target})})
+        .then(r => {
+          const n = (r && r.results && r.results.length) || 0;
+          pushCmdLog(`darkweb (${(r && r.engine) || 'ahmia'}) -> ${n} résultat(s)${r && r.warning ? ' · ' + r.warning : ''}`);
+          if (r && !r.ok && r.error) toast('🕶️ Dark Web : ' + r.error);
+          else if (n > 0) loadFluxFeed();
+          fluxWatchTick(true);
+        })
+        .catch(e => pushCmdLog(`[WARN] darkweb : ${e && e.message ? e.message : e}`));
     }
     await loadFluxFeed();
     const sf = res.spiderfoot || {};
@@ -196,12 +223,16 @@ async function fluxLoadInv(invId, opts) {
     _activeInv = {id: inv.id, target: inv.target || ''};
     HubState.tokens = [];
     HubState.skippedTokens = new Set();
+    HubState.rejectedDomains = new Set();
+    HubState.executedQueries = new Set();
     HubState.appliedTokens = [];
     HubState.localFilterTags = [];
     HubState.confBefore = {};
     HubState.pendingNewCount = 0;
     const restored = loadPersonalTree(inv.id);
     if (!restored) await seedPersonalTreeFromTarget(HubState.invTarget);
+    if (typeof syncServerRejections === 'function') await syncServerRejections(inv.id);
+    if (typeof syncExecutedQueries === 'function') syncExecutedQueries(inv.id);
     const inp = document.getElementById('flux-input');
     if (inp) inp.value = '';
     const nfq = document.getElementById('native-filter-q');

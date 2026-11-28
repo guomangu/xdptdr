@@ -57,27 +57,27 @@ function nativeLoadMoreSources() {
 }
 
 function _renderNativeInfoRow(c, valSet, rejSet) {
-  const key = String(c.token || '').toLowerCase();
+  const key = normMatchKey(c.token);
   const isVal = valSet.has(key);
   const isRej = rejSet.has(key);
   const tier = _normTier(c.tier);
   const rk = regData(c);
   const bs = c.bestSource || {};
-  const quote = c.citation || bs.snippet || bs.title || '';
+  const citesHtml = typeof renderLinkedCitationsHtml === 'function'
+    ? renderLinkedCitationsHtml(c.linkedCitations, 2)
+    : (c.citation ? `<div class="pt-card-quote">« ${esc(c.citation)} »</div>` : '');
   return `<div class="native-info-row${isVal ? ' is-val' : (isRej ? ' is-rej' : '')}">
     <div class="native-info-main">
       <div class="row" style="gap:6px; align-items:center;">
         <span class="chip-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${tier}" data-kind="${esc(c.kind || '')}" title="Changer le type">${esc(fluxKindLabel(c.kind))}</span>
         <strong style="font-size:0.88rem; word-break:break-word;">${esc(c.label)}</strong>
+        ${c.validatedLinksCount > 0 ? `<span class="badge b-ok" style="font-size:0.68rem;" title="Liens existants avec vos informations validées">🔗 ${c.validatedLinksCount} lien(s)</span>` : ''}
         <span class="badge b-info" style="font-size:0.68rem;">×${c.count} src</span>
         ${c.evidence ? `<span class="badge b-ok" style="font-size:0.68rem;">★${c.evidence}</span>` : ''}
         ${isVal ? `<span class="badge b-ok" style="font-size:0.68rem;">✓ Validé</span>` : ''}
         ${isRej ? `<span class="badge b-err" style="font-size:0.68rem;">✕ Refusé</span>` : ''}
       </div>
-      ${bs.url
-        ? `<div class="pt-card-src"><a href="${esc(bs.url)}" target="_blank" rel="noreferrer" title="${esc(bs.title || bs.url)}">${esc(bs.host || bs.url)} ↗</a>${c.sources.length > 1 ? ` <span class="muted">(+${c.sources.length - 1} autre(s))</span>` : ''}</div>`
-        : (bs.source ? `<div class="pt-card-src muted">Source : ${esc(bs.source)}</div>` : '')}
-      ${quote ? `<div class="pt-card-quote" title="${esc(quote)}">« ${esc(quote)} »</div>` : ''}
+      ${citesHtml}
     </div>
     <div class="native-info-acts">
       ${!isVal ? `<button type="button" class="btn-ok" style="padding:4px 9px; font-size:0.74rem;" onclick="triageValidate('${rk}')" title="Valider et ajouter à l'Arbre Personnel">✓ Valider</button>` : ''}
@@ -112,20 +112,24 @@ function renderFluxFeed() {
     return;
   }
 
-  const valSet = new Set(HubState.tokens.filter(t => t.mode !== 'exclude').map(t => t.token.toLowerCase()));
-  const rejSet = new Set(HubState.tokens.filter(t => t.mode === 'exclude').map(t => t.token.toLowerCase()));
+  const valSet = new Set(HubState.tokens.filter(t => t.mode !== 'exclude').map(t => normMatchKey(t.token)));
+  const rejSet = new Set(HubState.tokens.filter(t => t.mode === 'exclude').map(t => normMatchKey(t.token)));
+  const rejDomains = HubState.rejectedDomains || new Set();
   const isQuiet = lf => (lf.family || '').startsWith('family:homonym') || (lf.family || '').startsWith('family:noise');
 
-  // Filtrage texte + statut sur les résultats bruts
+  // Filtrage texte + statut + exclusion des refusés, puis tri prioritaire par liens validés
   const matchesQ = (txt) => !_nativeFilterQ || String(txt || '').toLowerCase().includes(_nativeFilterQ);
+  const _vl = lf => (typeof countValidatedLinksForFinding === 'function' ? countValidatedLinksForFinding(lf).count : 0);
   const filteredFindings = all.filter(lf => {
+    const rd = extractRootDomain(lf.url || '');
+    if (_nativeStatusFilter !== 'rejected' && (lf.triage_state === 'rejected' || (rd && rejDomains.has(rd)))) return false;
     if (_nativeStatusFilter === 'signal' && isQuiet(lf)) return false;
     if (_nativeFilterQ) {
       const hay = `${lf.title || ''} ${lf.url || ''} ${lf.snippet || ''} ${lf.source || ''} ${lf.value || ''} ${(lf.display_chips || []).map(c => c.token + ' ' + c.label).join(' ')}`;
       if (!matchesQ(hay)) return false;
     }
     return true;
-  });
+  }).sort((a, b) => (_vl(b) - _vl(a)) || ((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0)));
 
   let html = '';
   if (HubState.localFilterTags.length) {
@@ -133,11 +137,11 @@ function renderFluxFeed() {
   }
 
   if (_nativeMode === 'rarity') {
-    // Arbre d'Information Natif ordonné strictement par niveaux de rareté (Unique -> Rare -> Caractéristique -> Commun)
+    // Arbre d'Information Natif priorisé par liens validés puis rareté
     const infos = _aggregateChips(filteredFindings)
-      .sort((a, b) => _rarityScore(b, Math.max(1, filteredFindings.length)) - _rarityScore(a, Math.max(1, filteredFindings.length)))
+      .sort((a, b) => _compareInfosByPriority(a, b, Math.max(1, filteredFindings.length)))
       .filter(c => {
-        const k = String(c.token || '').toLowerCase();
+        const k = normMatchKey(c.token);
         if (_nativeStatusFilter === 'pending' && (valSet.has(k) || rejSet.has(k))) return false;
         if (_nativeStatusFilter === 'validated' && !valSet.has(k)) return false;
         if (_nativeStatusFilter === 'rejected' && !rejSet.has(k)) return false;
@@ -222,18 +226,19 @@ function _fluxConfBadge(lf) {
 function renderFluxCard(lf) {
   const id = lf.id || '';
   const {pct, cls} = _fluxConfBadge(lf);
-  const host = (() => { try { return lf.url ? new URL(lf.url).hostname.replace(/^www\./, '') : ''; } catch { return ''; } })();
+  const host = extractRootDomain(lf.url || '');
+  const vlinks = typeof countValidatedLinksForFinding === 'function' ? countValidatedLinksForFinding(lf) : {count: 0, matchedTokens: []};
   const tagsStr = Array.isArray(lf.tags) ? lf.tags.join(' ') : (lf.tags || '');
   const isDelta = tagsStr.indexOf('qual:delta_new') >= 0;
-  const validated = lf.validated_count || 0;
+  const validated = Math.max(lf.validated_count || 0, vlinks.count);
   const matched = lf.matched_qualifiers || [];
   const chips = lf.display_chips || [];
-  const searched = new Set(HubState.tokens.filter(t => t.mode !== 'exclude').map(t => t.token.toLowerCase()));
-  const rejected = new Set(HubState.tokens.filter(t => t.mode === 'exclude').map(t => t.token.toLowerCase()));
-  const correlated = chips.filter(c => searched.has(String(c.token || '').toLowerCase()));
+  const searched = new Set(HubState.tokens.filter(t => t.mode !== 'exclude').map(t => normMatchKey(t.token)));
+  const rejected = new Set(HubState.tokens.filter(t => t.mode === 'exclude').map(t => normMatchKey(t.token)));
+  const correlated = chips.filter(c => searched.has(normMatchKey(c.token)));
   const remaining = chips.filter(c => {
-    const k = String(c.token || '').toLowerCase();
-    return !searched.has(k) && !rejected.has(k);
+    const k = normMatchKey(c.token);
+    return k && !searched.has(k) && !rejected.has(k);
   }).slice(0, 8);
   const ak = regData({url: lf.url || '', title: lf.title || '', invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget});
   const pk = regData(lf.value || lf.url || lf.title || '');

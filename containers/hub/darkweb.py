@@ -273,20 +273,62 @@ def parse_ahmia_html(html_text, limit=15):
     return results
 
 
-def search_ahmia_passive(query, inv_id="", target="", limit=15, force_refresh=False):
-    """
-    V2.2 Mode Passif (par défaut) : interroge l'indexeur Clearnet Ahmia (`https://ahmia.fi/search/?q=...`)
-    à travers le tunnel `sentinel-dvpn`, sans jamais télécharger de contenu binaire.
-    """
+AHMIA_ONION_SEARCH_URL = "http://juhanurmihxlp77nkq76byazcldy2hlmovfu2epvl5ankdibsot4csyd.onion/search/?q="
+
+
+def _clean_darkweb_query(query):
+    """Nettoie les exclusions (-mot) et guillemets superflus qui cassent la recherche Ahmia."""
     q = str(query or "").strip()
+    q = re.sub(r"(?:^|\s)-\S+", " ", q)
+    q = q.replace('"', " ").replace("'", " ")
+    return re.sub(r"\s+", " ", q).strip()
+
+
+def _store_darkweb_results(results, q, inv_id, target, source="ahmia", engine="ahmia.fi"):
+    if not results or not inv_id:
+        return 0
+    items = []
+    for r in results:
+        items.append({
+            "source": source,
+            "title": f"[Dark Web / {source}] {r['title']}",
+            "value": r["url"],
+            "url": r["url"],
+            "snippet": r["snippet"] or f"Mention Dark Web indexée pour '{q}'",
+            "engine": engine,
+            "category": "web",
+            "tags": ["darkweb", "onion-v3", "type:onion_service", "domain:darkweb", f"src:{source}"],
+            "confidence": 0.78,
+            "relation_type": "CORROBORATES",
+        })
+    return vault.store_findings(inv_id, target or q, items)
+
+
+def search_ahmia_passive(query, inv_id="", target="", limit=15, force_refresh=False, fallback_searxng_fn=None):
+    """
+    V2.2 Mode Passif (par défaut) : interroge Ahmia Clearnet, puis bascule automatiquement
+    sur Ahmia .onion (si osint-tor est actif) et/ou sur SearXNG (.onion/darkweb) si Ahmia
+    Clearnet retourne son formulaire d'accueil ou est inaccessible.
+    """
+    q = _clean_darkweb_query(query)
     if not q or len(q) < 2:
         return {"ok": False, "error": "Requête Dark Web vide", "results": [], "findings_added": 0}
 
     if not force_refresh:
         cached = vault.get_cached_call("darkweb_ahmia", q)
-        if cached and cached.get("ok"):
-            return cached
+        if cached and cached.get("ok") and cached.get("results"):
+            added = _store_darkweb_results(cached["results"], q, inv_id, target)
+            out_cached = dict(cached)
+            out_cached["findings_added"] = added
+            out_cached["cached"] = True
+            return out_cached
 
+    warnings = []
+    results = []
+    engine_used = "ahmia.fi"
+    tor_st = check_tor_socks()
+
+    # 1. Tentative Clearnet Ahmia
     search_url = f"https://ahmia.fi/search/?q={urllib.parse.quote(q)}"
     req = urllib.request.Request(
         search_url,
@@ -296,38 +338,66 @@ def search_ahmia_passive(query, inv_id="", target="", limit=15, force_refresh=Fa
         },
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    ahmia_clearnet_gated = False
     try:
         with opener.open(req, timeout=10.0) as resp:
             raw_html = resp.read(300_000).decode("utf-8", errors="replace")
+        results = parse_ahmia_html(raw_html, limit=limit)
+        if not results and 'id="searchForm"' in raw_html and 'class="result"' not in raw_html:
+            ahmia_clearnet_gated = True
+            warnings.append("Ahmia Clearnet exige un jeton de session web (formulaire renvoyé sans résultats).")
     except Exception as exc:
-        return {"ok": False, "error": f"Ahmia inaccessible : {exc}", "results": [], "findings_added": 0}
+        warnings.append(f"Ahmia Clearnet inaccessible : {exc}")
 
-    results = parse_ahmia_html(raw_html, limit=limit)
-    items = []
-    for r in results:
-        items.append({
-            "source": "ahmia",
-            "title": f"[Dark Web / Ahmia] {r['title']}",
-            "value": r["url"],
-            "url": r["url"],
-            "snippet": r["snippet"] or f"Mention Dark Web indexée par Ahmia pour '{q}'",
-            "engine": "ahmia.fi",
-            "category": "web",
-            "tags": ["darkweb", "onion-v3", "type:onion_service", "domain:darkweb", "src:ahmia"],
-            "confidence": 0.78,
-            "relation_type": "CORROBORATES",
-        })
+    # 2. Repli officiel Ahmia .onion via SOCKS5h si osint-tor est actif
+    if not results and tor_st.get("up"):
+        tor_resp = socks5h_http_get(AHMIA_ONION_SEARCH_URL + urllib.parse.quote(q), timeout=18.0)
+        if tor_resp.get("ok") and tor_resp.get("text"):
+            tor_results = parse_ahmia_html(tor_resp["text"], limit=limit)
+            if tor_results:
+                results = tor_results
+                engine_used = "ahmia.onion (Tor)"
+        elif tor_resp.get("error"):
+            warnings.append(f"Ahmia .onion (Tor) : {tor_resp['error']}")
 
-    added = vault.store_findings(inv_id, target or q, items) if (items and inv_id) else 0
+    # 3. Repli SearXNG (mentions .onion / darkweb / fuites) si fourni par app.py
+    fallback_items = []
+    if not results and callable(fallback_searxng_fn):
+        try:
+            sx = fallback_searxng_fn(f'"{q}" (".onion" OR "darkweb" OR "ahmia" OR "paste" OR "breach")')
+            for r in (sx.get("results") or [])[:limit]:
+                u = str(r.get("url") or "").strip()
+                if not u:
+                    continue
+                fallback_items.append({
+                    "title": str(r.get("title") or u)[:160],
+                    "url": u,
+                    "snippet": str(r.get("content") or r.get("snippet") or "")[:300],
+                })
+            if fallback_items:
+                results = fallback_items
+                engine_used = "searxng-darkweb-fallback"
+        except Exception as exc:
+            warnings.append(f"Repli SearXNG darkweb échoué : {exc}")
+
+    added = _store_darkweb_results(
+        results, q, inv_id, target,
+        source="ahmia" if "ahmia" in engine_used else "darkweb_fallback",
+        engine=engine_used,
+    )
+    ok = bool(results) or not ahmia_clearnet_gated
     out = {
-        "ok": True,
+        "ok": ok,
         "mode": "passive",
-        "engine": "ahmia.fi",
+        "engine": engine_used,
         "query": q,
-        "tor_status": check_tor_socks(),
+        "tor_status": tor_st,
         "results": results,
         "findings_added": added,
+        "warning": " | ".join(warnings) if warnings else "",
     }
+    if not ok and warnings:
+        out["error"] = out["warning"]
     if results:
         vault.put_cached_call("darkweb_ahmia", out, len(results), q)
     return out
