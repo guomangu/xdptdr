@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Routes enquêtes/dossiers du Hub (/api/investigate*, /api/investigations*, dispatch actions, SSE) — extraites de app.py §2.2.1. 100 % stdlib."""
+
+import hashlib
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import apikeys
+import connector_result
+import darkweb
+import deep_sources
+from connectors import registry as connectors_registry
+import export_service
+import http_router
+import investigation_service
+import mcp_server
+import pivot_playbooks
+import raw_extractor
+import sse_bus
+import taxonomy
+import tree_engine
+import vault
+import webcheck
+import app as A
+
+
+def handle_get(handler, parsed, qs, A=None) -> bool:
+    if parsed.path == "/api/terms":
+        q = qs.get("q", [""])[0]
+        inv_id = qs.get("inv_id", [""])[0]
+        kind = qs.get("kind", [""])[0]
+        if inv_id:
+            res = vault.get_terms_for_inv(inv_id=inv_id)
+            groups = res.get("groups") or {}
+            if kind:
+                groups = {kind: groups.get(kind, [])}
+            handler._send_json({"ok": True, "inv_id": inv_id, "groups": groups, "total_terms": res.get("total_terms", 0)})
+        else:
+            handler._send_json({"ok": True, "terms": vault.search_terms(q, limit=14)})
+        return True
+    if parsed.path == "/api/investigate/status":
+        handler._send_json({"ok": True, "status": A.investigate_status()})
+        return True
+    if parsed.path == "/api/stream":
+        inv_id = qs.get("inv_id", [""])[0]
+        raw_last = handler.headers.get("Last-Event-ID") or qs.get("last_event_id", ["0"])[0]
+        http_router.handle_sse_stream(handler, inv_id, last_event_id_raw=raw_last)
+        return True
+    if parsed.path == "/api/investigate/autopivot/status":
+        inv_id = qs.get("inv_id", [""])[0]
+        with A._AUTOPIVOT_LOCK:
+            st = A._AUTOPIVOT_STATE.get(inv_id) or {"inv_id": inv_id, "running": False, "pivots": [], "findings_added": 0, "log": []}
+        handler._send_json({"ok": True, "status": st})
+        return True
+    if parsed.path == "/api/investigations":
+        handler._send_json({"ok": True, "items": A.load_investigations()})
+        return True
+    if parsed.path.startswith("/api/investigations/") and parsed.path.endswith("/portrait"):
+        parts = parsed.path.strip("/").split("/")
+        inv_id = parts[2] if len(parts) >= 4 else ""
+        handler._send_json(vault.build_investigation_portrait(inv_id=inv_id))
+        return True
+    if parsed.path.startswith("/api/investigations/") and parsed.path.endswith("/export"):
+        parts = parsed.path.strip("/").split("/")
+        inv_id = parts[2] if len(parts) >= 4 else ""
+        fmt = qs.get("format", ["md"])[0]
+        http_router.handle_export_investigation(handler, inv_id, fmt, A.load_investigations, vault)
+        return True
+    return False
+
+
+def handle_post(handler, parsed, body, A=None) -> bool:
+    if parsed.path == "/api/actions/dispatch":
+        resp, code = A.dispatch_async_action(body)
+        handler._send_json(resp, status=code)
+        return True
+    if parsed.path == "/api/investigate":
+        target = str(body.get("target", "")).strip()
+        if not target:
+            handler._send_json({"ok": False, "error": "Veuillez saisir une cible."}, status=400)
+            return True
+        inv_id_req = str(body.get("inv_id", "")).strip()
+        append_tokens = body.get("append_tokens")
+        if not isinstance(append_tokens, list):
+            append_tokens = [str(append_tokens)] if append_tokens else []
+        if not A._investigate_begin(target, inv_id_req):
+            handler._send_json({
+                "ok": False,
+                "busy": True,
+                "error": "Une recherche est déjà en cours (1 recherche max à la fois) — elle est affichée dans la page Investigation.",
+                "running": A.investigate_status(),
+            }, status=409)
+            return True
+        try:
+            res = A.perform_investigation(
+                target=target,
+                name=str(body.get("name", "")).strip(),
+                run_searx=bool(body.get("run_searxng", True)),
+                run_sf=bool(body.get("run_spiderfoot", not bool(inv_id_req and append_tokens))),
+                auto_archive=bool(body.get("auto_archive", True)),
+                auto_forensics=bool(body.get("auto_forensics", True)),
+                preset=str(body.get("dork_preset", "general")),
+                categories=str(body.get("categories", "general")),
+                sf_usecase=str(body.get("sf_usecase", "passive")),
+                autopivot_depth=int(body.get("autopivot_depth", 0) if body.get("autopivot_depth") is not None else (2 if not inv_id_req else 0)),
+                inv_id=inv_id_req or None,
+                append_tokens=append_tokens,
+            )
+        except Exception as exc:  # la recherche ne doit jamais laisser le verrou bloqué
+            res = {"ok": False, "error": f"Erreur interne pendant la recherche : {exc}"}
+            A._investigate_end(ok=False, error=str(exc))
+            handler._send_json(res, status=500)
+            return True
+        A._investigate_end(ok=bool(res.get("ok")), error=str(res.get("error", "")))
+        handler._send_json(res)
+        return True
+    if parsed.path == "/api/terms/confirm":
+        term = str(body.get("term", "")).strip()
+        expansion = str(body.get("expansion", "")).strip()
+        inv_id = str(body.get("inv_id", "")).strip()
+        if not term:
+            handler._send_json({"ok": False, "error": "Paramètre 'term' requis."}, status=400)
+            return True
+        ok = vault.learn_term(
+            term,
+            kind=str(body.get("kind", ""))[:40],
+            label=str(body.get("label", ""))[:120],
+            expansions=[expansion] if expansion else None,
+            source="user_confirm",
+            inv_id=inv_id,
+        )
+        row = vault.get_term(term)
+        A.log_activity("terms", f"Terme confirmé par l'opérateur : '{term}' (preuve {row['evidence'] if row else 0})")
+        handler._send_json({"ok": ok, "term": row})
+        return True
+    if parsed.path == "/api/investigate/autopivot":
+        inv_id = str(body.get("inv_id", "")).strip()
+        if not inv_id:
+            handler._send_json({"ok": False, "error": "inv_id requis pour l'auto-pivot."}, status=400)
+            return True
+        max_depth = body.get("max_depth", 2)
+        max_pivots = body.get("max_pivots", 5)
+        min_confidence = body.get("min_confidence", 0.55)
+        handler._send_json(A.start_autopivot(inv_id, max_depth=max_depth, max_pivots=max_pivots, min_confidence=min_confidence))
+        return True
+    if parsed.path == "/api/investigate/autopivot/stop":
+        inv_id = str(body.get("inv_id", "")).strip()
+        if not inv_id:
+            handler._send_json({"ok": False, "error": "inv_id requis."}, status=400)
+            return True
+        handler._send_json(A.stop_autopivot(inv_id))
+        return True
+    if parsed.path == "/api/pivot/zero-key":
+        inv_id = str(body.get("inv_id", "")).strip()
+        entity_type = str(body.get("entity_type", "type:keyword")).strip()
+        entity_value = str(body.get("entity_value", "")).strip()
+        if not inv_id or not entity_value:
+            handler._send_json({"ok": False, "error": "inv_id et entity_value requis."}, status=400)
+            return True
+        res = A.run_zero_key_pivot(
+            inv_id, entity_type, entity_value,
+            max_depth=body.get("max_depth", 3),
+            core_entity=str(body.get("target", "") or entity_value),
+        )
+        A.log_activity("pivot", f"zero_key_auto_pivot ({entity_type}={entity_value[:48]}) : {res.get('pivots_run', 0)} pivot(s), +{res.get('findings_produced', 0)} finding(s)")
+        handler._send_json(res)
+        return True
+    if parsed.path == "/api/investigations/notes":
+        inv_id = str(body.get("id", ""))
+        notes = str(body.get("notes", ""))
+        items = A.load_investigations()
+        for item in items:
+            if item.get("id") == inv_id:
+                item["notes"] = notes
+                A.save_investigations(items)
+                handler._send_json({"ok": True})
+                return True
+        handler._send_json({"ok": False, "error": "Dossier introuvable"}, status=404)
+        return True
+    if parsed.path == "/api/investigations/delete":
+        inv_id = str(body.get("id", ""))
+        items = [i for i in A.load_investigations() if i.get("id") != inv_id]
+        A.save_investigations(items)
+        handler._send_json({"ok": True})
+        return True
+    return False
+
+

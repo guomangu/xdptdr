@@ -90,8 +90,17 @@ function _patchFindingCardDom(findingId, patch) {
   } catch (e) {}
 }
 
-function _handleSseEvent(eventType, data) {
+function _handleSseEvent(eventType, data, lastEventId) {
   if (!data || typeof data !== 'object') return;
+  // Plan d'amélioration §1.4 : préfixes control.* / job.* / connector.* / opsec.*
+  // délégués au routeur dédié (11-events-init.js) — pilotage par agent IA.
+  if (eventType.startsWith('control.') || eventType.startsWith('job.') ||
+      eventType.startsWith('connector.') || eventType.startsWith('opsec.')) {
+    if (typeof handleControlSseEvent === 'function') {
+      try { handleControlSseEvent(eventType, data, lastEventId); } catch (e) {}
+    }
+    return;
+  }
   if (eventType === 'action.ack') {
     const el = _pendingActionEls.get(data.job_id);
     if (data.state === 'done' || data.state === 'error') {
@@ -173,12 +182,16 @@ function connectSseStream(invId) {
   try {
     const es = new EventSource('/api/stream?inv_id=' + encodeURIComponent(id));
     _sseSource = es;
-    const events = ['action.ack', 'finding.upserted', 'triage.updated', 'pivot.progress', 'tree.invalidated'];
+    const events = ['action.ack', 'finding.upserted', 'triage.updated', 'pivot.progress', 'tree.invalidated',
+      'control.ui.navigate', 'control.ui.focus_node', 'control.ui.insight', 'control.ui.notify',
+      'control.ui.set_search_query', 'control.ui.apply_filter', 'control.ui.open_modal', 'control.state.sync',
+      'job.started', 'job.progress', 'job.completed', 'job.failed', 'job.cancelled',
+      'connector.started', 'connector.entity_found', 'connector.completed', 'connector.failed', 'opsec.alert'];
     events.forEach(evName => {
       es.addEventListener(evName, ev => {
         _sseFailCount = 0;
         try {
-          _handleSseEvent(evName, JSON.parse(ev.data || '{}'));
+          _handleSseEvent(evName, JSON.parse(ev.data || '{}'), ev.lastEventId);
         } catch (e) {}
       });
     });

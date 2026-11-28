@@ -186,6 +186,101 @@ function fluxScrollHide() {
   _lastScrollY = y;
 }
 
+// ---- Plan d'amélioration §1.4 : routeur d'événements SSE `control.*` (pilotage UI par agent IA) ----
+const CONTROL_VIEW_MAP = {
+  dossiers: 'dossiers', vault: 'vault', graph: 'graph', timeline: 'graph',
+  native_tree: 'flux', personal_tree: 'flux', health: 'sentinel',
+};
+function mapControlView(view) {
+  const v = String(view || '').trim().toLowerCase();
+  return CONTROL_VIEW_MAP[v] || v || 'flux';
+}
+
+function _controlBanner(payload) {
+  const b = payload && payload.banner;
+  if (!b || !b.title) return;
+  const level = String(b.level || 'info');
+  const msg = `[${level}] ${b.title}${b.message ? ' — ' + b.message : ''}`;
+  toast(msg);
+}
+
+function handleControlSseEvent(eventType, data, lastEventId) {
+  if (!data || typeof data !== 'object') return;
+  const payload = data.payload || {};
+  if (eventType === 'control.ui.navigate') {
+    const view = mapControlView(payload.view || (data.ui && data.ui.active_view));
+    if (payload.inv_id) { HubState.invId = String(payload.inv_id); }
+    switchTab(view, {explicit: true});
+  } else if (eventType === 'control.ui.focus_node') {
+    const nodeId = String(payload.node_id || '');
+    const view = mapControlView(payload.view || 'graph');
+    if (nodeId) {
+      HubState.selectedCardId = nodeId;
+      if (view === 'graph') {
+        switchTab('graph', {explicit: true});
+        if (typeof focusGraphNode === 'function') focusGraphNode(nodeId);
+        if (typeof loadGraph === 'function') loadGraph();
+      } else {
+        switchTab('flux', {explicit: true});
+        if (typeof openFluxDrawer === 'function') openFluxDrawer(nodeId);
+      }
+    }
+    _controlBanner(payload);
+  } else if (eventType === 'control.ui.insight' || eventType === 'control.ui.push_feed_insight') {
+    const card = document.createElement('div');
+    card.className = 'src-card control-insight';
+    card.innerHTML = `<div class="src-title">🤖 ${esc(payload.title || 'Insight IA')}</div><p style="font-size:0.84rem;">${esc(payload.message || '')}</p>`;
+    const feed = document.getElementById('flux-feed');
+    if (feed) feed.prepend(card);
+    toast('🤖 ' + String(payload.title || 'Insight IA'));
+  } else if (eventType === 'control.ui.notify') {
+    _controlBanner({banner: {level: payload.level || 'info', title: payload.title || '', message: payload.message || ''}});
+  } else if (eventType === 'control.ui.set_search_query') {
+    const inp = document.getElementById('flux-input');
+    if (inp) { inp.value = String(payload.query || ''); if (typeof scheduleFluxParse === 'function') scheduleFluxParse(); }
+  } else if (eventType === 'control.ui.apply_filter') {
+    if (Array.isArray(payload.filters)) {
+      HubState.localFilterTags = payload.filters.map(f => String(f).toLowerCase());
+      if (typeof renderFluxFeed === 'function') renderFluxFeed();
+    }
+  } else if (eventType === 'control.ui.open_modal') {
+    if (typeof openFluxDrawer === 'function' && HubState.selectedCardId) openFluxDrawer(HubState.selectedCardId);
+  } else if (eventType === 'control.state.sync') {
+    api('/api/v1/control/ui/ack', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({event_id: data.ack_event_id || lastEventId || 0, inv_id: HubState.invId || NAV_STATE.activeInvId || ''}),
+    }).catch(() => {});
+  } else if (eventType === 'job.completed' || eventType === 'job.failed' || eventType === 'job.cancelled') {
+    toast((eventType === 'job.failed' ? '⚠️ ' : '✅ ') + 'Job ' + String(data.job_id || '').slice(0, 16) + ' ' + eventType.replace('job.', ''));
+  } else if (eventType === 'connector.failed' || eventType === 'opsec.alert') {
+    toast('⚠️ ' + String(data.error || data.action || 'opsec') + (data.target ? ' — ' + String(data.target).slice(0, 60) : ''));
+    if (eventType === 'opsec.alert') _markTabActivity('sentinel');
+  } else if (eventType === 'connector.entity_found') {
+    if (NAV_STATE.activeTab !== 'flux') _markTabActivity('flux');
+  }
+}
+
+let _controlSseSource = null;
+function connectControlStream() {
+  if (typeof EventSource === 'undefined') return;
+  if (_controlSseSource && _controlSseSource.readyState !== 2) return;
+  try {
+    const es = new EventSource('/api/stream?inv_id=_global');
+    _controlSseSource = es;
+    ['control.ui.navigate', 'control.ui.focus_node', 'control.ui.insight', 'control.ui.notify',
+     'control.ui.set_search_query', 'control.ui.apply_filter', 'control.ui.open_modal', 'control.state.sync',
+     'job.started', 'job.progress', 'job.completed', 'job.failed', 'job.cancelled',
+     'connector.started', 'connector.entity_found', 'connector.completed', 'connector.failed', 'opsec.alert',
+    ].forEach(evName => {
+      es.addEventListener(evName, ev => {
+        try { handleControlSseEvent(evName, JSON.parse(ev.data || '{}'), ev.lastEventId); } catch (e) {}
+      });
+    });
+    es.onerror = () => { try { es.close(); } catch (e) {} _controlSseSource = null; };
+  } catch (e) {}
+}
+
 // Initialisation — résiliente : restauration synchrone de la navigation AVANT tout fetch
 window.addEventListener('error', ev => { try { toast('⚠️ ' + (ev.message || 'erreur JS')); } catch (e) {} });
 document.addEventListener('keydown', fluxKeyHandler);
@@ -208,5 +303,6 @@ refreshHealth();
 reattachRunningScan();
 reattachInvestigation();
 loadRailDossiers();
+connectControlStream();
 registerTimer('health', refreshHealth, 15000);
 registerTimer('fluxWatch', fluxWatchTick, 15000);

@@ -14,6 +14,16 @@ La stack fonctionne **sans aucune clé API** : les collecteurs publics sans auth
 - **Snapshots forensiques SingleFile** : `POST /api/archive/snapshot` capture une page en **HTML autonome compressé (gzip) + SHA-256** dans `hub-data/snapshots/`, analysée par `doc-forensics` et scellée **HMAC-SHA256** dans le Coffre.
 - **Connecteurs auto-découverts** : `containers/hub/connectors/` (registre `registry.py`, bonus de priorité aux connecteurs zero-key), contrat JSON unifié `ConnectorResult` ingéré nativement par le Coffre et le bus SSE.
 
+## Plan de contrôle total pour agent IA autonome (REST + SSE + MCP)
+
+Le Hub est intégralement pilotable par un agent IA via une couche de services unifiée (`containers/hub/control_service.py`) exposée en trois façades synchronisées :
+
+- **REST** : `/api/v1/control/*` (création/activation/export de dossiers, catalogue des connecteurs, jobs asynchrones suivis en SSE, état du coffre consommable par un LLM, ajout de preuves attribuées `ai_agent`, pivots, corrélation, pilotage UI `ui/command`, santé des 9 conteneurs, rotation Tor) — protégé par scopes (`X-Agent-Token` : `read_only` / `analyst` / `ui_pilot` / `admin_opsec`) et audité dans `hub-data/agent_audit.jsonl` ; les suppressions et la bascule `clearnet` exigent `human_confirmed=true` (sinon `pending_approval` notifié dans l'UI).
+- **SSE** : événements `control.ui.*` (`11-events-init.js`) pilotent l'interface en direct (navigation, focus nœud, bannière, insight IA) avec acquittement `control.state.sync` ; `connector.*` et `job.*` suivent les collectes.
+- **MCP** : `/api/mcp` expose désormais **17 outils** (9 historiques + `list_connectors`, `run_investigation_job`, `pivot_on_entity`, `add_vault_evidence`, `control_ui_view`, `highlight_graph_node`, `rotate_tor_circuit`, `seal_and_export_dossier`) et **4 resources** `xdptdr://ui/state`, `xdptdr://investigations/active`, `xdptdr://vault/active/graph`, `xdptdr://system/health`.
+
+Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree_engine.py` restent des façades de ré-exportation ; la logique est éclatée dans `routes/`, `vault_entities.py` / `vault_timeline.py` / `vault_graph.py`, `tree_scoring.py` / `tree_builder.py` et `data/taxonomy_rules.json`. Pivots récursifs bornés par entropie (`pivot_engine.py`, τ_H=0.65, profondeur/budget/single-flight), preuve forensique scellée en chaîne de garde (`evidence_sealer.py`, `custody_chain.jsonl`), routeur OPSEC centralisé (`opsec_router.py`, fail-closed `.onion`, auto-NEWNYM sur 403/429) et 5 adaptateurs `BaseConnector` pour les micro-services workers.
+
 ## Démarrage rapide (1 seule commande)
 
 ```bash

@@ -18,286 +18,57 @@ from pathlib import Path
 # ==============================================================================
 # Référentiels de labels & groupes (utilisés par l'API, les exports et l'UI)
 # ==============================================================================
-FAMILY_LABELS = {
-    "family:direct": "🎯 Cible directe",
-    "family:ecosystem": "🔗 Écosystème lié & Pivots validés",
-    "family:homonym": "👥 Homonymes & Collisions sémantiques",
-    "family:noise": "🌫️ Bruit lexical & Annuaires génériques",
-}
 
-FAMILY_ORDER = (
-    "family:direct",
-    "family:ecosystem",
-    "family:homonym",
-    "family:noise",
-)
+# ==============================================================================
+# Règles déclaratives externalisées (plan d'amélioration §2.2.3) :
+# dictionnaires statiques de règles/poids/motifs -> data/taxonomy_rules.json
+# ==============================================================================
+def _load_taxonomy_rules():
+    import json as _json
+    _path = Path(__file__).parent / "data" / "taxonomy_rules.json"
+    raw = _json.loads(_path.read_text(encoding="utf-8"))
+    out = {}
+    for _name, _spec in raw.items():
+        _t = _spec.get("__type__")
+        _v = _spec.get("value")
+        if _t == "set":
+            out[_name] = set(_v)
+        elif _t == "frozenset":
+            out[_name] = frozenset(_v)
+        elif _t == "tuple":
+            out[_name] = tuple(_v)
+        elif _t == "list":
+            out[_name] = list(_v)
+        else:
+            out[_name] = _v
+    return out
 
-DOMAIN_LABELS = {
-    "domain:web_presence": "🌐 Présence Web",
-    "domain:social_network": "💬 Réseaux Sociaux",
-    "domain:code_devops": "💻 Code & DevOps",
-    "domain:network_infra": "🖥️ Infra & DNS",
-    "domain:documentary_meta": "📄 Documents & Métadonnées",
-    "domain:security_exposure": "⚠️ Sécurité & Fuites",
-    "domain:corporate_legal": "⚖️ Juridique & WHOIS",
-    "domain:identity_civil": "👤 Identité & Biographie",
-    "domain:darkweb": "🧅 Dark Web & Tor",
-}
 
-TYPE_LABELS = {
-    # Identité & Personne
-    "type:person_name": "Nom de personne",
-    "type:username": "Pseudonyme",
-    "type:social_profile": "Profil social",
-    "type:avatar": "Avatar",
-    "type:bio_text": "Biographie",
-    # Contact & Messagerie
-    "type:email": "E-mail",
-    "type:phone": "Téléphone",
-    "type:pgp_key": "Clé PGP",
-    "type:ssh_key": "Clé SSH publique",
-    "type:postal_address": "Adresse postale",
-    # Réseau & Infrastructure
-    "type:domain": "Domaine",
-    "type:subdomain": "Sous-domaine",
-    "type:ip_v4": "IPv4",
-    "type:ip_v6": "IPv6",
-    "type:asn": "ASN / BGP",
-    "type:dns_record": "Enregistrement DNS",
-    "type:open_port": "Port ouvert",
-    "type:onion_service": "Service .onion",
-    # Web & Applicatif
-    "type:web_page": "Page web",
-    "type:tls_cert": "Certificat TLS",
-    "type:http_header": "En-tête HTTP",
-    "type:tech_stack": "Stack technique",
-    "type:analytics_id": "ID Analytics",
-    "type:api_endpoint": "Endpoint API",
-    # Documents & Médias
-    "type:document_pdf": "Document PDF",
-    "type:document_office": "Document Office",
-    "type:spreadsheet": "Tableur",
-    "type:image_exif": "Image / EXIF",
-    "type:archive_file": "Archive fichier",
-    "type:source_code": "Code source",
-    # Risques & Expositions
-    "type:credential_leak": "Fuite d'identifiants",
-    "type:paste": "Paste / Dump",
-    "type:vulnerability": "Vulnérabilité / CVE",
-    "type:secret_token": "Jeton / Secret",
-}
+_RULES = _load_taxonomy_rules()
+globals().update(_RULES)
+
+
+
 
 # ==============================================================================
 # V3 (Spec 06) — Référentiels Entropie (tier:*), Art (art:*), Temps (era:*, vitality:*) & Preuve (char:*)
 # ==============================================================================
-SPECIFICITY_TIER_LABELS = {
-    "tier:unique": "🔑 Info Unique",
-    "tier:rare": "💎 Info Rare",
-    "tier:common": "🏷️ Info Commune",
-    "tier:characteristic": "🧭 Caractéristique",
-}
 
-ART_LABELS = {
-    "art:ingenierie_code": "💻 Ingénierie & Code",
-    "art:creation_son_image": "🎵 Création, Son & Image",
-    "art:business_juridique": "⚖️ Business, Finance & Droit",
-    "art:science_academique": "🔬 Sciences & Recherche",
-    "art:citoyen_associatif": "🏛️ Vie Civique & Associative",
-    "art:gaming_communaute": "🎮 Gaming & Communautés",
-    "art:general": "🌐 Général",
-}
 
-PLATFORM_TO_ART = {
-    # Ingénierie & Code
-    "github.com": "art:ingenierie_code",
-    "gitlab.com": "art:ingenierie_code",
-    "bitbucket.org": "art:ingenierie_code",
-    "stackoverflow.com": "art:ingenierie_code",
-    "stackexchange.com": "art:ingenierie_code",
-    "npmjs.com": "art:ingenierie_code",
-    "pypi.org": "art:ingenierie_code",
-    "hub.docker.com": "art:ingenierie_code",
-    "crates.io": "art:ingenierie_code",
-    "codeberg.org": "art:ingenierie_code",
-    "gist.github.com": "art:ingenierie_code",
-    # Création, Son & Image
-    "soundcloud.com": "art:creation_son_image",
-    "bandcamp.com": "art:creation_son_image",
-    "youtube.com": "art:creation_son_image",
-    "vimeo.com": "art:creation_son_image",
-    "behance.net": "art:creation_son_image",
-    "deviantart.com": "art:creation_son_image",
-    "flickr.com": "art:creation_son_image",
-    "dribbble.com": "art:creation_son_image",
-    "spotify.com": "art:creation_son_image",
-    "artstation.com": "art:creation_son_image",
-    # Business, Finance & Droit
-    "linkedin.com": "art:business_juridique",
-    "societe.com": "art:business_juridique",
-    "pappers.fr": "art:business_juridique",
-    "infogreffe.fr": "art:business_juridique",
-    "crunchbase.com": "art:business_juridique",
-    "annuaire-entreprises.data.gouv.fr": "art:business_juridique",
-    "bodacc.fr": "art:business_juridique",
-    "opencorporates.com": "art:business_juridique",
-    # Sciences & Recherche
-    "orcid.org": "art:science_academique",
-    "hal.science": "art:science_academique",
-    "arxiv.org": "art:science_academique",
-    "researchgate.net": "art:science_academique",
-    "scholar.google.com": "art:science_academique",
-    "pubmed.ncbi.nlm.nih.gov": "art:science_academique",
-    # Vie Civique & Associative
-    "journal-officiel.gouv.fr": "art:citoyen_associatif",
-    "helloasso.com": "art:citoyen_associatif",
-    "dna.fr": "art:citoyen_associatif",
-    "ouest-france.fr": "art:citoyen_associatif",
-    "lalsace.fr": "art:citoyen_associatif",
-    # Gaming & Communautés
-    "steamcommunity.com": "art:gaming_communaute",
-    "twitch.tv": "art:gaming_communaute",
-    "discord.com": "art:gaming_communaute",
-    "discord.gg": "art:gaming_communaute",
-    "reddit.com": "art:gaming_communaute",
-    "root-me.org": "art:gaming_communaute",
-}
 
-ART_KEYWORDS = {
-    "art:ingenierie_code": (
-        "developpeur", "developer", "devops", "python", "rust", "linux", "architecture",
-        "api", "sysadmin", "software", "fullstack", "frontend", "backend", "docker",
-        "kubernetes", "javascript", "typescript", "java", "php", "code", "git", "cybersecurite",
-    ),
-    "art:creation_son_image": (
-        "musique", "musicien", "compositeur", "photographe", "design", "graphiste",
-        "video", "studio", "mix", "beatmaker", "illustrateur", "cinema", "album", "soundcloud",
-    ),
-    "art:business_juridique": (
-        "gerant", "associe", "comptable", "avocat", "consultant", "sas", "sarl",
-        "directeur", "dirigeant", "siren", "siret", "rcs", "entreprise", "finance", "juriste",
-    ),
-    "art:science_academique": (
-        "these", "doctorant", "laboratoire", "publication", "universite", "chercheur",
-        "cnrs", "orcid", "arxiv", "scientifique", "phd", "professeur", "academique",
-    ),
-    "art:citoyen_associatif": (
-        "association", "president", "benevole", "mairie", "election", "club",
-        "federation", "conseil municipal", "syndicat", "journal officiel",
-    ),
-    "art:gaming_communaute": (
-        "joueur", "guilde", "ctf", "stream", "streamer", "esport", "forum",
-        "moderateur", "gaming", "steam", "twitch", "discord",
-    ),
-}
 
-ERA_LABELS = {
-    "era:courant": "⚡ Courant (< 12 mois)",
-    "era:recent_1_3_ans": "🕒 Récent (1–3 ans)",
-    "era:historique_3_7_ans": "📜 Historique (3–7 ans)",
-    "era:archive_ancienne": "🏛️ Archive ancienne (> 7 ans)",
-    "era:date_inconnue": "❓ Date inconnue",
-}
 
-VITALITY_LABELS = {
-    "vitality:actif_recent": "🟢 Actif récent (< 90 j)",
-    "vitality:dormant": "🟡 Dormant (> 365 j)",
-    "vitality:clos_archive": "🔴 Clos / Archivé",
-    "vitality:date_inconnue": "⚪ Vitalité inconnue",
-}
 
-CHAR_LABELS = {
-    "char:auto_declare": "🗣️ Auto-déclaré",
-    "char:tiers_officiel": "🏛️ Tiers officiel",
-    "char:exposition_fuite": "⚠️ Exposition / Fuite",
-    "char:inference_technique": "🔬 Inférence technique",
-    "char:immuable": "🔒 Immuable",
-    "char:archive_scellee": "🛡️ Archive scellée HMAC",
-    "char:volatil": "💨 Volatil",
-    "char:geo_exacte": "📍 Géo exacte (GPS/Adresse)",
-    "char:geo_regionale": "🗺️ Géo régionale (Ville/CP)",
-    "char:geo_inferee": "🧭 Géo inférée (E.164/UTC)",
-    "char:contient_cle_unique": "🔑 Contient clé unique",
-}
 
-_STOPWORDS_FR_EN = {
-    "le", "la", "les", "un", "une", "des", "du", "de", "d", "et", "ou", "en", "au", "aux",
-    "pour", "par", "sur", "dans", "avec", "sans", "sous", "chez", "vers", "est", "sont",
-    "qui", "que", "quoi", "dont", "ce", "cet", "cette", "ces", "son", "sa", "ses", "mon",
-    "ma", "mes", "ton", "ta", "tes", "il", "elle", "ils", "elles", "nous", "vous", "je", "tu",
-    "ne", "pas", "plus", "très", "tres", "aussi", "mais", "car", "donc", "ni", "si", "depuis",
-    "avant", "apres", "pendant", "entre", "tout", "tous", "toute", "toutes", "comme", "etre",
-    "avoir", "fait", "faire", "travaille", "habite", "vivant", "base", "basé", "actuellement",
-    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were", "has", "have",
-    "had", "not", "but", "about", "into", "over", "after", "before", "under", "between",
-    "working", "based", "living", "located", "currently", "profile", "profil", "contact",
-}
 
 # Suffixes publics multi-niveaux courants pour l'extraction du domaine enregistrable
-_MULTI_PART_TLDS = {
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au",
-    "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp",
-    "com.br", "org.br", "gov.br", "net.br",
-    "co.nz", "org.nz", "govt.nz",
-    "co.za", "org.za", "gov.za",
-    "com.mx", "org.mx", "gob.mx",
-    "com.cn", "net.cn", "org.cn", "gov.cn",
-    "com.tw", "org.tw", "gov.tw",
-    "com.hk", "org.hk", "gov.hk",
-    "com.sg", "org.sg", "gov.sg",
-    "co.in", "org.in", "gov.in", "net.in",
-    "co.kr", "or.kr", "go.kr",
-    "gouv.fr", "asso.fr", "tm.fr", "nom.fr",
-    "com.es", "org.es", "gob.es",
-    "co.il", "org.il", "gov.il",
-    "com.tr", "org.tr", "gov.tr",
-    "com.ar", "org.ar", "gob.ar",
-    "com.pl", "net.pl", "org.pl",
-    "co.id", "or.id", "go.id",
-    "eu.org", "github.io", "gitlab.io", "pages.dev", "vercel.app", "netlify.app",
-}
 
-SOCIAL_HOSTS = (
-    "linkedin.com", "x.com", "twitter.com", "reddit.com", "instagram.com",
-    "facebook.com", "tiktok.com", "youtube.com", "t.me", "telegram.me",
-    "mastodon.", "medium.com", "keybase.io", "pinterest.", "twitch.tv",
-    "discord.com", "discord.gg", "bsky.app", "threads.net", "quora.com",
-    "vk.com", "snapchat.com", "tumblr.com", "flickr.com", "vimeo.com",
-)
 
-CODE_DEVOPS_HOSTS = (
-    "github.com", "gitlab.com", "bitbucket.org", "npmjs.com", "pypi.org",
-    "hub.docker.com", "docker.com", "stackoverflow.com", "stackexchange.com",
-    "crates.io", "rubygems.org", "packagist.org", "sourceforge.net",
-    "codeberg.org", "gist.github.com", "codepen.io", "replit.com",
-)
 
-PASTE_HOSTS = (
-    "pastebin.com", "paste.ee", "ghostbin.", "hastebin.", "dpaste.",
-    "rentry.co", "justpaste.it", "controlc.com", "privatebin.",
-)
 
-LEGAL_CORPORATE_HOSTS = (
-    "societe.com", "pappers.fr", "infogreffe.fr", "verif.com", "opencorporates.com",
-    "crunchbase.com", "annuaire-entreprises.data.gouv.fr", "whois.", "rdap.",
-    "insee.fr", "bodacc.fr", "companieshouse.gov.uk", "sec.gov",
-)
 
-DIRECTORY_NOISE_HOSTS = (
-    "pagesjaunes.fr", "pagesblanches.fr", "118712.fr", "copainsdavant.",
-    "whitepages.com", "spokeo.com", "beenverified.com", "yellowpages.",
-)
 
-LEGAL_URL_MARKERS = (
-    "/mentions-legales", "/mentions_legales", "/legal", "/cgu", "/cgv",
-    "/privacy", "/confidentialite", "/imprint", "/impressum", "/whois", "/rdap",
-)
 
-LEAK_KEYWORDS = (
-    "pastebin.com", "paste.ee", "ghostbin", "hastebin", "leak", "breach",
-    "dump", "combo", "credential", "password", "exposed", "cve-", "exploit",
-    "vuln", "index of /", "combolist", "stealer", "ransomware",
-)
 
 SECRET_RE = re.compile(
     r"(?:ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|"
@@ -312,64 +83,11 @@ CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 ANALYTICS_RE = re.compile(r"\b(?:UA-\d{4,10}-\d{1,4}|G-[A-Z0-9]{6,12}|GTM-[A-Z0-9]{5,10})\b")
 DOMAIN_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9-]+)+$")
 
-PDF_EXTS = (".pdf",)
-OFFICE_EXTS = (".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".odp")
-SPREADSHEET_EXTS = (".xls", ".xlsx", ".csv", ".ods", ".tsv")
-IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".tiff", ".bmp", ".heic")
-ARCHIVE_EXTS = (".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".bz2", ".xz")
-CODE_EXTS = (".py", ".js", ".ts", ".go", ".rs", ".java", ".c", ".cpp", ".sh", ".sql", ".json", ".xml", ".yaml", ".yml", ".env", ".ini", ".conf")
 
 # Lexiques déterministes pour l'analyse automatique de requêtes composées multi-termes
 # (ex: "guillaume anguenot 1998 developpeur web colmar")
-MULTIWORD_ROLES = (
-    "developpeur web", "developpeur fullstack", "developpeur full stack", "developpeur frontend",
-    "developpeur front end", "developpeur backend", "developpeur back end", "developpeur mobile",
-    "developpeur logiciel", "developpeur python", "developpeur java", "developpeur php",
-    "web developer", "software engineer", "full stack developer", "frontend developer",
-    "backend developer", "data scientist", "data analyst", "data engineer", "product manager",
-    "project manager", "chef de projet", "directeur technique", "directeur general",
-    "assistant comptable", "expert comptable", "community manager", "business developer",
-    "charge de communication", "charge de projet", "ressources humaines", "system administrator",
-    "administrateur systeme", "administrateur reseau", "ingenieur logiciel", "ingenieur informatique",
-    "ingenieur devops", "ingenieur reseau", "ingenieur securite", "analyste cybersecurite",
-    "ux designer", "ui designer", "graphic designer", "motion designer", "web designer",
-)
 
-SINGLE_ROLES = {
-    "developpeur", "developer", "dev", "programmeur", "codeur", "integrateur", "webmaster",
-    "ingenieur", "engineer", "architecte", "devops", "sysadmin", "pentester", "cybersecurite",
-    "designer", "graphiste", "illustrateur", "photographe", "videaste", "realisateur", "musicien",
-    "artiste", "auteur", "ecrivain", "journaliste", "redacteur", "traducteur",
-    "consultant", "freelance", "independant", "entrepreneur", "fondateur", "cofondateur",
-    "directeur", "dirigeant", "gerant", "president", "manager", "cto", "ceo", "cfo", "cio", "coo",
-    "avocat", "juriste", "notaire", "huissier", "magistrat",
-    "medecin", "docteur", "chirurgien", "dentiste", "pharmacien", "infirmier", "kinesitherapeute",
-    "comptable", "auditeur", "banquier", "courtier", "assureur", "commercial", "vendeur",
-    "professeur", "enseignant", "formateur", "chercheur", "doctorant", "etudiant", "eleve", "stagiaire",
-    "technicien", "electricien", "plombier", "mecanicien", "artisan", "commercant", "agriculteur",
-    "recruteur", "coach", "analyste", "administrateur", "responsable", "coordinateur", "assistant",
-}
 
-KNOWN_LOCATIONS = {
-    # Villes & régions francophones courantes
-    "paris", "lyon", "marseille", "toulouse", "nice", "nantes", "strasbourg", "montpellier",
-    "bordeaux", "lille", "rennes", "reims", "toulon", "grenoble", "dijon", "angers", "nimes",
-    "clermont", "tours", "amiens", "limoges", "annecy", "perpignan", "besancon", "metz", "orleans",
-    "rouen", "mulhouse", "caen", "nancy", "avignon", "poitiers", "versailles", "colmar", "pau",
-    "bayonne", "biarritz", "brest", "lorient", "vannes", "quimper", "troyes", "valence", "chambery",
-    "calais", "dunkerque", "ajaccio", "bastia", "selestat", "haguenau", "guebwiller", "belfort",
-    "epinal", "chalon", "macon", "aix", "cannes", "antibes", "monaco",
-    "alsace", "lorraine", "bretagne", "normandie", "occitanie", "aquitaine", "auvergne", "savoie",
-    "provence", "corse", "bourgogne", "champagne", "picardie", "vendee", "vosges", "jura",
-    # Pays & capitales internationales
-    "france", "suisse", "belgique", "luxembourg", "canada", "quebec", "montreal", "ottawa",
-    "geneve", "lausanne", "zurich", "bale", "berne", "bruxelles", "liege", "namur", "anvers",
-    "londres", "london", "berlin", "munich", "hambourg", "francfort", "madrid", "barcelone",
-    "rome", "milan", "turin", "amsterdam", "rotterdam", "lisbonne", "dublin", "vienne", "prague",
-    "varsovie", "stockholm", "oslo", "copenhague", "helsinki", "athenes", "tokyo", "seoul",
-    "singapour", "sydney", "melbourne", "dubai", "maroc", "casablanca", "rabat", "tunis", "alger",
-    "dakar", "abidjan", "allemagne", "espagne", "italie", "portugal", "angleterre", "usa",
-}
 
 YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
 POSTAL_RE = re.compile(r"\b(\d{5})\b")
@@ -387,29 +105,6 @@ def collapse_spaced_numbers(text):
 
 # Départements français (préfixe CP 2 chiffres -> nom) — permet l'enrichissement statique
 # « 68000 -> Haut-Rhin » sans aucun appel externe ; la ville est apprise par co-occurrence.
-DEPARTMENTS = {
-    "01": "Ain", "02": "Aisne", "03": "Allier", "04": "Alpes-de-Haute-Provence", "05": "Hautes-Alpes",
-    "06": "Alpes-Maritimes", "07": "Ardèche", "08": "Ardennes", "09": "Ariège", "10": "Aube",
-    "11": "Aude", "12": "Aveyron", "13": "Bouches-du-Rhône", "14": "Calvados", "15": "Cantal",
-    "16": "Charente", "17": "Charente-Maritime", "18": "Cher", "19": "Corrèze", "2A": "Corse-du-Sud",
-    "2B": "Haute-Corse", "21": "Côte-d'Or", "22": "Côtes-d'Armor", "23": "Creuse", "24": "Dordogne",
-    "25": "Doubs", "26": "Drôme", "27": "Eure", "28": "Eure-et-Loir", "29": "Finistère", "30": "Gard",
-    "31": "Haute-Garonne", "32": "Gers", "33": "Gironde", "34": "Hérault", "35": "Ille-et-Vilaine",
-    "36": "Indre", "37": "Indre-et-Loire", "38": "Isère", "39": "Jura", "40": "Landes",
-    "41": "Loir-et-Cher", "42": "Loire", "43": "Haute-Loire", "44": "Loire-Atlantique", "45": "Loiret",
-    "46": "Lot", "47": "Lot-et-Garonne", "48": "Lozère", "49": "Maine-et-Loire", "50": "Manche",
-    "51": "Marne", "52": "Haute-Marne", "53": "Mayenne", "54": "Meurthe-et-Moselle", "55": "Meuse",
-    "56": "Morbihan", "57": "Moselle", "58": "Nièvre", "59": "Nord", "60": "Oise",
-    "61": "Orne", "62": "Pas-de-Calais", "63": "Puy-de-Dôme", "64": "Pyrénées-Atlantiques",
-    "65": "Hautes-Pyrénées", "66": "Pyrénées-Orientales", "67": "Bas-Rhin", "68": "Haut-Rhin", "69": "Rhône",
-    "70": "Haute-Saône", "71": "Saône-et-Loire", "72": "Sarthe", "73": "Savoie", "74": "Haute-Savoie",
-    "75": "Paris", "76": "Seine-Maritime", "77": "Seine-et-Marne", "78": "Yvelines", "79": "Deux-Sèvres",
-    "80": "Somme", "81": "Tarn", "82": "Tarn-et-Garonne", "83": "Var", "84": "Vaucluse",
-    "85": "Vendée", "86": "Vienne", "87": "Haute-Vienne", "88": "Vosges", "89": "Yonne",
-    "90": "Territoire de Belfort", "91": "Essonne", "92": "Hauts-de-Seine", "93": "Seine-Saint-Denis",
-    "94": "Val-de-Marne", "95": "Val-d'Oise", "971": "Guadeloupe", "972": "Martinique", "973": "Guyane",
-    "974": "La Réunion", "976": "Mayotte",
-}
 
 # Les noms de départements sont aussi des lieux reconnus (boucle d'enrichissement ville <-> département)
 # (mise à jour différée ci-dessous, après la définition de normalize_text)
@@ -575,41 +270,7 @@ def extract_domain_radical(domain):
 # ==============================================================================
 # V2.5 — Normalisation Téléphonique E.164 & Variantes de Recherche Booléennes
 # ==============================================================================
-_DIAL_CODE_TO_ISO = {
-    "33": "FR",
-    "1": "US",
-    "44": "GB",
-    "32": "BE",
-    "41": "CH",
-    "49": "DE",
-    "34": "ES",
-    "39": "IT",
-    "352": "LU",
-    "31": "NL",
-    "351": "PT",
-    "212": "MA",
-    "213": "DZ",
-    "216": "TN",
-    "81": "JP",
-    "82": "KR",
-    "61": "AU",
-    "55": "BR",
-}
 
-_ISO_TO_DIAL_CODE = {
-    "FR": "33",
-    "US": "1",
-    "CA": "1",
-    "GB": "44",
-    "BE": "32",
-    "CH": "41",
-    "DE": "49",
-    "ES": "34",
-    "IT": "39",
-    "LU": "352",
-    "NL": "31",
-    "PT": "351",
-}
 
 _PHONE_CANDIDATE_RE = re.compile(
     r"(?<!\d)(?:\+\d{1,3}[\s.-]?|00\d{1,3}[\s.-]?|0[1-9][\s.-]?)(?:\(?\d{1,4}\)?[\s.-]?){2,6}\d{2,4}(?!\d)"

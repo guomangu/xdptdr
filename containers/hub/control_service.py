@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""
+Couche de services unifiée du plan de contrôle — plan d'amélioration §1.2/§1.3.
+
+Point d'entrée unique partagé par l'API REST `/api/v1/control/*`
+(`routes/control_api_routes.py`) et la passerelle MCP (`app.dispatch_mcp`) :
+aucune logique métier dupliquée entre les deux façades.
+
+- Cycle de vie des enquêtes (liste/création/activation/export avec métriques)
+- Orchestration des jobs connecteurs (jobs asynchrones suivis en SSE, budget)
+- Coffre/arbre/pivots (état LLM, ajout d'entité, pivot, corrélation)
+- Pilotage UI via `ui_controller.UIController`
+- Gouvernance OPSEC via `opsec_router` + `tor_control`
+
+100 % bibliothèque standard Python 3.11. `app` n'est importé que dans les
+fonctions (évite tout import circulaire au démarrage).
+"""
+
+import hashlib
+import json
+import threading
+import time
+import uuid
+
+import agent_audit
+import apikeys
+import connector_result
+import export_service
+import keyless_cache
+import opsec_router
+import pivot_engine
+import sse_bus
+import ui_controller
+import vault
+from connectors import registry as connectors_registry
+
+
+# ---------------------------------------------------------------------------
+# Verrous de sécurité : actions destructives -> human_confirmed ou pending_approval
+# ---------------------------------------------------------------------------
+_PENDING_LOCK = threading.Lock()
+_PENDING_APPROVALS = []
+
+
+def require_human_confirmation(action: str, detail: dict = None) -> dict:
+    """Verrou de sécurité §1.5 : action sensible sans `human_confirmed=True`."""
+    entry = {
+        "id": "pend_" + uuid.uuid4().hex[:10],
+        "action": str(action)[:120],
+        "detail": detail if isinstance(detail, dict) else {},
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "status": "pending_approval",
+    }
+    with _PENDING_LOCK:
+        _PENDING_APPROVALS.append(entry)
+        _PENDING_APPROVALS[:] = _PENDING_APPROVALS[-50:]
+    try:
+        sse_bus.publish("_global", "control.ui.notify", {
+            "action": "notify",
+            "payload": {
+                "level": "warning",
+                "title": f"Approbation humaine requise : {entry['action']}",
+                "message": "Action de l'agent IA en attente de confirmation (human_confirmed=true).",
+            },
+        })
+    except Exception:
+        pass
+    return {"ok": False, "pending_approval": True, "approval": entry}
+
+
+def list_pending_approvals() -> dict:
+    with _PENDING_LOCK:
+        return {"ok": True, "pending": list(_PENDING_APPROVALS)}
+
+
+def resolve_pending_approval(approval_id: str, approved: bool) -> dict:
+    with _PENDING_LOCK:
+        for entry in _PENDING_APPROVALS:
+            if entry["id"] == approval_id:
+                entry["status"] = "approved" if approved else "rejected"
+                return {"ok": True, "approval": entry}
+    return {"ok": False, "error": "Approbation introuvable."}
+
+
+# ---------------------------------------------------------------------------
+# A. Cycle de vie des enquêtes
+# ---------------------------------------------------------------------------
+def _app():
+    import app
+    return app
+
+
+def _inv_metrics(inv: dict) -> dict:
+    inv_id = str(inv.get("id", ""))
+    try:
+        res = vault.search_vault(query="", inv_id=inv_id, limit=1)
+        findings = vault.get_vault_stats()
+        tree = vault.get_vault_tree(inv_id=inv_id)
+        stats = tree.get("stats", {})
+        payload = json.dumps({"id": inv_id, "target": inv.get("target", ""), "stats": stats}, ensure_ascii=False, sort_keys=True)
+        integrity = "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+        return {
+            "entities": int(stats.get("total_findings", 0) or 0),
+            "confidence_global": stats.get("reliability", {}).get("reliability_pct") if isinstance(stats.get("reliability"), dict) else None,
+            "integrity_hash": integrity,
+            "findings_total": findings.get("findings", 0),
+        }
+    except Exception as exc:
+        return {"entities": 0, "confidence_global": None, "integrity_hash": "", "error": str(exc)}
+
+
+def list_investigations() -> dict:
+    A = _app()
+    items = A.load_investigations()
+    ui = ui_controller.get_ui_controller().get_state()["ui"]
+    active = ui.get("active_inv_id") or (items[0].get("id", "") if items else "")
+    out = []
+    for inv in items:
+        out.append({
+            "id": inv.get("id", ""),
+            "title": inv.get("title", "") or inv.get("target", ""),
+            "target": inv.get("target", ""),
+            "tags": inv.get("tags", []),
+            "opsec_profile": inv.get("opsec_profile", "hybrid"),
+            "created_at": inv.get("created_at", ""),
+            "active": inv.get("id", "") == active,
+            "metrics": _inv_metrics(inv),
+        })
+    return {"ok": True, "investigations": out, "active_id": active, "count": len(out)}
+
+
+def create_investigation(body: dict) -> dict:
+    A = _app()
+    title = str(body.get("title", "")).strip()
+    target = str(body.get("target", "")).strip()
+    if not target:
+        return {"ok": False, "error": "Champ 'target' requis."}
+    tags = body.get("tags") if isinstance(body.get("tags"), list) else []
+    tags = [str(t)[:80] for t in tags][:32]
+    inv = {
+        "id": "inv_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4],
+        "title": title or target,
+        "target": target,
+        "tags": tags,
+        "opsec_profile": str(body.get("opsec_profile", "hybrid") or "hybrid"),
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "notes": "",
+    }
+    items = A.load_investigations()
+    items.insert(0, inv)
+    A.save_investigations(items)
+    activate_investigation(inv["id"])
+    A.log_activity("control", f"Dossier créé via API de contrôle : {inv['id']} ({target})")
+    return {"ok": True, "investigation": inv, **list_investigations()}
+
+
+def activate_investigation(inv_id: str) -> dict:
+    A = _app()
+    items = A.load_investigations()
+    found = next((i for i in items if i.get("id") == inv_id), None)
+    if not found:
+        return {"ok": False, "error": "Dossier introuvable.", "id": inv_id}
+    ui = ui_controller.get_ui_controller()
+    ui.update_state(active_inv_id=inv_id, active_view="dossiers")
+    ui.apply_command({"action": "navigate_view", "payload": {"view": "dossiers"}}, inv_id=inv_id)
+    try:
+        sse_bus.publish(inv_id, "investigation.activated", {"inv_id": inv_id, "target": found.get("target", "")})
+    except Exception:
+        pass
+    return {"ok": True, "active_id": inv_id, "target": found.get("target", "")}
+
+
+def export_investigation(inv_id: str, fmt: str = "json") -> dict:
+    A = _app()
+    items = A.load_investigations()
+    found = next((i for i in items if i.get("id") == inv_id), None)
+    if not found:
+        return {"ok": False, "error": "Dossier introuvable.", "id": inv_id}
+    fmt = str(fmt or "json").lower()
+    if fmt not in ("json", "html_bundle", "forensic_archive", "md"):
+        return {"ok": False, "error": f"Format non supporté : {fmt}"}
+    out_dir = A.DATA_DIR / "dossiers" / inv_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if fmt in ("json", "forensic_archive"):
+        raw = export_service.build_sealed_json_export(found, vault)
+        path = out_dir / f"export_{int(time.time())}.json"
+        path.write_bytes(raw)
+    else:
+        md = export_service.build_markdown_report(found, vault).encode("utf-8")
+        path = out_dir / f"export_{int(time.time())}.md"
+        path.write_bytes(md)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    A.log_activity("control", f"Export dossier {inv_id} ({fmt}) -> {path.name} sha256={digest[:16]}…")
+    return {"ok": True, "inv_id": inv_id, "format": fmt, "path": str(path), "sha256": digest, "size_bytes": path.stat().st_size}
+
+
+def delete_investigation(inv_id: str, human_confirmed: bool = False) -> dict:
+    A = _app()
+    if not human_confirmed:
+        return require_human_confirmation("delete_investigation", {"inv_id": inv_id})
+    items = [i for i in A.load_investigations() if i.get("id") != inv_id]
+    A.save_investigations(items)
+    return {"ok": True, "deleted": inv_id}
+
+
+# ---------------------------------------------------------------------------
+# B. Catalogue des connecteurs & jobs orchestrés
+# ---------------------------------------------------------------------------
+def _connector_catalog() -> list:
+    out = []
+    for desc in connectors_registry.list_connectors():
+        entry = dict(desc)
+        conn = next((c for c in connectors_registry.discover_connectors() if c.name == desc.get("name")), None)
+        entry["capabilities"] = {
+            "input_types": list(getattr(conn, "supported_types", ()) or desc.get("supported_types", [])),
+            "output_types": list(getattr(conn, "output_types", ()) or []),
+        }
+        entry["network_policy"] = getattr(conn, "opsec_route", "sentinel_dvpn") if conn else "sentinel_dvpn"
+        entry["health"] = conn.health() if conn is not None else {"status": "unknown"}
+        out.append(entry)
+    out.sort(key=lambda d: (d.get("effective_priority", 99), d.get("name", "")))
+    return out
+
+
+def list_connectors() -> dict:
+    return {"ok": True, "connectors": _connector_catalog(), "count": len(_connector_catalog())}
+
+
+_JOBS = {}
+_JOBS_LOCK = threading.Lock()
+
+
+def run_job(body: dict) -> dict:
+    """
+    Lance une collecte unifiée/ciblée (§1.3.B). Retourne immédiatement un
+    `job_id` si `async: true`, suivi en temps réel via SSE (`job.progress`,
+    `connector.*`). Respecte `max_budget` (requêtes externes) et
+    `recursive_depth` (pivots bornés par `pivot_engine`).
+    """
+    if not isinstance(body, dict):
+        return {"ok": False, "error": "Corps JSON requis."}
+    inv_id = str(body.get("investigation_id", "") or body.get("inv_id", "")).strip()
+    query = str(body.get("query", "")).strip()
+    entity_type = str(body.get("entity_type", "") or "auto").strip()
+    if not query:
+        return {"ok": False, "error": "Champ 'query' requis."}
+    connectors = body.get("connectors") if isinstance(body.get("connectors"), list) else []
+    connectors = [str(c)[:60] for c in connectors][:16]
+    recursive_depth = max(0, min(5, int(body.get("recursive_depth", 0) or 0)))
+    max_budget = max(1, min(200, int(body.get("max_budget", 15) or 15)))
+    do_async = bool(body.get("async", True))
+
+    if not entity_type or entity_type == "auto":
+        import keyless_providers
+        entity_type = keyless_providers.detect_observable(query)
+
+    job_id = "job_" + uuid.uuid4().hex[:12]
+    job = {
+        "job_id": job_id,
+        "inv_id": inv_id,
+        "query": query,
+        "entity_type": entity_type,
+        "connectors": connectors,
+        "recursive_depth": recursive_depth,
+        "max_budget": max_budget,
+        "status": "queued",
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "finished_at": "",
+        "budget_used": 0,
+        "results": [],
+        "errors": [],
+        "cancelled": False,
+    }
+    with _JOBS_LOCK:
+        _JOBS[job_id] = job
+        if len(_JOBS) > 128:
+            for k in list(_JOBS)[:64]:
+                if _JOBS[k].get("status") in ("done", "cancelled", "error"):
+                    del _JOBS[k]
+
+    if do_async:
+        threading.Thread(target=_run_job, args=(job_id,), daemon=True).start()
+        return {"ok": True, "job_id": job_id, "status": "accepted", "async": True}
+    _run_job(job_id)
+    with _JOBS_LOCK:
+        return {"ok": True, "job_id": job_id, **_JOBS[job_id]}
+
+
+def _publish_job(job_id: str, event: str, data: dict) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id) or {}
+    try:
+        sse_bus.publish(str(job.get("inv_id") or "_global"), event, {"job_id": job_id, **data})
+    except Exception:
+        pass
+
+
+def _run_job(job_id: str) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            return
+        job["status"] = "running"
+    _publish_job(job_id, "job.started", {"query": job["query"], "entity_type": job["entity_type"], "connectors": job["connectors"]})
+    try:
+        budget_used = 0
+        all_results = []
+        per_connector = {}
+        wanted = job["connectors"]
+        conns = connectors_registry.discover_connectors()
+        if wanted:
+            conns = [c for c in conns if c.name in wanted]
+        else:
+            conns = connectors_registry.get_connectors_for(job["entity_type"], keyless_only=False)
+        for conn in conns:
+            with _JOBS_LOCK:
+                if _JOBS.get(job_id, {}).get("cancelled"):
+                    break
+                if _JOBS[job_id]["budget_used"] >= job["max_budget"]:
+                    break
+            route = opsec_router.route_for(job["query"], connector=conn.name)
+            _publish_job(job_id, "connector.started", {"connector": conn.name, "query": job["query"], "opsec_route": route["route"], "level": route["level"]})
+            started = time.time()
+            try:
+                results = connectors_registry.run_connector_sync(conn, job["entity_type"], job["query"], {"inv_id": job["inv_id"], "opsec": route})
+            except Exception as exc:
+                results = []
+                with _JOBS_LOCK:
+                    _JOBS[job_id]["errors"].append(f"{conn.name}: {exc}")
+                _publish_job(job_id, "connector.failed", {"connector": conn.name, "error": str(exc)})
+            latency_ms = int((time.time() - started) * 1000)
+            all_results.extend(results)
+            for r in results:
+                _publish_job(job_id, "connector.entity_found", {"connector": conn.name, "entity": r.get("value") or r.get("observable_type"), "confidence": r.get("confidence")})
+            per_connector[conn.name] = {"count": len(results), "latency_ms": latency_ms}
+            with _JOBS_LOCK:
+                _JOBS[job_id]["budget_used"] += 1 + len(results)
+            _publish_job(job_id, "connector.completed", {"connector": conn.name, "count": len(results), "latency_ms": latency_ms})
+
+        ingest = connector_result.ingest_connector_results(
+            all_results, inv_id=job["inv_id"], target=job["query"],
+            sse_publish=(lambda i, e, d: sse_bus.publish(i, e, d)) if job["inv_id"] else None,
+            sse_event="connector.hit",
+        )
+
+        pivots = {"run": 0, "skipped": 0}
+        if job["recursive_depth"] > 0 and job["inv_id"]:
+            pivots = pivot_engine.expand_recursive(
+                job["inv_id"], job["entity_type"], job["query"],
+                max_depth=job["recursive_depth"], max_budget=max(1, job["max_budget"] - budget_used),
+                sse_publish=lambda i, e, d: sse_bus.publish(i, e, d),
+            )
+
+        with _JOBS_LOCK:
+            job = _JOBS[job_id]
+            job["status"] = "done"
+            job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            job["per_connector"] = per_connector
+            job["results_count"] = len(all_results)
+            job["stored"] = ingest.get("stored", 0)
+            job["ingested"] = ingest.get("ingested", 0)
+            job["pivots"] = pivots
+        _publish_job(job_id, "job.completed", {"results_count": len(all_results), "stored": ingest.get("stored", 0), "pivots": pivots})
+        if job["inv_id"]:
+            try:
+                vault.reclassify_investigation(inv_id=job["inv_id"])
+                sse_bus.publish(job["inv_id"], "tree.invalidated", {"inv_id": job["inv_id"], "stats": {"job": job_id}})
+            except Exception:
+                pass
+    except Exception as exc:
+        with _JOBS_LOCK:
+            if job_id in _JOBS:
+                _JOBS[job_id]["status"] = "error"
+                _JOBS[job_id]["errors"].append(str(exc))
+                _JOBS[job_id]["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _publish_job(job_id, "job.failed", {"error": str(exc)})
+
+
+def job_status(job_id: str) -> dict:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            return {"ok": False, "error": "Job introuvable.", "job_id": job_id}
+        return {"ok": True, "job": dict(job)}
+
+
+def cancel_job(job_id: str) -> dict:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            return {"ok": False, "error": "Job introuvable.", "job_id": job_id}
+        if job["status"] in ("done", "cancelled", "error"):
+            return {"ok": True, "job_id": job_id, "status": job["status"], "already_finished": True}
+        job["cancelled"] = True
+        job["status"] = "cancelled"
+        job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    _publish_job(job_id, "job.cancelled", {})
+    return {"ok": True, "job_id": job_id, "status": "cancelled"}
+
+
+# ---------------------------------------------------------------------------
+# C. Coffre, arbre & pivots
+# ---------------------------------------------------------------------------
+def vault_state(inv_id: str) -> dict:
+    """État structuré complet du coffre, consommable directement par un LLM (§1.3.C)."""
+    tree = vault.get_vault_tree(inv_id=inv_id)
+    graph = vault.get_graph_data(inv_id=inv_id)
+    correlations = vault.get_critical_correlations(inv_id=inv_id)
+    stats = vault.get_vault_stats()
+    payload = json.dumps({"nodes": graph.get("nodes", []), "edges": graph.get("edges", [])}, ensure_ascii=False, sort_keys=True)
+    return {
+        "ok": True,
+        "inv_id": inv_id,
+        "target": tree.get("target", ""),
+        "stats": tree.get("stats", {}),
+        "vault_stats": stats,
+        "tree": tree.get("tree", []),
+        "nodes": graph.get("nodes", []),
+        "edges": graph.get("edges", []),
+        "timeline": graph.get("timeline", []),
+        "correlations": correlations,
+        "entropy_score": tree.get("stats", {}).get("reliability", {}),
+        "integrity_hash": "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+    }
+
+
+def add_vault_entity(inv_id: str, entity: dict) -> dict:
+    """Ajoute/fusionne une entité-preuve avec attribution explicite (§1.3.C)."""
+    if not isinstance(entity, dict):
+        return {"ok": False, "error": "Entité invalide."}
+    value = str(entity.get("value", "")).strip()
+    if not value:
+        return {"ok": False, "error": "Champ 'value' requis."}
+    etype = str(entity.get("type", "keyword") or "keyword")
+    try:
+        confidence = max(0.0, min(1.0, float(entity.get("confidence", 0.7))))
+    except (TypeError, ValueError):
+        confidence = 0.7
+    source = str(entity.get("source", "ai_agent") or "ai_agent")[:40]
+    reasoning = str(entity.get("reasoning", ""))[:2000]
+    A = _app()
+    items = A.load_investigations()
+    inv = next((i for i in items if i.get("id") == inv_id), None)
+    target = (inv or {}).get("target", "") or value
+    item = {
+        "source": source,
+        "title": f"[{source}] {etype}: {value}"[:220],
+        "value": value,
+        "url": str(entity.get("url", "") or ""),
+        "snippet": reasoning,
+        "engine": source,
+        "category": str(entity.get("category", "web") or "web"),
+        "tags": [f"src:{source}", "qual:ai_agent", f"type:{etype}"],
+        "confidence": confidence,
+    }
+    stored = vault.store_findings(inv_id, target, [item])
+    try:
+        vault.reclassify_investigation(inv_id=inv_id)
+    except Exception:
+        pass
+    try:
+        sse_bus.publish(inv_id, "finding.upserted", {"inv_id": inv_id, "finding": item, "source": source})
+        sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"ai_entity": value[:80]}})
+    except Exception:
+        pass
+    agent_audit.log_call(actor=source, tool="add_vault_evidence", params={"inv_id": inv_id, "type": etype, "value": value[:120]}, result={"stored": stored}, scope="analyst")
+    return {"ok": True, "stored": stored, "inv_id": inv_id, "entity": {"type": etype, "value": value, "confidence": confidence, "source": source}}
+
+
+def pivot_on_node(inv_id: str, node_id: str, connectors: list = None) -> dict:
+    """Exécute un playbook de pivot sur un nœud du coffre (§1.3.C)."""
+    res = vault.search_vault(query="", inv_id=inv_id, limit=500)
+    node = next((f for f in res.get("findings", []) if str(f.get("id")) == str(node_id)), None)
+    if node is None:
+        graph = vault.get_graph_data(inv_id=inv_id)
+        node = next((n for n in graph.get("nodes", []) if str(n.get("id")) == str(node_id)), None)
+    if node is None:
+        return {"ok": False, "error": "Nœud introuvable.", "node_id": node_id}
+    etype = str(node.get("data_type") or node.get("type") or "type:keyword")
+    raw = str(node.get("value") or node.get("url") or node.get("title") or "")
+    import pivot_playbooks
+    plan = pivot_playbooks.plan_pivot_playbook(etype, raw, core_entity=str(node.get("target") or ""))
+    out = pivot_engine.run_bounded_playbook(
+        inv_id, plan, connectors=connectors,
+        sse_publish=lambda i, e, d: sse_bus.publish(i, e, d),
+    )
+    return {"ok": True, "node_id": node_id, "plan": {k: plan.get(k) for k in ("entity_type", "entity_norm", "connectors", "skipped", "skip_reason")}, "execution": out}
+
+
+def correlate(inv_id: str) -> dict:
+    """Force une passe de corrélation + recalcul taxonomie/arbre (§1.3.C)."""
+    res = vault.reclassify_investigation(inv_id=inv_id)
+    corr = vault.get_critical_correlations(inv_id=inv_id)
+    tree = vault.get_vault_tree(inv_id=inv_id)
+    try:
+        sse_bus.publish(inv_id or "_global", "tree.invalidated", {"inv_id": inv_id, "stats": {"correlate": True}})
+    except Exception:
+        pass
+    return {"ok": True, "inv_id": inv_id, "reclassified": res.get("reclassified", 0), "correlations": corr, "stats": tree.get("stats", {})}
+
+
+# ---------------------------------------------------------------------------
+# D. Pilotage UI (UIController -> SSE control.*)
+# ---------------------------------------------------------------------------
+def ui_state() -> dict:
+    return ui_controller.get_ui_controller().get_state()
+
+
+def ui_command(command: dict, inv_id: str = "") -> dict:
+    return ui_controller.get_ui_controller().apply_command(command, inv_id=inv_id)
+
+
+def ui_ack(event_id, inv_id: str = "") -> dict:
+    return ui_controller.get_ui_controller().ack(event_id, inv_id=inv_id)
+
+
+# ---------------------------------------------------------------------------
+# E. Santé système & OPSEC
+# ---------------------------------------------------------------------------
+CONTAINER_NAMES = ("hub", "sentinel", "tor", "spiderfoot", "darkweb", "socmint", "netrecon", "forensics", "renderer")
+
+
+def system_health() -> dict:
+    """Agrège l'état des 9 conteneurs, IP de sortie Sentinel, circuit Tor, cache keyless (§1.3.E)."""
+    A = _app()
+    health = A.get_global_health()
+    services = health.get("services", {}) if isinstance(health, dict) else {}
+    tor = {
+        "socks5_available": opsec_router.tor_available(),
+        "control_available": opsec_router.tor_control_available(),
+    }
+    try:
+        mgr = __import__("tor_control").get_tor_manager()
+        tor["renew_count"] = mgr.renew_count
+        tor["cooldown_sec"] = mgr.cooldown
+    except Exception:
+        pass
+    try:
+        cache_stats = keyless_cache.get_cache().stats()
+    except Exception:
+        cache_stats = {}
+    containers = []
+    port_map = {
+        "hub": 8090, "sentinel": 3845, "tor": 9050, "spiderfoot": 5001,
+        "darkweb": 8094, "socmint": 8091, "netrecon": 8095, "forensics": 8093, "renderer": 8092,
+    }
+    for name in CONTAINER_NAMES:
+        svc = services.get(name, {}) if isinstance(services, dict) else {}
+        containers.append({
+            "name": name,
+            "port": port_map.get(name),
+            "up": bool(svc.get("up", svc.get("ok", False))) if isinstance(svc, dict) else False,
+            "detail": svc if isinstance(svc, dict) else {},
+        })
+    sentinel_ip = None
+    if isinstance(services.get("sentinel"), dict):
+        sentinel_ip = services["sentinel"].get("public_ip", {}).get("ip") if isinstance(services["sentinel"].get("public_ip"), dict) else None
+    return {
+        "ok": True,
+        "containers": containers,
+        "sentinel_exit_ip": sentinel_ip,
+        "tor": tor,
+        "keyless_cache": cache_stats,
+        "keyless_cache_hit_rate": (cache_stats or {}).get("hit_rate", None),
+        "vault": vault.get_vault_stats(),
+        "opsec_policy": opsec_router.get_policy(),
+        "ui": ui_controller.get_ui_controller().get_state()["ui"],
+    }
+
+
+def opsec_rotate_tor() -> dict:
+    """SIGNAL NEWNYM + vérification du changement d'IP de sortie (§1.3.E)."""
+    A = _app()
+    before = None
+    try:
+        health = A.get_global_health()
+        sentinel = (health.get("services", {}) or {}).get("sentinel", {})
+        pip = sentinel.get("public_ip", {})
+        before = pip.get("ip") if isinstance(pip, dict) else None
+    except Exception:
+        pass
+    res = opsec_router.rotate_tor_circuit(wait=False)
+    after = before
+    try:
+        health = A.get_global_health()
+        sentinel = (health.get("services", {}) or {}).get("sentinel", {})
+        pip = sentinel.get("public_ip", {})
+        after = pip.get("ip") if isinstance(pip, dict) else None
+    except Exception:
+        pass
+    out = {"ok": bool(res.get("ok")), "ip_before": before, "ip_after": after, "ip_changed": bool(before and after and before != after), **res}
+    try:
+        sse_bus.publish("_global", "opsec.alert", {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "action": "rotate_tor", **out})
+    except Exception:
+        pass
+    return out
+
+
+def opsec_set_policy(mode: str, connector: str = "", human_confirmed: bool = False) -> dict:
+    """Définit le mode réseau global/par connecteur ; `clearnet` exige human_confirmed (§1.5)."""
+    mode = str(mode or "").strip().lower()
+    if mode == "clearnet" and not human_confirmed:
+        return require_human_confirmation("opsec_policy_clearnet", {"mode": mode, "connector": connector})
+    if mode == "clearnet":
+        import opsec_router as _opr
+        with _opr._lock:
+            if connector:
+                _opr._connector_policies[str(connector)] = "clearnet"
+            else:
+                _opr._global_policy = "clearnet"
+        return {"ok": True, "policy": "clearnet", "connector": connector or "*", "human_confirmed": True}
+    return opsec_router.set_policy(mode, connector=connector)
+
+
+# ---------------------------------------------------------------------------
+# F. Audit des appels agent (enveloppe partagée REST/MCP)
+# ---------------------------------------------------------------------------
+def audited_call(actor: str, scope: str, tool: str, fn, params: dict = None):
+    """Exécute `fn` en journalisant l'appel dans agent_audit.jsonl (append-only)."""
+    started = time.time()
+    try:
+        result = fn()
+        ok = not (isinstance(result, dict) and result.get("ok") is False)
+        entry = agent_audit.log_call(actor=actor, tool=tool, params=params or {}, result=result if isinstance(result, dict) else {"value": result}, duration_ms=(time.time() - started) * 1000.0, scope=scope, ok=ok)
+        if isinstance(result, dict):
+            result.setdefault("audit_id", entry.get("ts", ""))
+        return result
+    except Exception as exc:
+        agent_audit.log_call(actor=actor, tool=tool, params=params or {}, result=str(exc), duration_ms=(time.time() - started) * 1000.0, scope=scope, ok=False)
+        return {"ok": False, "error": str(exc)}
+
+
+def authorize(headers, required_scope: str) -> dict:
+    """Autorise la requête (header X-Agent-Token) pour le scope requis."""
+    token = ""
+    try:
+        token = str(headers.get("X-Agent-Token", "") or headers.get("x-agent-token", "") or "")
+    except AttributeError:
+        token = ""
+    return apikeys.authorize_token(token, required_scope=required_scope)
+
+
+# ---------------------------------------------------------------------------
+# G. Façade MCP : aucun logique métier ici, délégation à la couche de services (§1.5)
+# ---------------------------------------------------------------------------
+def _seal_and_export(args: dict) -> dict:
+    inv_id = str(args.get("inv_id", "")).strip()
+    fmt = str(args.get("format", "json") or "json")
+    if not inv_id:
+        return {"ok": False, "error": "inv_id requis."}
+    out = export_investigation(inv_id, fmt)
+    if not out.get("ok"):
+        return out
+    try:
+        import evidence_sealer
+        verif = evidence_sealer.build_verifiable_export(inv_id, "json" if fmt in ("json", "forensic_archive") else "md")
+        out["verifiable_export"] = {k: verif.get(k) for k in ("ok", "path", "sha256", "custody")}
+    except Exception as exc:
+        out["verifiable_export"] = {"ok": False, "error": str(exc)}
+    return out
+
+
+def mcp_tool_handlers(actor: str = "mcp_agent") -> dict:
+    """Outils MCP du plan de contrôle, délégués à la couche de services + audités."""
+    def wrap(scope, tool, fn):
+        def _h(args):
+            args = args if isinstance(args, dict) else {}
+            return audited_call(actor, scope, tool, lambda: fn(args), params=args)
+        return _h
+
+    return {
+        "list_connectors": wrap("read_only", "list_connectors", lambda a: list_connectors()),
+        "run_investigation_job": wrap("analyst", "run_investigation_job", lambda a: run_job({
+            "investigation_id": str(a.get("investigation_id", "") or a.get("inv_id", "")),
+            "query": str(a.get("query", "")),
+            "entity_type": str(a.get("entity_type", "auto") or "auto"),
+            "connectors": a.get("connectors") if isinstance(a.get("connectors"), list) else [],
+            "recursive_depth": a.get("recursive_depth", 2),
+            "max_budget": a.get("max_budget", 15),
+            "async": bool(a.get("async", True)),
+        })),
+        "pivot_on_entity": wrap("analyst", "pivot_on_entity", lambda a: pivot_on_node(
+            str(a.get("inv_id", "")), str(a.get("node_id", "")),
+            connectors=a.get("connectors") if isinstance(a.get("connectors"), list) else None,
+        )),
+        "add_vault_evidence": wrap("analyst", "add_vault_evidence", lambda a: add_vault_entity(
+            str(a.get("inv_id", "")), a.get("entity") if isinstance(a.get("entity"), dict) else {},
+        )),
+        "control_ui_view": wrap("ui_pilot", "control_ui_view", lambda a: ui_command(
+            {"action": str(a.get("action", "")), "payload": a.get("payload") if isinstance(a.get("payload"), dict) else {}},
+            inv_id=str(a.get("inv_id", "")),
+        )),
+        "highlight_graph_node": wrap("ui_pilot", "highlight_graph_node", lambda a: ui_command(
+            {"action": "focus_node", "payload": {
+                "view": "graph",
+                "node_id": str(a.get("node_id", "")),
+                "zoom": a.get("zoom", 1.4),
+                "open_inspector": bool(a.get("open_inspector", True)),
+                "banner": a.get("banner") if isinstance(a.get("banner"), dict) else {},
+            }},
+            inv_id=str(a.get("inv_id", "")),
+        )),
+        "rotate_tor_circuit": wrap("admin_opsec", "rotate_tor_circuit", lambda a: opsec_rotate_tor()),
+        "seal_and_export_dossier": wrap("analyst", "seal_and_export_dossier", _seal_and_export),
+    }
+
+
+def mcp_resources() -> dict:
+    """MCP Resources `xdptdr://…` (§1.5), déléguées à la couche de services."""
+    def _active_inv_id() -> str:
+        return ui_controller.get_ui_controller().get_state()["ui"].get("active_inv_id", "")
+
+    return {
+        "xdptdr://ui/state": lambda: ui_state(),
+        "xdptdr://investigations/active": lambda: list_investigations(),
+        "xdptdr://vault/active/graph": lambda: vault_state(_active_inv_id()),
+        "xdptdr://system/health": lambda: system_health(),
+    }

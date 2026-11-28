@@ -64,6 +64,21 @@ def handle_sse_stream(handler, inv_id: str, last_event_id_raw: str = "0") -> Non
         pass
 
 
+def dispatch_get(handler, parsed, qs) -> bool:
+    """
+    Plan d'amélioration §2.1 : délègue le routage GET au package `routes/`
+    (montage des routeurs depuis `app.HubHandler`). Retourne True si traité.
+    """
+    from routes import dispatch_get as _dispatch
+    return _dispatch(handler, parsed, qs)
+
+
+def dispatch_post(handler, parsed, body) -> bool:
+    """Idem pour POST (package `routes/`)."""
+    from routes import dispatch_post as _dispatch
+    return _dispatch(handler, parsed, body)
+
+
 def handle_export_investigation(handler, inv_id: str, fmt: str, load_investigations_fn, vault_mod) -> None:
     """Exporte un dossier scellé au format JSON ou Markdown."""
     items = load_investigations_fn()

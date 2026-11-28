@@ -322,3 +322,48 @@ def aggregate_confidence(confidences) -> float:
             ci = 0.0
         c *= (1.0 - ci)
     return round(1.0 - c, 6)
+
+
+# --- Plan d'amélioration §4.3 : corrélation multi-axes & typage des arêtes ---
+EDGE_CONFIRMED_THRESHOLD = 0.85
+EDGE_PROBABLE_THRESHOLD = 0.60
+
+
+def aggregate_confidence_axes(axes) -> float:
+    """
+    Score de corrélation multi-axes C(u, v) = 1 - prod(1 - w_i * s_i),
+    où chaque axe i apporte une similarité s_i ∈ [0, 1] pondérée par sa
+    fiabilité w_i ∈ [0, 1] (identifiant exact, hash d'avatar, clé PGP,
+    infrastructure ASN/certificat TLS, fenêtre temporelle).
+    `axes` : itérable de (s_i, w_i) ou de dicts {"similarity": s, "weight": w}.
+    """
+    c = 1.0
+    for item in axes or []:
+        try:
+            if isinstance(item, dict):
+                s = float(item.get("similarity", item.get("s", 0.0)))
+                w = float(item.get("weight", item.get("w", 1.0)))
+            else:
+                s, w = float(item[0]), float(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        s = max(0.0, min(1.0, s))
+        w = max(0.0, min(1.0, w))
+        c *= (1.0 - w * s)
+    return round(1.0 - c, 6)
+
+
+def classify_edge_label(confidence) -> str:
+    """
+    Typage des arêtes du graphe (§4.3) :
+    `confirmed` (C >= 0.85), `probable` (0.60 <= C < 0.85), `hypothesis` (C < 0.60).
+    """
+    try:
+        c = max(0.0, min(1.0, float(confidence)))
+    except (TypeError, ValueError):
+        c = 0.0
+    if c >= EDGE_CONFIRMED_THRESHOLD:
+        return "confirmed"
+    if c >= EDGE_PROBABLE_THRESHOLD:
+        return "probable"
+    return "hypothesis"

@@ -53,7 +53,18 @@ osint/
 │   │   ├── connector_result.py                # LOT 2/5 : contrat ConnectorResult + ingestion native Coffre/SSE
 │   │   ├── vault_storage.py                   # LOT 5 : couche pure d'accès SQLite (WAL) extraite de vault.py
 │   │   └── connectors/                        # LOT 5 : plugins auto-découverts (base.py, registry.py, keyless_net.py, darkweb_search.py, netrecon.py)
-│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 9 outils OSINT (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
+│   │   │                                          # Plan §3.3 : + socmint_adapter.py, forensics_adapter.py, renderer_adapter.py, spiderfoot_adapter.py, deep_webcheck_adapter.py (SSE connector.*)
+│   │   ├── routes/                            # Plan §2.2.1 : routeurs HTTP extraits de app.py (system/investigations/vault/connectors/control_api_routes), montés via http_router.dispatch_*
+│   │   ├── ui_controller.py                   # Plan §1.3.D : UIController (état UI + commandes control.ui.* en SSE)
+│   │   ├── control_service.py                 # Plan §1.2 : couche de services unifiée (REST /api/v1/control/* et MCP partagent la même logique)
+│   │   ├── agent_audit.py                     # Plan §1.5 : journal append-only hub-data/agent_audit.jsonl des appels agents IA
+│   │   ├── opsec_router.py                    # Plan §6 : classification LEVEL_1/2/3, fail-closed .onion, auto-NEWNYM sur 403/429
+│   │   ├── evidence_sealer.py                 # Plan §5 : preuve scellée (custody_chain.jsonl append-only)
+│   │   ├── pivot_engine.py                    # Plan §4 : pivots récursifs bornés (τ_H=0.65, profondeur, budget, single-flight)
+│   │   ├── tree_scoring.py / tree_builder.py  # Plan §2.2.4 : éclatement de tree_engine.py (façade)
+│   │   ├── vault_entities.py / vault_timeline.py / vault_graph.py  # Plan §2.2.2 : éclatement de vault.py (façade)
+│   │   ├── data/taxonomy_rules.json           # Plan §2.2.3 : règles déclaratives externalisées de taxonomy.py
+│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 17 outils OSINT + 4 resources xdptdr:// (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
 │   │   ├── index.html                         # Coque HTML modulaire (≤ 500 lignes) : Topbar, Rail gauche, Investigation 3 blocs, Coffre & Archives, Rail droit
 │   │   └── static/                            # Interface orientée composants (zéro bundler, live-mounted, ≤ 500 lignes par fichier)
 │   │       ├── css/                           # 01-base.css, 02-layout.css, 03-investigation.css, 04-vault-graph.css
@@ -101,7 +112,7 @@ osint/
 │       └── provider-config.yaml               # sources subfinder 100 % passives sans clé
 │       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
-├── tests/                                     # 13 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
+├── tests/                                     # 25 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
 │   ├── test_taxonomy.py
 │   ├── test_tree_engine.py
 │   ├── test_vault_integrity.py
@@ -124,6 +135,11 @@ osint/
 │   ├── test_renderer_singlefile.py            # LOT 6 : SingleFile gzip+SHA-256, /inspect-local, profils compose
 │   ├── test_zero_key_pivot.py                 # LOT 7 : playbook zero_key_auto_pivot + confiance agrégée
 │   └── test_netrecon_parser.py                # LOT 8 : JSONL httpx -> ConnectorResult -> raw_extractor/Coffre
+│   │   ├── test_control_api_ui_sync.py              # §1 Sprint 2 : /api/v1/control/* + UIController + synchro SSE control.* + pivots bornés + opsec_router
+│   │   ├── test_mcp_control_plane.py                # §1.5 Sprint 3 : MCP resources xdptdr://, 8 outils de contrôle, scopes, audit
+│   │   ├── test_worker_adapters.py                  # §3 Sprint 4 : adaptateurs BaseConnector des workers + enveloppe §3.2 + SSE connector.*
+│   │   ├── test_forensic_custody_chain.py            # §5/§6 Sprint 6 : evidence_sealer.py (custody chain) + opsec_router fail-closed
+│   │   └── test_facades.py                          # §2 Sprint 1 : façades de ré-exportation (routes/, vault_*.py, tree_*.py, taxonomy_rules.json)
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations

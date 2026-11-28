@@ -9,6 +9,7 @@ Gestionnaire centralisé de clés API OSINT (`hub-data/api_keys.json`, permissio
 import json
 import os
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -98,6 +99,108 @@ def save_keys(payload):
     res["ok"] = True
     res["changed"] = changed
     return res
+
+
+# --- Plan d'amélioration §1.5 : scopes granulaires & tokens d'agents IA ---
+# Un token d'agent est stocké uniquement sous forme de hash SHA-256 dans
+# `hub-data/agent_tokens.json` (0600) ; le token en clair n'est renvoyé qu'à
+# la création. Scopes : read_only < analyst < ui_pilot, admin_opsec transversal.
+SCOPES = ("read_only", "analyst", "ui_pilot", "admin_opsec")
+
+AGENT_TOKENS_FILE = DATA_DIR / "agent_tokens.json"
+_TOKENS_LOCK = threading.Lock()
+
+
+def _hash_token(token: str) -> str:
+    import hashlib
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+
+def _load_tokens():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not AGENT_TOKENS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(AGENT_TOKENS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_tokens(data):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = AGENT_TOKENS_FILE.with_suffix(".json.tmp")
+    with _TOKENS_LOCK:
+        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, AGENT_TOKENS_FILE)
+
+
+def issue_agent_token(name: str, scopes=None) -> dict:
+    """Crée un token d'agent IA. Le token en clair n'est retourné qu'une seule fois."""
+    import secrets
+    clean_scopes = [s for s in (scopes or []) if s in SCOPES] or ["read_only"]
+    token = "xdptdr_" + secrets.token_urlsafe(24)
+    token_id = _hash_token(token)[:16]
+    tokens = _load_tokens()
+    tokens[token_id] = {
+        "name": str(name or "agent")[:80],
+        "scopes": clean_scopes,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _save_tokens(tokens)
+    return {"ok": True, "token_id": token_id, "token": token, "name": tokens[token_id]["name"], "scopes": clean_scopes}
+
+
+def revoke_agent_token(token_id: str) -> dict:
+    tokens = _load_tokens()
+    existed = str(token_id) in tokens
+    if existed:
+        del tokens[str(token_id)]
+        _save_tokens(tokens)
+    return {"ok": True, "revoked": existed}
+
+
+def list_agent_tokens() -> dict:
+    tokens = _load_tokens()
+    return {
+        "ok": True,
+        "scopes": list(SCOPES),
+        "tokens": [
+            {"token_id": tid, "name": t.get("name", ""), "scopes": t.get("scopes", []), "created_at": t.get("created_at", "")}
+            for tid, t in tokens.items()
+        ],
+    }
+
+
+def has_scope(granted, required: str) -> bool:
+    granted = set(granted or [])
+    if "admin_opsec" in granted:
+        return True
+    return str(required) in granted
+
+
+def authorize_token(token: str, required_scope: str = "read_only") -> dict:
+    """
+    Autorise un token d'agent pour un scope requis. Si aucun token n'est
+    configuré (instance locale 127.0.0.1), autorise l'opérateur local avec le
+    scope maximal (rétrocompatibilité) ; sinon vérifie le hash du token.
+    """
+    tokens = _load_tokens()
+    if not tokens:
+        return {"ok": True, "actor": "local_operator", "scope": "admin_opsec", "token_id": "", "note": "no_agent_tokens_configured"}
+    if not token:
+        return {"ok": False, "error": "Token agent requis (header X-Agent-Token).", "scope": required_scope}
+    token_id = _hash_token(token)[:16]
+    entry = tokens.get(token_id)
+    if not entry:
+        return {"ok": False, "error": "Token agent invalide.", "scope": required_scope}
+    if not has_scope(entry.get("scopes", []), required_scope):
+        return {"ok": False, "error": f"Scope insuffisant : '{required_scope}' requis, accordé(s) : {entry.get('scopes', [])}", "scope": required_scope}
+    return {"ok": True, "actor": entry.get("name", token_id), "scope": required_scope, "token_id": token_id}
 
 
 def sync_keys_to_spiderfoot(sf_url, http_json_fn):
