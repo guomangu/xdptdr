@@ -5,10 +5,13 @@ FROM docker.io/library/alpine:3.20
 
 RUN apk add --no-cache tor && \
     mkdir -p /etc/tor /var/lib/tor && \
-    printf "SocksPort 127.0.0.1:9050\nDataDirectory /tmp/tor-data\nAvoidDiskWrites 1\nClientOnly 1\nLog notice stdout\n" > /etc/tor/torrc && \
+    printf "SocksPort 0.0.0.0:9050\nControlPort 0.0.0.0:9051\nCookieAuthentication 0\nMaxCircuitDirtiness 60\nDataDirectory /tmp/tor-data\nAvoidDiskWrites 1\nClientOnly 1\nLog notice stdout\n" > /etc/tor/torrc && \
     chown -R tor:tor /var/lib/tor /etc/tor/torrc
 
 USER tor
-EXPOSE 9050
+# Aucun port publié sur l'hôte (network_mode service:sentinel-dvpn) :
+# 9050 (SOCKS5h) et 9051 (ControlPort ; CookieAuthentication 0 acceptable
+# uniquement car le conteneur reste confiné au namespace interne du stack).
+EXPOSE 9050 9051
 
 ENTRYPOINT ["/bin/sh", "-c", "mkdir -p /tmp/tor-data && chmod 700 /tmp/tor-data && exec tor -f /etc/tor/torrc"]

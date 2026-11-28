@@ -25,6 +25,8 @@ COPY investigation_service.py /opt/osint-hub/investigation_service.py
 COPY http_router.py /opt/osint-hub/http_router.py
 COPY deep_sources.py /opt/osint-hub/deep_sources.py
 COPY darkweb.py /opt/osint-hub/darkweb.py
+COPY tor_control.py /opt/osint-hub/tor_control.py
+COPY keyless_cache.py /opt/osint-hub/keyless_cache.py
 COPY app.py /opt/osint-hub/app.py
 COPY index.html /opt/osint-hub/index.html
 COPY static /opt/osint-hub/static
