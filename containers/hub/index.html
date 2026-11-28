@@ -2469,6 +2469,7 @@ function renderPortraitCard(containerId, portrait) {
       </div>
       <div class="row" style="gap:8px;">
         <span class="chance-meter"><span class="chance-track"><span class="chance-fill" style="width:${Math.min(100, Math.max(5, domPct))}%; background:${domCol};"></span></span><span style="color:${domCol};">${domPct}% chance</span></span>
+        ${portrait.reliability && portrait.reliability.sources_total ? `<span class="chance-meter" title="Fiabilité quantifiée de la chaîne tags -> sources -> profil (${portrait.reliability.validated_sum} tags validés, ${portrait.reliability.sources_corroborated}/${portrait.reliability.sources_total} sources corroborées)"><span class="chance-track"><span class="chance-fill" style="width:${portrait.reliability.reliability_pct}%; background:${portrait.reliability.reliability_pct >= 75 ? '#00ba7c' : (portrait.reliability.reliability_pct >= 45 ? '#ffad1f' : '#71767b')};"></span></span><span>🔗 ${portrait.reliability.reliability_pct}%</span></span>` : ''}
         <span class="badge b-info">${portrait.total_findings} traces</span>
         ${portrait.unresolved_conflicts ? `<span class="badge b-warn" style="cursor:pointer;" onclick="openGraphForInv('${esc(portrait.inv_id || '')}')">⚖️ ${portrait.unresolved_conflicts} conflit(s)</span>` : ''}
       </div>
@@ -3993,6 +3994,18 @@ async function loadFluxFeed() {
 
 function renderFluxSignal(stats) {
   renderSignalBar('flux-signal', stats);
+  // Chaîne de fiabilité quantifiée : tags -> sources -> profils -> résultats
+  const rel = stats.reliability;
+  if (rel && rel.sources_total) {
+    const el = document.getElementById('flux-signal');
+    if (el) {
+      const col = rel.reliability_pct >= 75 ? 'var(--ok)' : (rel.reliability_pct >= 45 ? 'var(--warn)' : 'var(--muted)');
+      el.insertAdjacentHTML('beforeend', `<div class="row" style="gap:8px; margin-top:6px; font-size:0.76rem; flex-wrap:wrap;">
+        <span class="badge b-info" title="Fiabilité globale de la chaîne tags -> sources -> profils">🔗 Chaîne : <strong style="color:${col};">${rel.reliability_pct}%</strong></span>
+        <span class="muted">${rel.sources_total} sources · ${rel.sources_corroborated} corroborées · ${rel.validated_sum} tags validés · ${rel.tags_sum} tags</span>
+      </div>`);
+    }
+  }
 }
 
 function renderFluxConflicts(conflicts) {
@@ -4090,7 +4103,7 @@ function renderFluxCard(lf) {
           <span class="src-title">${lf.url ? `<a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value || '—')}</span>
           <span class="conf-badge ${cls}" title="Confiance C(v)">🎯 ${pct}%</span>
         </div>
-        <div class="src-sub">${esc(host || '')}${host && lf.engine ? ' · ' : ''}${esc(lf.engine || lf.source || '')}${lf.observed_at ? ' · 🕒 ' + esc(String(lf.observed_at).slice(0, 16)) : ''}</div>
+        <div class="src-sub">${esc(host || '')}${host && lf.engine ? ' · ' : ''}${esc(lf.engine || lf.source || '')}${lf.observed_at ? ' · 🕒 ' + esc(String(lf.observed_at).slice(0, 16)) : ''}${(lf.tags_count || chips.length) ? ` · 🏷 ${lf.tags_count || chips.length} tags` : ''}</div>
         ${lf.snippet ? `<div class="src-snippet">${esc(lf.snippet)}</div>` : ''}
         ${chipsHtml ? `<div class="micro-tags">${chipsHtml}</div>` : ''}
         ${rawTagsHtml}

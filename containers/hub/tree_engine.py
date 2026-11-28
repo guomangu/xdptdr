@@ -943,6 +943,7 @@ def resolve_identity_clusters(fam_items, relations, family_key="family:ecosystem
             "primary_finding_id": best["id"],
             "primary_target": _best_pivot_target(best, target_spec),
             "items": grp,
+            "reliability": _cluster_reliability(grp),
         })
 
     return clusters
@@ -1154,6 +1155,7 @@ def _sort_leaves(items):
 
 def _format_leaf(item):
     """Sérialisation légère d'une feuille pour le JSON de l'arbre."""
+    chips = taxonomy.build_display_chips(item)
     return {
         "id": item.get("id", ""),
         "inv_id": item.get("inv_id", ""),
@@ -1191,8 +1193,40 @@ def _format_leaf(item):
         "closed_at_ext": item.get("closed_at_ext", ""),
         "external_uid": item.get("external_uid", ""),
         "ref_year": item.get("ref_year", ""),
-        "display_chips": taxonomy.build_display_chips(item),
+        "display_chips": chips,
+        "tags_count": len(chips),
     }
+
+
+def _cluster_reliability(items):
+    """
+    Fiabilité quantifiée d'un groupe (cluster DSU ou profil) — chaîne tags -> sources -> profil :
+    moyenne des C(v) (0.55) + somme des tags validés /8 (0.30) + diversité des sources /4 (0.15).
+    """
+    items = list(items or [])
+    if not items:
+        return {"reliability_pct": 0, "sources_count": 0, "validated_sum": 0, "tags_sum": 0, "max_confidence": 0.0}
+    confs = [float(i.get("confidence") or 0.0) for i in items]
+    validated_sum = sum(int(i.get("validated_count") or 0) for i in items)
+    tags_sum = sum(len(i.get("tags_list") or i.get("tags") or []) for i in items)
+    sources = {str(i.get("src_tag") or i.get("source") or "").strip() for i in items}
+    sources.discard("")
+    avg_conf = sum(confs) / len(confs)
+    rel = min(1.0, avg_conf * 0.55 + min(1.0, validated_sum / 8.0) * 0.30 + min(1.0, len(sources) / 4.0) * 0.15)
+    return {
+        "reliability_pct": round(rel * 100),
+        "sources_count": len(sources),
+        "validated_sum": int(validated_sum),
+        "tags_sum": int(tags_sum),
+        "max_confidence": round(max(confs), 4),
+    }
+
+
+def _walk_tree_leaves(nodes):
+    for nd in nodes or []:
+        for lf in nd.get("leaves") or []:
+            yield lf
+        yield from _walk_tree_leaves(nd.get("children"))
 
 
 def _make_node(
@@ -1346,10 +1380,12 @@ def compress_single_child_chains(node, is_root_family=False):
             merged["cluster_id"] = node.get("cluster_id") or node.get("key")
             merged["primary_finding_id"] = node.get("primary_finding_id", "")
             merged["primary_target"] = node.get("primary_target", "")
+            merged["reliability"] = node.get("reliability") or child.get("reliability")
         elif node.get("cluster_id") and not merged.get("cluster_id"):
             merged["cluster_id"] = node["cluster_id"]
             merged["primary_finding_id"] = node.get("primary_finding_id", "")
             merged["primary_target"] = node.get("primary_target", "")
+            merged["reliability"] = node.get("reliability") or child.get("reliability")
         merged["compressed"] = True
         _recompute_node_metrics(merged)
         return merged
@@ -1801,6 +1837,11 @@ def build_recursive_tree(
 
     # Spec 06 §5 — Profilage Probabiliste Hiérarchique (toujours calculé pour alimenter primary_profile_path & portrait)
     profiles_res = build_probabilistic_profiles(enriched, all_relations, target_spec=target_spec)
+    # Fiabilité quantifiée des profils (chaîne tags -> sources -> profil) sur le nœud racine et chaque sous-profil
+    _prof_root = (profiles_res or {}).get("root")
+    if _prof_root:
+        for _pn in [_prof_root] + list(_prof_root.get("children") or []):
+            _pn["reliability"] = _cluster_reliability(list(_walk_tree_leaves([_pn])))
 
     # Filtrage optionnel par tags (ex: ["type:email", "domain:code_devops"]) et/ou famille
     req_tags = set(taxonomy.parse_tags_field(filter_tags)) if filter_tags else set()
@@ -1908,6 +1949,7 @@ def build_recursive_tree(
                         "cluster_id": cluster["cluster_id"],
                         "primary_finding_id": cluster["primary_finding_id"],
                         "primary_target": cluster["primary_target"],
+                        "reliability": cluster.get("reliability"),
                     },
                 ))
 
@@ -1941,6 +1983,12 @@ def build_recursive_tree(
         "temporal_relations_count": len(temporal_relations),
         "dominant_profile": profiles_res.get("dominant_profile"),
         "root_axis": axis,
+        # Chaîne de fiabilité globale quantifiée : tags validés -> sources corroborées -> profils
+        "reliability": {
+            **_cluster_reliability(enriched),
+            "sources_total": len(enriched),
+            "sources_corroborated": sum(1 for x in enriched if float(x.get("corroboration_score") or 0) > 0),
+        },
     }
     return {
         "tree": tree_roots,

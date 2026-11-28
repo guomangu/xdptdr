@@ -269,5 +269,93 @@ class TestValidatedTagsOrdering(unittest.TestCase):
         self.assertGreaterEqual(row_a["validated_count"], 3)
 
 
+class TestReliabilityChain(unittest.TestCase):
+    """Chaîne de fiabilité quantifiée : tags (source) -> sources (profil) -> profils (résultats)."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        os.environ["HUB_DATA_DIR"] = self._tmpdir.name
+        import vault
+        import app
+        import tree_engine
+        importlib.reload(vault)
+        importlib.reload(app)
+        self.vault = vault
+        self.app = app
+        self.tree_engine = tree_engine
+        self.vault.init_db()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def _seed(self):
+        self.vault.store_findings("inv_rel", "guillaume anguenot colmar 1998", [
+            {"source": "searxng", "title": "Guillaume Anguenot — Colmar 1998", "value": "https://a.fr/p",
+             "url": "https://a.fr/p", "snippet": "Guillaume Anguenot, Colmar, 1998, développeur web", "engine": "google"},
+            {"source": "autopivot-searxng", "title": "Profil Guillaume Anguenot (Colmar)", "value": "https://a.fr/p",
+             "url": "https://a.fr/p", "snippet": "Colmar 1998", "engine": "bing"},
+            {"source": "searxng", "title": "Homonyme Guillaume Anguenot", "value": "https://b.fr/p",
+             "url": "https://b.fr/p", "snippet": "profil sans qualificateur", "engine": "google"},
+        ])
+        self.vault.reclassify_investigation(inv_id="inv_rel")
+
+    def test_leaves_carry_quantified_tags_and_validated(self):
+        self._seed()
+        tree = self.vault.get_vault_tree(inv_id="inv_rel", root_axis="identity")
+
+        def leaves(nodes):
+            for n in nodes or []:
+                for lf in n.get("leaves") or []:
+                    yield lf
+                yield from leaves(n.get("children"))
+
+        lvs = list(leaves(tree["tree"]))
+        self.assertTrue(all("tags_count" in lf for lf in lvs))
+        self.assertTrue(all("validated_count" in lf for lf in lvs))
+        a = next(lf for lf in lvs if lf["url"] == "https://a.fr/p")
+        self.assertGreater(a["tags_count"], 0)
+        self.assertGreaterEqual(a["validated_count"], 2)
+
+    def test_cluster_and_profile_reliability_and_stats(self):
+        self._seed()
+        tree = self.vault.get_vault_tree(inv_id="inv_rel", root_axis="identity")
+
+        def nodes_of(nodes):
+            for n in nodes or []:
+                yield n
+                yield from nodes_of(n.get("children"))
+
+        id_nodes = [n for n in nodes_of(tree["tree"]) if n.get("node_type") == "identity"]
+        self.assertTrue(id_nodes)
+        for n in id_nodes:
+            rel = n.get("reliability") or {}
+            self.assertIn("reliability_pct", rel)
+            self.assertIn("sources_count", rel)
+            self.assertIn("validated_sum", rel)
+        # le cluster de la cible directe est plus fiable que l'homonyme
+        rels = sorted(((n.get("reliability") or {}).get("reliability_pct", 0), n.get("label")) for n in id_nodes)
+        self.assertGreater(rels[-1][0], rels[0][0])
+
+        stats_rel = tree["stats"].get("reliability") or {}
+        self.assertEqual(stats_rel["sources_total"], 3)
+        self.assertGreaterEqual(stats_rel["sources_corroborated"], 1)
+        self.assertGreater(stats_rel["validated_sum"], 0)
+        self.assertGreater(stats_rel["reliability_pct"], 0)
+
+        # axe profiles : le profil racine porte aussi sa fiabilité
+        tree_p = self.vault.get_vault_tree(inv_id="inv_rel", root_axis="profiles")
+        prof_root = (tree_p.get("profiles") or {}).get("root")
+        self.assertIsNotNone(prof_root)
+        self.assertIn("reliability", prof_root)
+        self.assertGreater(prof_root["reliability"]["reliability_pct"], 0)
+
+    def test_portrait_exposes_reliability(self):
+        self._seed()
+        portrait = self.vault.build_investigation_portrait(inv_id="inv_rel")
+        self.assertIn("reliability", portrait)
+        self.assertEqual(portrait["reliability"]["sources_total"], 3)
+        self.assertGreater(portrait["reliability"]["reliability_pct"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -71,10 +71,17 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
 - **Graphe d'adjacence** : construit sur les relations explicites (`STRONG_RELATION_TYPES`) **ET** sur les pivots techniques implicites partagés (`same_email`, `analytics_id`, `san_match`, `same_domain` hors plateformes génériques, `same_username`, `same_ip`, `exif_author`), en **excluant strictement `target_root`** (évite toute propagation artificielle vers le bruit).
 - **BFS pondéré depuis les ancres ($S_{\text{anchor}} \ge 0.90$)** :
   $$S_{\text{graph}}(v) = \max_{u \in \text{Ancres}} \left( S_{\text{anchor}}(u) \times \gamma^{d(u, v)} \right), \quad \gamma = 0{,}85$$
-- **Corroboration multi-sources ($k$ moteurs distincts)** :
-  $$S_{\text{corr}}(v) = \min\left(0{,}15,\; 0{,}05 \times (k - 1)\right)$$
+- **Corroboration multi-sources ($k$ moteurs distincts) + quantité de tags validés combinés** :
+  chaque tag du profil retrouvé dans la source (lieu, année, métier, CP, e-mail…) compte, et chaque source distincte supplémentaire valide le tout — la quantité d'informations validées fait la probabilité du bon résultat et donc **l'ordre d'affichage** :
+  $$S_{\text{corr}}(v) = \min\left(0{,}30,\; 0{,}04 \times (k - 1) + 0{,}05 \times \min(6,\; n_{\text{matched}})\right),\quad \texttt{validated\_count} = n_{\text{matched}} + (k - 1)$$
+  (`validated_count` persisté en colonne `findings.validated_count`, exposé sur les feuilles d'arbre et les résultats de recherche ; tri des feuilles et du flux : `confidence` desc puis `validated_count` desc, badge « ✓ N tags validés » sur les cartes.)
 - **Score final** :
   $$C(v) = \min\left(1{,}00,\; \max\left(S_{\text{anchor}}(v),\; S_{\text{graph}}(v)\right) + S_{\text{corr}}(v)\right)$$
+
+### 3.4 Chaîne de fiabilité quantifiée (tags → sources → profils → résultats)
+- **Source** : chaque finding porte `validated_count` (tags du profil retrouvés + sources corroborantes) et `tags_count` (nombre de micro-tags exposés).
+- **Profil / cluster** (`tree_engine._cluster_reliability`) : `reliability_pct = 100 × min(1, 0.55·avg(C) + 0.30·min(1, Σvalidated/8) + 0.15·min(1, k_sources/4))`, exposé sur chaque nœud identité/cluster et chaque profil (`reliability`), et agrégé dans `stats.reliability` (`sources_total`, `sources_corroborated`, `validated_sum`, `reliability_pct`) + `portrait.reliability`.
+- **Résultats** : tri du flux et des feuilles par `confidence` desc puis `validated_count` desc ; badge « ✓ N tags validés » ; jauge 🔗 de fiabilité dans le portrait et la barre de signal du flux.
 
 ### 3.3 Affectation des 4 familles ($P_0$)
 | Famille | Condition | Comportement UI par défaut |

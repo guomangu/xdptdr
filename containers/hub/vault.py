@@ -1761,6 +1761,8 @@ def _attach_display_chips(findings):
     for f in findings or []:
         if isinstance(f, dict) and "display_chips" not in f:
             f["display_chips"] = taxonomy.build_display_chips(f, term_lookup=term_lookup)
+        if isinstance(f, dict):
+            f["tags_count"] = len(f.get("display_chips") or [])
     return findings
 
 
@@ -2246,6 +2248,7 @@ def build_investigation_portrait(inv_id=""):
         "locations": top_locations,
         "conflicts_count": len(conflicts),
         "unresolved_conflicts": len([c for c in conflicts if not c.get("resolved")]),
+        "reliability": stats.get("reliability") or {},
     }
 
 
