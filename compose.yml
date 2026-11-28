@@ -245,7 +245,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-      - /var/lib/tor:mode=0700,uid=100,gid=101
+      - /var/lib/tor
     mem_limit: 96m
     restart: unless-stopped
 
