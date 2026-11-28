@@ -1,0 +1,246 @@
+# ==============================================================================
+# Stack OSINT Isolée : Sentinel dVPN + SpiderFoot + Portainer CE
+# 100% portable (chemins relatifs, UID/socket détectés automatiquement via .env)
+# ==============================================================================
+
+services:
+  # 1. Conteneur Réseau : Client Sentinel dVPN + Kill Switch + Interface Web (3845)
+  sentinel-dvpn:
+    build:
+      context: ./containers/sentinel
+      dockerfile: Containerfile
+    image: localhost/osint-sentinel-dvpn:local
+    container_name: sentinel-dvpn
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    security_opt:
+      - label=disable
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.conf.all.src_valid_mark=1
+      - net.ipv6.conf.all.disable_ipv6=1
+    environment:
+      - SENTINEL_HOME=/root/.sentinelcli
+      - SENTINEL_KEY_NAME=${SENTINEL_KEY_NAME:-osint-free-user}
+      - SENTINEL_KEY_PASSPHRASE=${SENTINEL_KEY_PASSPHRASE:-12345678}
+      - SENTINEL_WEB_PORT=3845
+      - KILLSWITCH_ENABLED=${KILLSWITCH_ENABLED:-true}
+      - AUTO_CONNECT_VPN=${AUTO_CONNECT_VPN:-true}
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    ports:
+      - "127.0.0.1:${HUB_PORT:-8090}:8090"          # Interface centrale OSINT Command Center (Hub)
+      - "127.0.0.1:${SENTINEL_PORT:-3845}:3845"     # Interface graphique Web Sentinel dVPN / Auto-VPN
+      - "127.0.0.1:${SPIDERFOOT_PORT:-5001}:5001"   # Interface graphique Web SpiderFoot (relayée)
+      - "127.0.0.1:${SEARXNG_PORT:-8080}:8080"      # Interface graphique & API JSON SearXNG (relayée)
+      - "127.0.0.1:${ARCHIVEBOX_PORT:-8000}:8000"   # Interface graphique ArchiveBox (archives web hors-ligne)
+    volumes:
+      - ./sentinel-data:/root/.sentinelcli${VOLUME_LABEL:-:Z}
+      - ./sentinel-entrypoint.sh:/entrypoint.sh:ro${VOLUME_LABEL_COMMA:-,Z}
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    restart: unless-stopped
+
+  # 2. Conteneur OSINT : SpiderFoot (partage strictement le namespace réseau de Sentinel)
+  spiderfoot:
+    build:
+      context: ./containers/spiderfoot
+      dockerfile: Containerfile
+    image: localhost/osint-spiderfoot:local
+    container_name: spiderfoot-osint
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    environment:
+      - SPIDERFOOT_DATA=/var/lib/spiderfoot
+      - SPIDERFOOT_LOGS=/var/lib/spiderfoot/log
+      - SPIDERFOOT_CACHE=/var/lib/spiderfoot/cache
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    volumes:
+      - ./spiderfoot-data:/var/lib/spiderfoot${VOLUME_LABEL:-:Z}
+    command: ["sf.py", "-l", "0.0.0.0:5001"]
+    restart: unless-stopped
+
+  # 3. Métamoteur OSINT : SearXNG (partage strictement le réseau de Sentinel + API JSON pour SpiderFoot)
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: searxng-osint
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    environment:
+      - SEARXNG_BASE_URL=http://127.0.0.1:${SEARXNG_PORT:-8080}/
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    volumes:
+      - ./searxng-data:/etc/searxng${VOLUME_LABEL:-:Z}
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    restart: unless-stopped
+
+  # 4. Archivage Web Hors-Ligne Communautaire : ArchiveBox (8000) — Partage le tunnel VPN
+  archivebox:
+    image: docker.io/archivebox/archivebox:latest
+    container_name: archivebox-osint
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    environment:
+      - ALLOWED_HOSTS=*
+      - PUBLIC_INDEX=True
+      - PUBLIC_SNAPSHOTS=True
+      - PUBLIC_ADD_VIEW=True
+      - SEARCH_BACKEND_ENGINE=sqlite
+      - SAVE_CHROME_PDF=False
+      - SAVE_SCREENSHOT=False
+      - SAVE_DOM=False
+      - SAVE_MEDIA=False
+      - SAVE_GIT=False
+      - SAVE_MERCURY=False
+      - SAVE_SINGLEFILE=False
+      - SAVE_READABILITY=True
+      - SAVE_WGET=True
+      - CHECK_SSL_VALIDITY=False
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    volumes:
+      - ./archivebox-data:/data${VOLUME_LABEL:-:Z}
+    command: ["server", "--quick-init", "0.0.0.0:8000"]
+    restart: unless-stopped
+
+  # 5. Interface Centrale de Contrôle : OSINT Hub (8090) — Pont Sentinel + SpiderFoot + SearXNG + ArchiveBox
+  osint-hub:
+    build:
+      context: ./containers/hub
+      dockerfile: Containerfile
+    image: localhost/osint-hub:local
+    container_name: osint-hub
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+      - spiderfoot
+      - searxng
+      - archivebox
+    environment:
+      - HUB_PORT=8090
+      - HUB_DATA_DIR=/data
+      - SENTINEL_PORT=${SENTINEL_PORT:-3845}
+      - SPIDERFOOT_PORT=${SPIDERFOOT_PORT:-5001}
+      - SEARXNG_PORT=${SEARXNG_PORT:-8080}
+      - ARCHIVEBOX_PORT=${ARCHIVEBOX_PORT:-8000}
+      - PORTAINER_PORT=${PORTAINER_PORT:-9000}
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    volumes:
+      - ./hub-data:/data${VOLUME_LABEL:-:Z}
+    mem_limit: 128m
+    restart: unless-stopped
+
+  # 6. Micro-conteneur SOCMINT (8091 interne) — Maigret (pseudos) + Holehe (e-mails)
+  socmint-worker:
+    build:
+      context: ./containers/socmint
+      dockerfile: Containerfile
+    image: localhost/osint-socmint:local
+    container_name: osint-socmint
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    environment:
+      - SOCMINT_PORT=8091
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    tmpfs:
+      - /tmp
+    mem_limit: 192m
+    restart: unless-stopped
+
+  # 7. Micro-conteneur Headless Renderer (8092 interne) — Chromium headless SPA + PNG
+  headless-renderer:
+    build:
+      context: ./containers/renderer
+      dockerfile: Containerfile
+    image: localhost/osint-renderer:local
+    container_name: osint-renderer
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    environment:
+      - RENDERER_PORT=8092
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    shm_size: "256m"
+    tmpfs:
+      - /tmp
+    mem_limit: 384m
+    restart: unless-stopped
+
+  # 8. Micro-conteneur Document Forensics (8093 interne) — ExifTool + Poppler + Tesseract OCR
+  doc-forensics:
+    build:
+      context: ./containers/forensics
+      dockerfile: Containerfile
+    image: localhost/osint-forensics:local
+    container_name: osint-forensics
+    network_mode: "service:sentinel-dvpn"
+    depends_on:
+      - sentinel-dvpn
+    environment:
+      - FORENSICS_PORT=8093
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ALL_PROXY=
+      - all_proxy=
+    tmpfs:
+      - /tmp
+    mem_limit: 128m
+    restart: unless-stopped
+
+  # 9. Interface Graphique d'Administration : Portainer CE
+  portainer:
+    image: docker.io/portainer/portainer-ce:latest
+    container_name: osint-portainer
+    security_opt:
+      - label=disable
+    ports:
+      - "127.0.0.1:${PORTAINER_PORT:-9000}:9000"    # Interface graphique Web Portainer
+    volumes:
+      - ${CONTAINER_SOCK:-/run/user/1000/podman/podman.sock}:/var/run/docker.sock
+      - ./portainer-data:/data${VOLUME_LABEL:-:Z}
+    restart: unless-stopped

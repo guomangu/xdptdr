@@ -1,0 +1,22 @@
+# Interface centrale OSINT Hub (port 8090) — Pont entre Sentinel, SpiderFoot, SearXNG & Portainer
+# Image ultra-légère sans dépendance pip (Python 3 stdlib uniquement)
+FROM docker.io/library/python:3.11-alpine
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HUB_PORT=8090 \
+    HUB_DATA_DIR=/data
+
+WORKDIR /opt/osint-hub
+COPY webcheck.py /opt/osint-hub/webcheck.py
+COPY apikeys.py /opt/osint-hub/apikeys.py
+COPY mcp_server.py /opt/osint-hub/mcp_server.py
+COPY vault.py /opt/osint-hub/vault.py
+COPY app.py /opt/osint-hub/app.py
+COPY index.html /opt/osint-hub/index.html
+
+RUN mkdir -p /data
+
+EXPOSE 8090
+
+ENTRYPOINT ["python3", "/opt/osint-hub/app.py"]

@@ -1,0 +1,502 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# osint-stack.sh — Script unique d'installation, de lancement et de portabilité
+# Architecture : Sentinel dVPN (Kill Switch + Web UI) + SpiderFoot + Portainer
+#
+# Utilisation :
+#   ./osint-stack.sh                # Installe tout (dépendances + conteneurs) et démarre la stack
+#   ./osint-stack.sh stop           # Arrête les conteneurs (conserve toutes les données locales)
+#   ./osint-stack.sh restart        # Redémarre la stack
+#   ./osint-stack.sh status         # Affiche l'état des conteneurs et les URLs locales
+#   ./osint-stack.sh logs [svc]     # Affiche les journaux en temps réel
+#   ./osint-stack.sh update         # Met à jour et reconstruit les images puis relance
+#   ./osint-stack.sh export-images  # Exporte les images conteneurs dans ./images/ (mode hors-ligne)
+#   ./osint-stack.sh check-ip       # Teste l'IP sortante / Kill Switch depuis SpiderFoot
+#   ./osint-stack.sh help           # Affiche cette aide
+# ==============================================================================
+
+set -euo pipefail
+
+# Résolution dynamique du dossier du projet (100% portable par copier-coller)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${SCRIPT_DIR}"
+
+COMPOSE_FILE="${SCRIPT_DIR}/compose.yml"
+ENV_FILE="${SCRIPT_DIR}/.env"
+IMAGES_DIR="${SCRIPT_DIR}/images"
+
+IMG_SENTINEL="localhost/osint-sentinel-dvpn:local"
+IMG_SPIDERFOOT="localhost/osint-spiderfoot:local"
+IMG_HUB="localhost/osint-hub:local"
+IMG_SOCMINT="localhost/osint-socmint:local"
+IMG_RENDERER="localhost/osint-renderer:local"
+IMG_FORENSICS="localhost/osint-forensics:local"
+IMG_SEARXNG="docker.io/searxng/searxng:latest"
+IMG_ARCHIVEBOX="docker.io/archivebox/archivebox:latest"
+IMG_PORTAINER="docker.io/portainer/portainer-ce:latest"
+
+# Couleurs terminal
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+info()  { printf "${BLUE}[*]${NC} %s\n" "$*"; }
+ok()    { printf "${GREEN}[+]${NC} %s\n" "$*"; }
+warn()  { printf "${YELLOW}[!]${NC} %s\n" "$*"; }
+err()   { printf "${RED}[✗]${NC} %s\n" "$*" >&2; }
+
+# ------------------------------------------------------------------------------
+# 1. Détection et installation des dépendances système (Podman + Compose)
+# ------------------------------------------------------------------------------
+install_host_dependencies() {
+    local need_podman=0
+    local need_compose=0
+
+    command -v podman >/dev/null 2>&1 || need_podman=1
+
+    if ! command -v podman-compose >/dev/null 2>&1; then
+        if ! (command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1); then
+            need_compose=1
+        fi
+    fi
+
+    if [ "${need_podman}" -eq 0 ] && [ "${need_compose}" -eq 0 ]; then
+        ok "Dépendances système déjà installées (podman & compose)."
+        return 0
+    fi
+
+    info "Installation des dépendances système manquantes..."
+    if command -v dnf >/dev/null 2>&1; then
+        sudo dnf install -y podman podman-compose curl
+    elif command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get update
+        sudo apt-get install -y podman podman-compose curl
+    elif command -v pacman >/dev/null 2>&1; then
+        sudo pacman -Sy --noconfirm podman podman-compose curl
+    elif command -v zypper >/dev/null 2>&1; then
+        sudo zypper install -y podman podman-compose curl
+    else
+        err "Gestionnaire de paquets non reconnu. Installez manuellement : podman, podman-compose, curl."
+        exit 1
+    fi
+
+    ok "Dépendances système installées avec succès."
+}
+
+# Sélection de la commande compose disponible
+get_compose_cmd() {
+    if command -v podman-compose >/dev/null 2>&1; then
+        COMPOSE_CMD=(podman-compose -f "${COMPOSE_FILE}")
+    elif podman compose version >/dev/null 2>&1; then
+        COMPOSE_CMD=(podman compose -f "${COMPOSE_FILE}")
+    else
+        err "Ni 'podman-compose' ni 'podman compose' n'est disponible."
+        exit 1
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 2. Activation du socket Podman utilisateur & vérification /dev/net/tun
+# ------------------------------------------------------------------------------
+setup_podman_runtime() {
+    info "Activation du socket Podman utilisateur (requis pour Portainer CE)..."
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user enable --now podman.socket >/dev/null 2>&1 || true
+    fi
+
+    local uid runtime_dir sock_path
+    uid="$(id -u)"
+    runtime_dir="${XDG_RUNTIME_DIR:-/run/user/${uid}}"
+    sock_path="${runtime_dir}/podman/podman.sock"
+
+    if [ ! -S "${sock_path}" ]; then
+        warn "Socket ${sock_path} non trouvé via systemd, démarrage direct du service Podman..."
+        mkdir -p "${runtime_dir}/podman"
+        nohup podman system service --time=0 "unix://${sock_path}" >/dev/null 2>&1 &
+        sleep 2
+    fi
+
+    if [ -S "${sock_path}" ]; then
+        ok "Socket Podman actif : ${sock_path}"
+    else
+        warn "Socket Podman introuvable (${sock_path}). Portainer pourrait nécessiter 'systemctl --user enable --now podman.socket'."
+    fi
+
+    if [ ! -e /dev/net/tun ]; then
+        warn "/dev/net/tun absent, tentative de chargement du module noyau 'tun'..."
+        sudo modprobe tun 2>/dev/null || warn "Impossible de charger /dev/net/tun. Le tunnel VPN nécessite ce périphérique."
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# 3. Préparation des répertoires locaux et génération dynamique de .env
+# ------------------------------------------------------------------------------
+prepare_workspace() {
+    info "Préparation des répertoires locaux portables dans ${SCRIPT_DIR}..."
+    mkdir -p \
+        "${SCRIPT_DIR}/sentinel-data" \
+        "${SCRIPT_DIR}/spiderfoot-data" \
+        "${SCRIPT_DIR}/searxng-data" \
+        "${SCRIPT_DIR}/archivebox-data" \
+        "${SCRIPT_DIR}/hub-data/archives" \
+        "${SCRIPT_DIR}/portainer-data" \
+        "${IMAGES_DIR}"
+
+    chmod +x "${SCRIPT_DIR}/sentinel-entrypoint.sh"
+
+    # Génération d'une clé secrète aléatoire pour SearXNG si le placeholder est encore présent
+    local searxng_cfg="${SCRIPT_DIR}/searxng-data/settings.yml"
+    if [ -f "${searxng_cfg}" ] && grep -q "__SEARXNG_SECRET_KEY__" "${searxng_cfg}"; then
+        local rand_key
+        rand_key="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+        sed -i "s/__SEARXNG_SECRET_KEY__/${rand_key}/g" "${searxng_cfg}"
+        ok "Clé secrète SearXNG générée automatiquement dans searxng-data/settings.yml."
+    fi
+
+    # Détection dynamique de l'UID, du socket Podman et de SELinux (Fedora vs autres distros)
+    local uid runtime_dir sock_path vol_label vol_label_comma
+    uid="$(id -u)"
+    runtime_dir="${XDG_RUNTIME_DIR:-/run/user/${uid}}"
+    sock_path="${runtime_dir}/podman/podman.sock"
+
+    vol_label=""
+    vol_label_comma=""
+    if command -v getenforce >/dev/null 2>&1; then
+        if [ "$(getenforce 2>/dev/null || echo Disabled)" != "Disabled" ]; then
+            vol_label=":Z"
+            vol_label_comma=",Z"
+        fi
+    fi
+
+    # Conserver les personnalisations existantes de .env si présent
+    local hub_port=8090 sentinel_port=3845 spiderfoot_port=5001 searxng_port=8080 archivebox_port=8000 portainer_port=9000
+    local key_name="osint-free-user" key_pass="12345678" ks_enabled="true" auto_vpn="true"
+
+    if [ -f "${ENV_FILE}" ]; then
+        # shellcheck disable=SC1090
+        source "${ENV_FILE}" 2>/dev/null || true
+        hub_port="${HUB_PORT:-8090}"
+        sentinel_port="${SENTINEL_PORT:-3845}"
+        spiderfoot_port="${SPIDERFOOT_PORT:-5001}"
+        searxng_port="${SEARXNG_PORT:-8080}"
+        archivebox_port="${ARCHIVEBOX_PORT:-8000}"
+        portainer_port="${PORTAINER_PORT:-9000}"
+        key_name="${SENTINEL_KEY_NAME:-osint-free-user}"
+        key_pass="${SENTINEL_KEY_PASSPHRASE:-12345678}"
+        ks_enabled="${KILLSWITCH_ENABLED:-true}"
+        auto_vpn="${AUTO_CONNECT_VPN:-true}"
+    fi
+
+    cat > "${ENV_FILE}" <<EOF
+# Généré automatiquement par osint-stack.sh pour cet hôte (UID=${uid})
+CONTAINER_SOCK=${sock_path}
+VOLUME_LABEL=${vol_label}
+VOLUME_LABEL_COMMA=${vol_label_comma}
+HUB_PORT=${hub_port}
+SENTINEL_PORT=${sentinel_port}
+SPIDERFOOT_PORT=${spiderfoot_port}
+SEARXNG_PORT=${searxng_port}
+ARCHIVEBOX_PORT=${archivebox_port}
+PORTAINER_PORT=${portainer_port}
+SENTINEL_KEY_NAME=${key_name}
+SENTINEL_KEY_PASSPHRASE=${key_pass}
+KILLSWITCH_ENABLED=${ks_enabled}
+AUTO_CONNECT_VPN=${auto_vpn}
+EOF
+
+    ok "Configuration locale synchronisée (.env mis à jour pour UID=${uid})."
+}
+
+# ------------------------------------------------------------------------------
+# 4. Provisionnement des images conteneurs (import hors-ligne OU pull/build)
+# ------------------------------------------------------------------------------
+load_local_image_archives() {
+    local loaded=0
+    if [ -d "${IMAGES_DIR}" ]; then
+        shopt -s nullglob
+        for tarfile in "${IMAGES_DIR}"/*.tar; do
+            info "Import d'image locale détectée : $(basename "${tarfile}")..."
+            podman load -i "${tarfile}"
+            loaded=1
+        done
+        shopt -u nullglob
+    fi
+    return "${loaded}"
+}
+
+provision_containers() {
+    local force_rebuild="${1:-false}"
+
+    # Si des archives .tar sont présentes dans ./images/ et qu'on ne force pas un rebuild, on les charge d'abord
+    if [ "${force_rebuild}" = "false" ]; then
+        load_local_image_archives || true
+    fi
+
+    # 1. Portainer CE
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_PORTAINER}"; then
+        info "Téléchargement de l'image Portainer CE (${IMG_PORTAINER})..."
+        podman pull "${IMG_PORTAINER}"
+    else
+        ok "Image déjà présente : ${IMG_PORTAINER}"
+    fi
+
+    # 2. SearXNG (métamoteur OSINT avec API JSON pour SpiderFoot)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_SEARXNG}"; then
+        info "Téléchargement de l'image SearXNG (${IMG_SEARXNG})..."
+        podman pull "${IMG_SEARXNG}"
+    else
+        ok "Image déjà présente : ${IMG_SEARXNG}"
+    fi
+
+    # 3. ArchiveBox (archivage web hors-ligne communautaire)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_ARCHIVEBOX}"; then
+        info "Téléchargement de l'image ArchiveBox (${IMG_ARCHIVEBOX})..."
+        podman pull "${IMG_ARCHIVEBOX}"
+    else
+        ok "Image déjà présente : ${IMG_ARCHIVEBOX}"
+    fi
+
+    # 2. Sentinel dVPN (basé sur ghcr.io/sentinel-official/sentinel-dvpncli:latest + Web UI)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_SENTINEL}"; then
+        info "Construction de l'image Sentinel dVPN + Web UI (${IMG_SENTINEL})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_SENTINEL}" \
+            -f "${SCRIPT_DIR}/containers/sentinel/Containerfile" \
+            "${SCRIPT_DIR}/containers/sentinel"
+    else
+        ok "Image déjà présente : ${IMG_SENTINEL}"
+    fi
+
+    # 4. SpiderFoot OSINT (construit depuis le dépôt officiel smicallef/spiderfoot)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_SPIDERFOOT}"; then
+        info "Construction de l'image SpiderFoot OSINT (${IMG_SPIDERFOOT})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_SPIDERFOOT}" \
+            -f "${SCRIPT_DIR}/containers/spiderfoot/Containerfile" \
+            "${SCRIPT_DIR}/containers/spiderfoot"
+    else
+        ok "Image déjà présente : ${IMG_SPIDERFOOT}"
+    fi
+
+    # 5. Interface Centrale OSINT Hub (port 8090)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_HUB}"; then
+        info "Construction de l'interface centrale OSINT Hub (${IMG_HUB})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_HUB}" \
+            -f "${SCRIPT_DIR}/containers/hub/Containerfile" \
+            "${SCRIPT_DIR}/containers/hub"
+    else
+        ok "Image déjà présente : ${IMG_HUB}"
+    fi
+
+    # 6. Micro-conteneur SOCMINT (port interne 8091 — Maigret + Holehe)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_SOCMINT}"; then
+        info "Construction du micro-conteneur SOCMINT (${IMG_SOCMINT})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_SOCMINT}" \
+            -f "${SCRIPT_DIR}/containers/socmint/Containerfile" \
+            "${SCRIPT_DIR}/containers/socmint"
+    else
+        ok "Image déjà présente : ${IMG_SOCMINT}"
+    fi
+
+    # 7. Micro-conteneur Headless Renderer (port interne 8092 — Chromium headless)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_RENDERER}"; then
+        info "Construction du micro-conteneur Headless Renderer (${IMG_RENDERER})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_RENDERER}" \
+            -f "${SCRIPT_DIR}/containers/renderer/Containerfile" \
+            "${SCRIPT_DIR}/containers/renderer"
+    else
+        ok "Image déjà présente : ${IMG_RENDERER}"
+    fi
+
+    # 8. Micro-conteneur Document Forensics (port interne 8093 — ExifTool + Poppler + OCR)
+    if [ "${force_rebuild}" = "true" ] || ! podman image exists "${IMG_FORENSICS}"; then
+        info "Construction du micro-conteneur Document Forensics (${IMG_FORENSICS})..."
+        local build_flags=()
+        [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
+        podman build "${build_flags[@]}" \
+            -t "${IMG_FORENSICS}" \
+            -f "${SCRIPT_DIR}/containers/forensics/Containerfile" \
+            "${SCRIPT_DIR}/containers/forensics"
+    else
+        ok "Image déjà présente : ${IMG_FORENSICS}"
+    fi
+
+    ok "Toutes les images conteneurs sont prêtes."
+}
+
+# ------------------------------------------------------------------------------
+# 5. Actions de la stack
+# ------------------------------------------------------------------------------
+print_urls() {
+    # shellcheck disable=SC1090
+    [ -f "${ENV_FILE}" ] && source "${ENV_FILE}" 2>/dev/null || true
+    local h_port="${HUB_PORT:-8090}"
+    local s_port="${SENTINEL_PORT:-3845}"
+    local sf_port="${SPIDERFOOT_PORT:-5001}"
+    local sx_port="${SEARXNG_PORT:-8080}"
+    local ab_port="${ARCHIVEBOX_PORT:-8000}"
+    local p_port="${PORTAINER_PORT:-9000}"
+
+    printf "\n${BOLD}${CYAN}======================================================================${NC}\n"
+    printf "${BOLD}${GREEN}  Stack OSINT Isolée opérationnelle (accès local 127.0.0.1 uniquement)${NC}\n"
+    printf "${BOLD}${CYAN}======================================================================${NC}\n"
+    printf "  🛰️  ${BOLD}INTERFACE CENTRALE (HUB)${NC} : ${BOLD}${GREEN}http://127.0.0.1:%s${NC}\n" "${h_port}"
+    printf "${CYAN}----------------------------------------------------------------------${NC}\n"
+    printf "  🛡️  Sentinel / Auto-VPN UI   : http://127.0.0.1:%s\n" "${s_port}"
+    printf "  🕷️  SpiderFoot OSINT UI      : http://127.0.0.1:%s\n" "${sf_port}"
+    printf "  🔍  SearXNG Métamoteur       : http://127.0.0.1:%s\n" "${sx_port}"
+    printf "  📚  ArchiveBox Hors-Ligne    : http://127.0.0.1:%s\n" "${ab_port}"
+    printf "  🐳  Portainer CE Admin       : http://127.0.0.1:%s\n" "${p_port}"
+    printf "${CYAN}----------------------------------------------------------------------${NC}\n"
+    printf "  👉 Ouvrez simplement ${BOLD}http://127.0.0.1:%s${NC} pour tout piloter :\n" "${h_port}"
+    printf "     Auto-VPN (7 essais), SearXNG/Dorks, SpiderFoot, classement auto & archives hors-ligne.\n"
+    printf "  📦 Dossier 100%% portable : copiez-collez ${BOLD}%s${NC}\n" "${SCRIPT_DIR}"
+    printf "${BOLD}${CYAN}======================================================================${NC}\n\n"
+}
+
+cmd_up() {
+    install_host_dependencies
+    setup_podman_runtime
+    prepare_workspace
+    provision_containers "false"
+    get_compose_cmd
+
+    info "Démarrage des conteneurs (Hub + Sentinel/Auto-VPN + SpiderFoot + SearXNG + ArchiveBox + SOCMINT + Renderer + Forensics + Portainer)..."
+    "${COMPOSE_CMD[@]}" up -d --no-build
+    print_urls
+}
+
+cmd_down() {
+    get_compose_cmd
+    info "Arrêt de la stack OSINT..."
+    "${COMPOSE_CMD[@]}" down || true
+    ok "Stack arrêtée. Vos données restent intactes dans ${SCRIPT_DIR}."
+}
+
+cmd_restart() {
+    cmd_down
+    cmd_up
+}
+
+cmd_status() {
+    info "État des conteneurs OSINT :"
+    podman ps -a --filter "name=^(osint-hub|sentinel-dvpn|spiderfoot-osint|searxng-osint|archivebox-osint|osint-socmint|osint-renderer|osint-forensics|osint-portainer)$" \
+        --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}" || true
+    print_urls
+}
+
+cmd_logs() {
+    get_compose_cmd
+    if [ -n "${1:-}" ]; then
+        "${COMPOSE_CMD[@]}" logs -f "$1"
+    else
+        "${COMPOSE_CMD[@]}" logs -f
+    fi
+}
+
+cmd_update() {
+    install_host_dependencies
+    setup_podman_runtime
+    prepare_workspace
+    provision_containers "true"
+    get_compose_cmd
+    info "Recréation des conteneurs avec les nouvelles images..."
+    "${COMPOSE_CMD[@]}" down || true
+    "${COMPOSE_CMD[@]}" up -d --no-build
+    print_urls
+}
+
+cmd_export_images() {
+    mkdir -p "${IMAGES_DIR}"
+    info "Export des images conteneurs dans ${IMAGES_DIR}/ pour transfert hors-ligne..."
+    for pair in \
+        "osint-hub.tar|${IMG_HUB}" \
+        "osint-socmint.tar|${IMG_SOCMINT}" \
+        "osint-renderer.tar|${IMG_RENDERER}" \
+        "osint-forensics.tar|${IMG_FORENSICS}" \
+        "sentinel-dvpn.tar|${IMG_SENTINEL}" \
+        "spiderfoot.tar|${IMG_SPIDERFOOT}" \
+        "searxng.tar|${IMG_SEARXNG}" \
+        "archivebox.tar|${IMG_ARCHIVEBOX}" \
+        "portainer-ce.tar|${IMG_PORTAINER}"; do
+        local fname="${pair%%|*}"
+        local img="${pair##*|}"
+        if podman image exists "${img}"; then
+            info "Sauvegarde de ${img} -> images/${fname}..."
+            podman save -o "${IMAGES_DIR}/${fname}" "${img}"
+        else
+            warn "Image absente localement (${img}). Lancez d'abord './osint-stack.sh' avant l'export."
+        fi
+    done
+    ok "Export terminé. Copiez-collez tout le dossier '${SCRIPT_DIR}' sur une autre machine et lancez './osint-stack.sh'."
+}
+
+cmd_check_ip() {
+    info "Test de sortie réseau depuis le conteneur SpiderFoot (partage le réseau de Sentinel)..."
+    if podman exec spiderfoot-osint curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null; then
+        printf "\n"
+        ok "Trafic sortant actif (vérifiez que l'IP ci-dessus correspond bien à votre nœud Sentinel dVPN)."
+    else
+        ok "Trafic sortant BLOQUÉ par le Kill Switch (aucune fuite de votre IP réelle !)."
+    fi
+}
+
+cmd_help() {
+    cat <<EOF
+${BOLD}Stack OSINT Isolée (Sentinel dVPN + SpiderFoot + Portainer CE)${NC}
+
+Usage :
+  ./osint-stack.sh [commande]
+
+Commandes :
+  (aucune) | up | install   Installe toutes les dépendances, construit/charge les conteneurs et démarre la stack
+  stop | down               Arrête et supprime les conteneurs (conserve toutes les données locales)
+  restart                   Redémarre la stack
+  status                    Affiche l'état des conteneurs et les URLs locales
+  logs [service]            Affiche les journaux (osint-hub, sentinel-dvpn, spiderfoot, searxng, archivebox, socmint-worker, headless-renderer, doc-forensics, portainer)
+  update                    Met à jour / reconstruit les images et recrée les conteneurs
+  export-images             Sauvegarde les images en .tar dans ./images/ (copier-coller 100% hors-ligne)
+  check-ip                  Vérifie l'IP sortante / le Kill Switch depuis SpiderFoot
+  help                      Affiche cette aide
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Point d'entrée principal
+# ------------------------------------------------------------------------------
+ACTION="${1:-up}"
+shift || true
+
+case "${ACTION}" in
+    up|start|install) cmd_up ;;
+    down|stop)        cmd_down ;;
+    restart)          cmd_restart ;;
+    status)           cmd_status ;;
+    logs)             cmd_logs "${1:-}" ;;
+    update)           cmd_update ;;
+    export-images)    cmd_export_images ;;
+    check-ip)         cmd_check_ip ;;
+    help|-h|--help)   cmd_help ;;
+    *)
+        err "Commande inconnue : ${ACTION}"
+        cmd_help
+        exit 1
+        ;;
+esac

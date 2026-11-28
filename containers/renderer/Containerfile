@@ -1,0 +1,21 @@
+# Micro-conteneur Headless Renderer (port interne 8092) — Chromium headless à la demande
+# Budget RAM cible : 384m · shm_size: 256m · Sans Playwright ni Node.js
+FROM docker.io/library/python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    RENDERER_PORT=8092
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      chromium \
+      ca-certificates \
+      fonts-liberation && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/renderer
+COPY renderer.py /opt/renderer/renderer.py
+
+EXPOSE 8092
+
+ENTRYPOINT ["python3", "/opt/renderer/renderer.py"]

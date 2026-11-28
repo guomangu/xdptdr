@@ -1,0 +1,35 @@
+# ==============================================================================
+# Configuration SearXNG optimisée pour l'OSINT & SpiderFoot (module sfp_searxng)
+# ==============================================================================
+use_default_settings: true
+
+general:
+  instance_name: "OSINT SearXNG (Sentinel dVPN)"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "all"
+  # Format JSON indispensable pour l'intégration API avec SpiderFoot (sfp_searxng)
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  # Remplacé automatiquement par une clé aléatoire au premier lancement via ./osint-stack.sh
+  secret_key: "47c389d397f50e9b8127bc3dab3e5f5baf7c371201e855488048f04e74befc2c"
+  # Désactivé pour éviter que SpiderFoot ne soit bloqué lors des scans automatisés locaux
+  limiter: false
+  # Proxy d'images actif : toutes les miniatures transitent aussi par le tunnel Sentinel dVPN
+  image_proxy: true
+  method: "GET"
+
+ui:
+  default_theme: simple
+  query_in_title: true
+  infinite_scroll: false
+  theme_args:
+    simple_style: dark

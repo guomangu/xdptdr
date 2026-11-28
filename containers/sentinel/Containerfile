@@ -1,0 +1,15 @@
+# Image Sentinel dVPN basée sur le client CLI officiel Sentinel (GHCR)
+# Enrichie avec curl et Python 3 pour l'interface graphique Web locale (port 3845)
+FROM ghcr.io/sentinel-official/sentinel-dvpncli:latest
+
+RUN apk add --no-cache \
+    curl \
+    python3 \
+    ca-certificates
+
+WORKDIR /opt/sentinel-webui
+COPY webui.py /opt/sentinel-webui/webui.py
+
+EXPOSE 3845
+
+ENTRYPOINT ["/bin/sh", "/entrypoint.sh"]

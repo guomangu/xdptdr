@@ -1,0 +1,1507 @@
+#!/usr/bin/env python3
+"""
+OSINT Command Center (Hub) — Port 8090
+Pont central entre Sentinel dVPN (:3845), SpiderFoot (:5001), SearXNG (:8080) et Portainer (:9000).
+Bibliothèque standard Python uniquement (zéro dépendance externe).
+"""
+
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import apikeys
+import mcp_server
+import vault
+import webcheck
+
+HUB_PORT = int(os.environ.get("HUB_PORT", "8090"))
+DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
+INVESTIGATIONS_FILE = DATA_DIR / "investigations.json"
+
+SENTINEL_URL = os.environ.get("SENTINEL_INTERNAL_URL", "http://127.0.0.1:3845")
+SPIDERFOOT_URL = os.environ.get("SPIDERFOOT_INTERNAL_URL", "http://127.0.0.1:5001")
+SEARXNG_URL = os.environ.get("SEARXNG_INTERNAL_URL", "http://127.0.0.1:8080")
+ARCHIVEBOX_URL = os.environ.get("ARCHIVEBOX_INTERNAL_URL", "http://127.0.0.1:8000")
+SOCMINT_URL = os.environ.get("SOCMINT_INTERNAL_URL", "http://127.0.0.1:8091")
+RENDERER_URL = os.environ.get("RENDERER_INTERNAL_URL", "http://127.0.0.1:8092")
+FORENSICS_URL = os.environ.get("FORENSICS_INTERNAL_URL", "http://127.0.0.1:8093")
+
+_AUTOPIVOT_LOCK = threading.Lock()
+_AUTOPIVOT_STATE = {}
+_INV_LOCK = threading.Lock()
+_ACTIVITY_LOCK = threading.Lock()
+_ACTIVITY_LOG = []
+
+
+def log_activity(component, message, level="info"):
+    """Enregistre une action dans le journal temps réel unifié du Hub (50 dernières entrées)."""
+    entry = {
+        "time": datetime.now(timezone.utc).strftime("%H:%M:%S"),
+        "component": str(component),
+        "level": str(level).lower(),
+        "message": str(message)[:280],
+    }
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_LOG.append(entry)
+        if len(_ACTIVITY_LOG) > 50:
+            del _ACTIVITY_LOG[:-50]
+
+PUBLIC_SENTINEL_PORT = os.environ.get("SENTINEL_PORT", "3845")
+PUBLIC_SPIDERFOOT_PORT = os.environ.get("SPIDERFOOT_PORT", "5001")
+PUBLIC_SEARXNG_PORT = os.environ.get("SEARXNG_PORT", "8080")
+PUBLIC_ARCHIVEBOX_PORT = os.environ.get("ARCHIVEBOX_PORT", "8000")
+PUBLIC_PORTAINER_PORT = os.environ.get("PORTAINER_PORT", "9000")
+
+INDEX_HTML_PATH = Path(__file__).parent / "index.html"
+
+
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_request(url, method="GET", data=None, headers=None, timeout=12):
+    req_headers = {"User-Agent": "OSINT-Hub/1.0"}
+    if headers:
+        req_headers.update(headers)
+    body = None
+    if data is not None:
+        if isinstance(data, bytes):
+            body = data
+        elif isinstance(data, str):
+            body = data.encode("utf-8")
+        else:
+            body = json.dumps(data).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+    try:
+        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return {"ok": True, "status": resp.status, "text": raw}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        return {"ok": False, "status": exc.code, "text": raw, "error": f"HTTP {exc.code}"}
+    except Exception as exc:
+        return {"ok": False, "status": 0, "text": "", "error": str(exc)}
+
+
+def http_json(url, method="GET", data=None, headers=None, timeout=12):
+    res = http_request(url, method=method, data=data, headers=headers, timeout=timeout)
+    if res["ok"]:
+        try:
+            res["json"] = json.loads(res["text"]) if res["text"] else {}
+        except json.JSONDecodeError:
+            res["json"] = None
+    else:
+        res["json"] = None
+    return res
+
+
+def load_investigations():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not INVESTIGATIONS_FILE.exists():
+        return []
+    try:
+        return json.loads(INVESTIGATIONS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def save_investigations(items):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_file = INVESTIGATIONS_FILE.with_suffix(".json.tmp")
+    with _INV_LOCK:
+        tmp_file.write_text(
+            json.dumps(items, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp_file, INVESTIGATIONS_FILE)
+
+
+def detect_target_type(target):
+    t = target.strip()
+    if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", t):
+        return "email"
+    if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", t):
+        return "ip"
+    if re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", t) and " " not in t:
+        return "domain"
+    if re.match(r"^@?[a-zA-Z0-9._-]{3,40}$", t) and " " not in t:
+        return "username"
+    return "keyword"
+
+
+def build_osint_queries(target, preset="general"):
+    t = target.strip()
+    ttype = detect_target_type(t)
+    if preset == "docs":
+        if ttype == "domain":
+            return [f"site:{t} (filetype:pdf OR filetype:doc OR filetype:docx OR filetype:xls OR filetype:xlsx)"]
+        return [f'"{t}" (filetype:pdf OR filetype:doc OR filetype:xls OR filetype:csv)']
+    if preset == "subdomains":
+        if ttype == "domain":
+            return [f"site:*.{t} -www.{t}"]
+        return [f'"{t}" (subdomain OR staging OR dev OR admin OR api)']
+    if preset == "leaks":
+        if ttype == "domain":
+            return [f'"@{t}" (pastebin OR github OR gitlab OR leak OR breach OR config)']
+        return [f'"{t}" (pastebin OR github OR gitlab OR leak OR dump OR password)']
+    if preset == "social":
+        return [f'"{t}" (site:github.com OR site:linkedin.com OR site:x.com OR site:reddit.com OR site:instagram.com)']
+    if preset == "all_dorks":
+        queries = [t]
+        if ttype == "domain":
+            queries.append(f"site:{t} (filetype:pdf OR filetype:xlsx OR filetype:docx)")
+            queries.append(f"site:*.{t} -www.{t}")
+            queries.append(f'"@{t}"')
+        else:
+            queries.append(f'"{t}" (site:github.com OR site:linkedin.com OR site:reddit.com)')
+            queries.append(f'"{t}" (filetype:pdf OR pastebin OR leak)')
+        return queries
+    return [t]
+
+
+def extract_entities(results):
+    emails = set()
+    domains = set()
+    ips = set()
+    email_re = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+    ip_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+    for r in results:
+        blob = " ".join([str(r.get("title", "")), str(r.get("content", "")), str(r.get("url", ""))])
+        for m in email_re.findall(blob):
+            emails.add(m.lower())
+        for m in ip_re.findall(blob):
+            ips.add(m)
+        url = r.get("url", "")
+        if url:
+            host = urllib.parse.urlparse(url).hostname
+            if host:
+                domains.add(host.lower())
+
+    return {
+        "emails": sorted(emails)[:100],
+        "domains": sorted(domains)[:100],
+        "ips": sorted(ips)[:50],
+    }
+
+
+def searxng_search(query, categories="general", engines=""):
+    params = {"q": query, "format": "json"}
+    if categories:
+        params["categories"] = categories
+    if engines:
+        params["engines"] = engines
+    url = f"{SEARXNG_URL}/search?{urllib.parse.urlencode(params)}"
+    res = http_json(url, timeout=20)
+    if not res["ok"] or not isinstance(res["json"], dict):
+        return {
+            "ok": False,
+            "query": query,
+            "results": [],
+            "error": res.get("error") or "Réponse SearXNG invalide (vérifiez le tunnel Sentinel dVPN).",
+        }
+    items = res["json"].get("results", [])
+    cleaned = []
+    for item in items:
+        cleaned.append({
+            "title": item.get("title", ""),
+            "url": item.get("url", ""),
+            "content": item.get("content", ""),
+            "engine": item.get("engine", ""),
+            "engines": item.get("engines", []),
+            "category": item.get("category", ""),
+            "publishedDate": item.get("publishedDate", ""),
+            "query": query,
+        })
+    return {
+        "ok": True,
+        "query": query,
+        "count": len(cleaned),
+        "results": cleaned,
+        "unresponsive_engines": res["json"].get("unresponsive_engines", []),
+    }
+
+
+def run_unified_searxng(target, preset="general", categories="general", engines=""):
+    queries = build_osint_queries(target, preset=preset)
+    seen_urls = set()
+    merged = []
+    errors = []
+    for q in queries:
+        sr = searxng_search(q, categories=categories, engines=engines)
+        if not sr["ok"]:
+            errors.append(f"{q}: {sr.get('error')}")
+            continue
+        for item in sr["results"]:
+            u = item.get("url", "")
+            if u and u in seen_urls:
+                continue
+            if u:
+                seen_urls.add(u)
+            merged.append(item)
+    return {
+        "ok": len(errors) < len(queries),
+        "queries": queries,
+        "count": len(merged),
+        "results": merged,
+        "entities": extract_entities(merged),
+        "errors": errors,
+    }
+
+
+def _clean_sf_error(raw_text):
+    if not raw_text:
+        return "Erreur SpiderFoot inconnue."
+    m = re.search(r"<h4[^>]*>(.*?)</h4>", raw_text, re.IGNORECASE | re.DOTALL)
+    if m:
+        return re.sub(r"<[^>]+>", "", m.group(1)).strip()
+    if "<html" in raw_text.lower() or "<!doctype" in raw_text.lower():
+        return "Cible non reconnue par SpiderFoot (utilisez un domaine, e-mail, IP, ou un nom/pseudo entre guillemets)."
+    return raw_text.strip()[:300]
+
+
+def _post_sf_startscan(scan_name, scantarget, uc):
+    payload = urllib.parse.urlencode({
+        "scanname": scan_name,
+        "scantarget": scantarget,
+        "modulelist": "",
+        "typelist": "",
+        "usecase": uc,
+    }).encode("utf-8")
+    return http_json(
+        f"{SPIDERFOOT_URL}/startscan",
+        method="POST",
+        data=payload,
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        timeout=15,
+    )
+
+
+def sf_start_scan(scan_name, target, usecase="passive"):
+    # ATTENTION SpiderFoot 4.0 : 'all' est en minuscules, mais 'Passive'/'Footprint'/'Investigate' ont une majuscule !
+    usecase_map = {
+        "all": "all",
+        "footprint": "Footprint",
+        "investigate": "Investigate",
+        "passive": "Passive",
+    }
+    uc = usecase_map.get(usecase.lower(), "Passive")
+    effective_target = target
+
+    def _try_start(t_val, u_val):
+        r = _post_sf_startscan(scan_name, t_val, u_val)
+        d = r.get("json")
+        if r["ok"] and isinstance(d, list) and len(d) >= 2 and d[0] == "SUCCESS":
+            return True, d[1], ""
+        if isinstance(d, list) and len(d) >= 2:
+            return False, None, str(d[1])
+        return False, None, _clean_sf_error(r.get("text") or r.get("error", ""))
+
+    ok, scan_id, err_msg = _try_start(effective_target, uc)
+    if ok:
+        return {"ok": True, "scan_id": scan_id, "effective_target": effective_target, "usecase": uc}
+
+    # Repli 1 : si la cible n'est pas reconnue (nom/pseudo sans guillemets), ajouter des guillemets
+    err_lower = err_msg.lower()
+    if any(k in err_lower for k in ("invalid target", "unrecognised target", "unrecognized target")) and not (
+        effective_target.startswith('"') and effective_target.endswith('"')
+    ):
+        effective_target = f'"{effective_target}"'
+        ok, scan_id, err_msg = _try_start(effective_target, uc)
+        if ok:
+            return {"ok": True, "scan_id": scan_id, "effective_target": effective_target, "usecase": uc}
+        err_lower = err_msg.lower()
+
+    # Repli 2 : si aucun module trouvé pour ce profil, basculer automatiquement sur 'all'
+    if "no modules" in err_lower and uc != "all":
+        ok, scan_id, err_msg = _try_start(effective_target, "all")
+        if ok:
+            return {"ok": True, "scan_id": scan_id, "effective_target": effective_target, "usecase": "all"}
+
+    return {"ok": False, "error": err_msg}
+
+
+def sf_auto_configure_searxng():
+    """Tente de configurer automatiquement tout module sfp_searx* si présent dans SpiderFoot."""
+    opts = http_json(f"{SPIDERFOOT_URL}/optsraw", timeout=10)
+    if not opts["ok"] or not isinstance(opts["json"], list) or len(opts["json"]) < 2:
+        return {"ok": False, "message": "Impossible de lire la configuration SpiderFoot."}
+    if opts["json"][0] != "SUCCESS":
+        return {"ok": False, "message": "Réponse inattendue de SpiderFoot."}
+
+    payload = opts["json"][1]
+    token = payload.get("token", "")
+    data = payload.get("data", {})
+    updated_keys = []
+
+    for k in list(data.keys()):
+        if "searx" in k.lower() and ("url" in k.lower() or "host" in k.lower() or "instance" in k.lower()):
+            data[k] = f"http://127.0.0.1:{PUBLIC_SEARXNG_PORT}"
+            updated_keys.append(k)
+
+    if not updated_keys:
+        return {
+            "ok": True,
+            "configured": False,
+            "message": "Aucun module sfp_searx* natif détecté dans cette version de SpiderFoot. Le Hub 8090 assure déjà le pont automatique SearXNG ↔ SpiderFoot !",
+        }
+
+    form = urllib.parse.urlencode({
+        "allopts": json.dumps(data),
+        "token": token,
+    }).encode("utf-8")
+    save_res = http_json(
+        f"{SPIDERFOOT_URL}/savesettingsraw",
+        method="POST",
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        timeout=10,
+    )
+    return {
+        "ok": save_res["ok"],
+        "configured": True,
+        "updated_keys": updated_keys,
+        "message": f"Module(s) SpiderFoot configuré(s) sur http://127.0.0.1:{PUBLIC_SEARXNG_PORT} : {', '.join(updated_keys)}",
+    }
+
+
+def get_global_health():
+    sentinel = http_json(f"{SENTINEL_URL}/api/status", timeout=5)
+    sf = http_request(f"{SPIDERFOOT_URL}/scanlist", timeout=4)
+    searx = http_request(f"{SEARXNG_URL}/", timeout=4)
+    abox = http_request(f"{ARCHIVEBOX_URL}/", timeout=4)
+    socmint = http_json(f"{SOCMINT_URL}/health", timeout=1.5)
+    renderer = http_json(f"{RENDERER_URL}/health", timeout=1.5)
+    forensics = http_json(f"{FORENSICS_URL}/health", timeout=1.5)
+
+    sentinel_data = sentinel["json"] if sentinel["ok"] and isinstance(sentinel["json"], dict) else {}
+    return {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "ports": {
+            "hub": HUB_PORT,
+            "sentinel": PUBLIC_SENTINEL_PORT,
+            "spiderfoot": PUBLIC_SPIDERFOOT_PORT,
+            "searxng": PUBLIC_SEARXNG_PORT,
+            "archivebox": PUBLIC_ARCHIVEBOX_PORT,
+            "portainer": PUBLIC_PORTAINER_PORT,
+        },
+        "vault": vault.get_vault_stats(),
+        "services": {
+            "sentinel": {
+                "up": sentinel["ok"],
+                "interfaces": sentinel_data.get("interfaces", []),
+                "killswitch": sentinel_data.get("killswitch", {"active": False}),
+                "public_ip": sentinel_data.get("public_ip", {"reachable": False, "ip": "Inconnu"}),
+                "keys": sentinel_data.get("keys", {}),
+                "active_tunnel": sentinel_data.get("active_tunnel"),
+                "autoconnect": sentinel_data.get("autoconnect", {}),
+            },
+            "spiderfoot": {"up": sf["ok"]},
+            "searxng": {"up": searx["ok"]},
+            "archivebox": {"up": abox["ok"]},
+            "socmint": {"up": bool(socmint["ok"])},
+            "renderer": {"up": bool(renderer["ok"])},
+            "forensics": {"up": bool(forensics["ok"])},
+        },
+    }
+
+
+def build_markdown_report(inv):
+    inv_id = inv.get("id", "")
+    vsum = vault.get_investigation_vault_summary(inv_id) if inv_id else {}
+    lines = [
+        f"# Rapport OSINT : {inv.get('name', inv.get('target', 'Sans titre'))}",
+        "",
+        f"- **Cible :** `{inv.get('target', '')}` ({inv.get('target_type', 'unknown')})",
+        f"- **Date (UTC) :** {inv.get('created_at', '')}",
+        f"- **IP de sortie VPN :** `{inv.get('vpn_ip', 'Inconnue')}`",
+        f"- **Scan SpiderFoot ID :** `{inv.get('spiderfoot_scan_id') or 'Non lancé'}`",
+        f"- **Coffre SQLite :** {vsum.get('findings_count', 0)} découvertes · {vsum.get('relations_count', 0)} relations · {len(vsum.get('archives') or [])} archives scellées",
+        "",
+    ]
+    if inv.get("notes"):
+        lines += ["## Notes d'analyse", "", inv["notes"], ""]
+
+    corrs = vsum.get("correlations") or []
+    if corrs:
+        lines += [f"## ⚡ Corrélations critiques ({len(corrs)})", ""]
+        for c in corrs:
+            sev = "ALERTE HAUTE" if c.get("severity") == "high" else "PIVOT"
+            lines.append(f"- **[{sev}] {c.get('title', '')}** — {c.get('description', '')}")
+        lines.append("")
+
+    by_cat = vsum.get("by_category") or {}
+    if by_cat:
+        lines += ["## Découvertes classées (Coffre unifié : SearXNG, SpiderFoot, Web-Check, SOCMINT, Forensics)", ""]
+        for cat_key, cat_label in vault.CATEGORIES.items():
+            cat_items = by_cat.get(cat_key) or []
+            if not cat_items:
+                continue
+            lines.append(f"### {cat_label} ({len(cat_items)})")
+            for f in cat_items[:60]:
+                t = f.get("title") or f.get("value") or ""
+                v = f.get("value") or ""
+                u = f.get("url") or ""
+                src = f.get("source") or ""
+                conf = int(round(float(f.get("confidence") or 0.85) * 100))
+                val_suffix = f" — `{v}`" if (v and v != u and v not in t) else ""
+                if u:
+                    lines.append(f"- **[{t}]({u})**{val_suffix} *(source: {src}, conf: {conf}%)*")
+                else:
+                    lines.append(f"- `{v or t}` *(source: {src}, conf: {conf}%)*")
+            lines.append("")
+
+    entities = inv.get("entities") or {}
+    if any(entities.values()):
+        lines += ["## Entités extraites (SearXNG)", ""]
+        for label, key in [("E-mails", "emails"), ("Domaines", "domains"), ("Adresses IP", "ips")]:
+            vals = entities.get(key) or []
+            if vals:
+                lines.append(f"### {label} ({len(vals)})")
+                for v in vals:
+                    lines.append(f"- `{v}`")
+                lines.append("")
+
+    archives = vsum.get("archives") or []
+    if archives:
+        lines += [f"## Archives hors-ligne scellées ({len(archives)})", ""]
+        for a in archives:
+            lines.append(
+                f"- **{a.get('title') or a.get('url')}** (`{a.get('url')}`) — "
+                f"UTC: `{a.get('captured_at')}` · SHA256: `{(a.get('sha256') or '')[:16]}…` · "
+                f"HMAC: `{(a.get('hmac_seal') or 'n/a')[:16]}…`"
+            )
+        lines.append("")
+
+    results = inv.get("searxng_results") or []
+    if results and not by_cat:
+        lines += [f"## Résultats SearXNG ({len(results)})", ""]
+        for idx, r in enumerate(results, 1):
+            title = r.get("title") or r.get("url") or "Sans titre"
+            url = r.get("url", "")
+            snippet = (r.get("content") or "").replace("\n", " ")
+            engine = r.get("engine") or ", ".join(r.get("engines") or [])
+            lines.append(f"{idx}. **[{title}]({url})** *(moteur: {engine})*")
+            if snippet:
+                lines.append(f"   > {snippet}")
+        lines.append("")
+
+    body_text = "\n".join(lines)
+    seal = vault.seal_export_content(
+        body_text.encode("utf-8"),
+        vpn_ip=inv.get("vpn_ip", "Inconnue"),
+        target=inv.get("target", "general"),
+    )
+    return f"{body_text}\n```\n{seal['block']}\n```\n"
+
+
+def run_socmint_sync(target, mode="auto", inv_id=""):
+    """Exécute socmint-worker (:8091) (Maigret pour pseudo ou Holehe pour e-mail) et indexe dans le Coffre."""
+    target = str(target or "").strip()
+    if not target:
+        return {"ok": False, "error": "Cible SOCMINT vide.", "results": []}
+
+    eff_mode = mode if mode in ("username", "email") else detect_target_type(target)
+    if eff_mode not in ("username", "email"):
+        eff_mode = "username"
+
+    if eff_mode == "username":
+        clean_u = target.lstrip("@")
+        res = http_json(
+            f"{SOCMINT_URL}/lookup/username",
+            method="POST",
+            data={"username": clean_u, "top_sites": 150},
+            timeout=35,
+        )
+        if not res["ok"] or not isinstance(res["json"], dict):
+            return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
+        hits = res["json"].get("results") or []
+        to_store = []
+        for h in hits:
+            site = h.get("site", "Social")
+            url = h.get("url", "")
+            to_store.append({
+                "source": "socmint-maigret",
+                "title": f"Profil {site} : {clean_u}",
+                "value": url or clean_u,
+                "url": url,
+                "snippet": f"Compte détecté par Maigret sur {site}",
+                "engine": "maigret",
+                "category": "identity",
+                "tags": ["socmint", "maigret", "profil", site.lower()],
+                "confidence": float(h.get("confidence", 0.94)),
+                "relation_type": "HAS_PROFILE",
+            })
+        stored = vault.store_findings(inv_id or "socmint", target, to_store) if to_store else 0
+        log_activity("socmint", f"Maigret '{clean_u}' -> {len(hits)} profil(s) trouvé(s) (+{stored} au Coffre)")
+        return {"ok": True, "engine": "maigret", "target": clean_u, "count": len(hits), "stored_findings": stored, "results": hits}
+
+    res = http_json(
+        f"{SOCMINT_URL}/lookup/email",
+        method="POST",
+        data={"email": target},
+        timeout=35,
+    )
+    if not res["ok"] or not isinstance(res["json"], dict):
+        return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
+    hits = res["json"].get("results") or []
+    to_store = []
+    for h in hits:
+        svc = h.get("service", "Service")
+        dom = h.get("domain", "")
+        to_store.append({
+            "source": "socmint-holehe",
+            "title": f"E-mail enregistré sur {svc}",
+            "value": target,
+            "url": f"https://{dom}" if dom else "",
+            "snippet": f"Holehe confirme l'existence d'un compte pour {target} sur {svc}",
+            "engine": "holehe",
+            "category": "identity",
+            "tags": ["socmint", "holehe", "email", svc.lower()],
+            "confidence": float(h.get("confidence", 0.92)),
+            "relation_type": "HAS_PROFILE",
+        })
+    stored = vault.store_findings(inv_id or "socmint", target, to_store) if to_store else 0
+    log_activity("socmint", f"Holehe '{target}' -> {len(hits)} service(s) confirmé(s) (+{stored} au Coffre)")
+    return {"ok": True, "engine": "holehe", "target": target, "count": len(hits), "stored_findings": stored, "results": hits}
+
+
+def run_socmint_async(target, inv_id):
+    """Appelle socmint-worker (:8091) en arrière-plan si cible = pseudo ou e-mail (fallback silencieux)."""
+    ttype = detect_target_type(target)
+    if ttype not in ("username", "email"):
+        return
+
+    def _worker():
+        try:
+            run_socmint_sync(target, mode=ttype, inv_id=inv_id)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def run_auto_forensics_async(classified_results, inv_id, target):
+    """Analyse automatiquement en arrière-plan jusqu'aux 3 premiers PDF/documents trouvés via doc-forensics (:8093)."""
+    doc_urls = []
+    for r in classified_results or []:
+        u = str(r.get("url") or "").strip()
+        if not u:
+            continue
+        if r.get("category") == "document" or urllib.parse.urlparse(u.lower()).path.endswith(".pdf"):
+            if u not in doc_urls:
+                doc_urls.append(u)
+        if len(doc_urls) >= 3:
+            break
+    if not doc_urls:
+        return
+
+    def _worker():
+        for u in doc_urls:
+            try:
+                res = run_forensics_inspect(u, inv_id=inv_id, target=target)
+                if res.get("ok"):
+                    log_activity("forensics", f"Auto-analyse document {u[:60]} -> +{res.get('stored_findings', 0)} entités")
+            except Exception:
+                pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def run_github_enrichment_async(target, inv_id):
+    """Enrichit via l'API publique GitHub (avec token si configuré dans api_keys.json)."""
+    token = apikeys.get_raw_key("github")
+    if not token:
+        return
+
+    def _worker():
+        try:
+            q = urllib.parse.quote(target)
+            res = http_json(
+                f"https://api.github.com/search/users?q={q}&per_page=5",
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": f"Bearer {token}",
+                },
+                timeout=12,
+            )
+            if not res["ok"] or not isinstance(res["json"], dict):
+                return
+            to_store = []
+            for u in (res["json"].get("items") or [])[:5]:
+                login = u.get("login", "")
+                html_url = u.get("html_url", "")
+                if login:
+                    to_store.append({
+                        "source": "github-api",
+                        "title": f"GitHub User : {login}",
+                        "value": login,
+                        "url": html_url,
+                        "snippet": f"Compte GitHub enrichi via API (score: {u.get('score', '')})",
+                        "engine": "github-api",
+                        "category": "identity",
+                        "tags": ["github", "api", "profil"],
+                        "confidence": 0.9,
+                        "relation_type": "HAS_PROFILE",
+                    })
+            if to_store:
+                vault.store_findings(inv_id, target, to_store)
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def run_forensics_inspect(url, inv_id="", target=""):
+    """Appelle le micro-conteneur doc-forensics (:8093) et indexe métadonnées + texte dans le coffre."""
+    url = (url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "URL de document invalide."}
+
+    res = http_json(
+        f"{FORENSICS_URL}/inspect",
+        method="POST",
+        data={"url": url, "max_bytes": 15728640},
+        timeout=45,
+    )
+    if not res["ok"] or not isinstance(res["json"], dict):
+        return {
+            "ok": False,
+            "error": res.get("error") or "Micro-conteneur doc-forensics (:8093) indisponible.",
+        }
+
+    data = res["json"]
+    if not data.get("ok"):
+        return data
+
+    meta = data.get("metadata") or {}
+    extracted_text = str(data.get("extracted_text") or "")
+    entities = data.get("entities") or {}
+    t_val = target or urllib.parse.urlparse(url).hostname or "document"
+    to_store = []
+
+    meta_summary = " | ".join(f"{k}: {v}" for k, v in list(meta.items())[:12] if v)
+    to_store.append({
+        "source": "doc-forensics",
+        "title": f"Métadonnées EXIF/PDF : {Path(urllib.parse.urlparse(url).path).name or url[:60]}",
+        "value": meta_summary[:450] or url,
+        "url": url,
+        "snippet": (extracted_text[:600] or meta_summary)[:900],
+        "engine": "exiftool+pdftotext",
+        "category": "document",
+        "tags": ["forensics", "metadata", "document"],
+        "confidence": 0.95,
+        "relation_type": "MENTIONED_IN_DOC",
+    })
+
+    for key in ("Author", "Creator", "LastModifiedBy", "Producer"):
+        val = str(meta.get(key) or "").strip()
+        if val and len(val) >= 2:
+            to_store.append({
+                "source": "doc-forensics",
+                "title": f"Auteur/Créateur ({key}) : {val}",
+                "value": val,
+                "url": url,
+                "snippet": f"Extrait des métadonnées du document {url}",
+                "engine": "exiftool",
+                "category": "identity",
+                "tags": ["forensics", "author", key.lower()],
+                "confidence": 0.9,
+                "relation_type": "AUTHORED_BY",
+            })
+
+    gps = str(meta.get("GPSPosition") or "").strip()
+    if gps:
+        to_store.append({
+            "source": "doc-forensics",
+            "title": f"Coordonnées GPS EXIF : {gps}",
+            "value": gps,
+            "url": url,
+            "snippet": f"Géolocalisation EXIF extraite de {url}",
+            "engine": "exiftool-gps",
+            "category": "infra",
+            "tags": ["forensics", "gps", "geo"],
+            "confidence": 0.96,
+            "relation_type": "LOCATED_AT",
+        })
+
+    for em in (entities.get("emails") or [])[:20]:
+        to_store.append({
+            "source": "doc-forensics",
+            "title": f"E-mail extrait du document : {em}",
+            "value": em.lower(),
+            "url": url,
+            "snippet": f"E-mail extrait par OCR/texte depuis {url}",
+            "engine": "doc-forensics",
+            "category": "contact",
+            "tags": ["forensics", "email"],
+            "confidence": 0.92,
+            "relation_type": "CONTAINS_CONTACT",
+        })
+
+    stored = vault.store_findings(inv_id or "forensics", t_val, to_store)
+    return {
+        "ok": True,
+        "stored_findings": stored,
+        "metadata": meta,
+        "extracted_text_preview": extracted_text[:2000],
+        "entities": entities,
+    }
+
+
+def start_autopivot(inv_id, max_pivots=5, min_confidence=0.85):
+    """Lance un auto-pivot récursif borné en arrière-plan sur les entités inédites d'un dossier."""
+    max_pivots = max(1, min(10, int(max_pivots or 5)))
+    min_confidence = max(0.0, min(1.0, float(min_confidence or 0.85)))
+
+    with _AUTOPIVOT_LOCK:
+        st = _AUTOPIVOT_STATE.get(inv_id)
+        if st and st.get("running"):
+            return {"ok": True, "already_running": True, "status": st}
+
+        state = {
+            "inv_id": inv_id,
+            "running": True,
+            "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "pivots": [],
+            "findings_added": 0,
+            "log": ["Sélection des entités inédites éligibles..."],
+        }
+        _AUTOPIVOT_STATE[inv_id] = state
+
+    def _worker():
+        try:
+            graph = vault.get_graph_data(inv_id=inv_id, limit=300)
+            nodes = graph.get("nodes") or []
+            seen_targets = {str(n.get("target", "")).lower() for n in nodes if n.get("source") == "target_root"}
+            candidates = []
+            seen_cand = set()
+
+            for n in nodes:
+                if n.get("source") == "target_root":
+                    continue
+                if float(n.get("confidence") or 0.85) < min_confidence:
+                    continue
+                val = str(n.get("value") or "").strip()
+                if not val or val.startswith(("http://", "https://")):
+                    continue
+                ttype = detect_target_type(val)
+                low = val.lower()
+                if ttype in ("email", "domain", "username") and low not in seen_targets and low not in seen_cand:
+                    seen_cand.add(low)
+                    candidates.append((val, ttype))
+                if len(candidates) >= max_pivots:
+                    break
+
+            if not candidates:
+                state["log"].append("Aucune entité inédite éligible trouvée pour l'auto-pivot.")
+                return
+
+            for entity, ttype in candidates:
+                state["pivots"].append({"entity": entity, "type": ttype})
+                state["log"].append(f"Pivot ({ttype}) -> {entity}...")
+                preset = "subdomains" if ttype == "domain" else ("leaks" if ttype == "email" else "social")
+                sr = run_unified_searxng(entity, preset=preset)
+                to_store = []
+                if sr.get("ok") and sr.get("results"):
+                    for r in sr["results"][:25]:
+                        to_store.append({
+                            "source": "autopivot-searxng",
+                            "title": r.get("title", ""),
+                            "value": r.get("url", ""),
+                            "url": r.get("url", ""),
+                            "snippet": r.get("content", ""),
+                            "engine": r.get("engine") or "searxng",
+                            "confidence": 0.85,
+                        })
+                if ttype == "domain":
+                    wc = webcheck.run_webcheck(entity, timeout=5.0)
+                    if wc.get("ok"):
+                        to_store.extend(webcheck.webcheck_to_findings(wc, target=entity))
+                elif ttype in ("email", "username"):
+                    run_socmint_async(entity, inv_id)
+
+                if to_store:
+                    added = vault.store_findings(inv_id, entity, to_store)
+                    state["findings_added"] += added
+                    state["log"].append(f"  +{added} nouvelle(s) découverte(s) pour {entity}.")
+                else:
+                    state["log"].append(f"  Aucun résultat supplémentaire pour {entity}.")
+        except Exception as exc:
+            state["log"].append(f"Erreur auto-pivot : {exc}")
+        finally:
+            state["running"] = False
+            state["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return {"ok": True, "started": True, "status": state}
+
+
+def perform_investigation(
+    target,
+    name="",
+    run_searx=True,
+    run_sf=True,
+    auto_archive=True,
+    auto_forensics=True,
+    preset="general",
+    categories="general",
+    sf_usecase="passive",
+):
+    """Orchestre une investigation complète (SearXNG + Web-Check + SOCMINT + GitHub API + Forensics + SpiderFoot + Archives)."""
+    target = str(target or "").strip()
+    if not target:
+        return {"ok": False, "error": "Veuillez saisir une cible."}
+    name = str(name or "").strip() or f"OSINT - {target}"
+    ttype = detect_target_type(target)
+    log_activity("investigate", f"Nouvelle investigation '{target}' ({ttype}, dork={preset}, sf={sf_usecase})")
+
+    health = get_global_health()
+    vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
+
+    searx_res = run_unified_searxng(target, preset=preset, categories=categories) if run_searx else None
+    sf_res = sf_start_scan(name, target, usecase=sf_usecase) if run_sf else None
+
+    inv_id = uuid.uuid4().hex[:12]
+    classified_results = []
+    if searx_res and searx_res.get("results"):
+        to_store = []
+        for r in searx_res["results"][:150]:
+            cat, tags = vault.classify_finding(
+                title=r.get("title", ""),
+                url=r.get("url", ""),
+                snippet=r.get("content", ""),
+                source="searxng",
+            )
+            r_copy = dict(r)
+            r_copy["category"] = cat
+            r_copy["tags"] = tags
+            classified_results.append(r_copy)
+            to_store.append({
+                "source": "searxng",
+                "title": r.get("title", ""),
+                "value": r.get("url", ""),
+                "url": r.get("url", ""),
+                "snippet": r.get("content", ""),
+                "engine": r.get("engine") or ", ".join(r.get("engines") or []),
+                "observed_at": r.get("publishedDate") or "",
+            })
+        vault.store_findings(inv_id, target, to_store)
+        if auto_archive:
+            vault.archive_batch_async(classified_results[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+        if auto_forensics:
+            run_auto_forensics_async(classified_results, inv_id=inv_id, target=target)
+
+    # Audit Web-Check passif automatique si la cible est un domaine
+    if ttype == "domain":
+        vault._run_webcheck_async(target, inv_id, target)
+        log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target}")
+
+    # Enrichissements asynchrones (SOCMINT Maigret/Holehe + GitHub API)
+    run_socmint_async(target, inv_id)
+    run_github_enrichment_async(target, inv_id)
+
+    inv = {
+        "id": inv_id,
+        "name": name,
+        "target": target,
+        "target_type": ttype,
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "vpn_ip": vpn_ip,
+        "dork_preset": preset,
+        "sf_usecase": sf_usecase if run_sf else None,
+        "spiderfoot_scan_id": sf_res.get("scan_id") if (sf_res and sf_res.get("ok")) else None,
+        "searxng_queries": searx_res.get("queries", []) if searx_res else [],
+        "searxng_count": searx_res.get("count", 0) if searx_res else 0,
+        "searxng_results": classified_results,
+        "entities": searx_res.get("entities", {}) if searx_res else {},
+        "notes": "",
+    }
+
+    items = load_investigations()
+    items.insert(0, inv)
+    save_investigations(items[:100])
+
+    return {
+        "ok": True,
+        "investigation": inv,
+        "searxng": searx_res,
+        "spiderfoot": sf_res,
+        "correlations": vault.get_critical_correlations(inv_id=inv_id),
+        "auto_archiving": bool(auto_archive and classified_results),
+    }
+
+
+def dispatch_mcp(payload):
+    """Connecte les 5 outils MCP aux fonctions réelles du Hub."""
+    def _tool_search(args):
+        return vault.search_vault(
+            query=str(args.get("query", "")),
+            category=str(args.get("category", "all")),
+        )
+
+    def _tool_investigate(args):
+        return perform_investigation(
+            target=str(args.get("target", "")),
+            preset=str(args.get("dork_preset", "general")),
+            sf_usecase=str(args.get("sf_usecase", "passive")),
+        )
+
+    def _tool_archive(args):
+        health = get_global_health()
+        vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
+        return vault.archive_url(
+            url=str(args.get("url", "")),
+            target=str(args.get("target", "")),
+            vpn_ip=vpn_ip,
+        )
+
+    def _tool_correlations(args):
+        inv_id = str(args.get("inv_id", ""))
+        return {
+            "graph": vault.get_graph_data(inv_id=inv_id),
+            "correlations": vault.get_critical_correlations(inv_id=inv_id),
+        }
+
+    def _tool_vpn_rotate(args):
+        country = str(args.get("country", "")).strip()
+        res = http_json(
+            f"{SENTINEL_URL}/api/autoconnect",
+            method="POST",
+            data={"country": country, "max_attempts": 7},
+            timeout=15,
+        )
+        return res["json"] or {"ok": False, "error": res.get("error", "Erreur Sentinel")}
+
+    return mcp_server.handle_mcp_request(
+        payload,
+        {
+            "osint_search_vault": _tool_search,
+            "osint_investigate": _tool_investigate,
+            "osint_archive_url": _tool_archive,
+            "osint_get_correlations": _tool_correlations,
+            "osint_vpn_rotate": _tool_vpn_rotate,
+        },
+    )
+
+
+class HubHandler(BaseHTTPRequestHandler):
+    def _send_json(self, payload, status=200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, content, content_type, status=200, extra_headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/":
+            html_bytes = INDEX_HTML_PATH.read_bytes()
+            self._send_bytes(html_bytes, "text/html; charset=utf-8")
+            return
+
+        if parsed.path == "/api/health":
+            self._send_json(get_global_health())
+            return
+
+        if parsed.path == "/api/activity":
+            with _ACTIVITY_LOCK:
+                events = list(_ACTIVITY_LOG[-40:])
+            self._send_json({"ok": True, "events": events})
+            return
+
+        # --- Pont Sentinel dVPN ---
+        if parsed.path == "/api/sentinel/nodes":
+            free = qs.get("free", ["1"])[0]
+            res = http_json(f"{SENTINEL_URL}/api/nodes?free={urllib.parse.quote(free)}", timeout=50)
+            self._send_json(res["json"] or {"ok": False, "output": res.get("error", "Erreur Sentinel")})
+            return
+
+        if parsed.path == "/api/sentinel/autoconnect/status":
+            res = http_json(f"{SENTINEL_URL}/api/autoconnect/status", timeout=8)
+            self._send_json(res["json"] or {"running": False, "log": []})
+            return
+
+        # --- Pont SpiderFoot ---
+        if parsed.path == "/api/spiderfoot/scans":
+            res = http_json(f"{SPIDERFOOT_URL}/scanlist", timeout=10)
+            if res["ok"] and isinstance(res["json"], list):
+                scans = []
+                for row in res["json"]:
+                    ev_raw = row[7] if len(row) > 7 else 0
+                    if isinstance(ev_raw, dict):
+                        ev_count = sum(v for v in ev_raw.values() if isinstance(v, (int, float)))
+                    else:
+                        ev_count = ev_raw
+                    scans.append({
+                        "id": row[0] if len(row) > 0 else "",
+                        "name": row[1] if len(row) > 1 else "",
+                        "target": row[2] if len(row) > 2 else "",
+                        "created": row[3] if len(row) > 3 else "",
+                        "started": row[4] if len(row) > 4 else "",
+                        "ended": row[5] if len(row) > 5 else "",
+                        "status": row[6] if len(row) > 6 else "",
+                        "events": ev_count,
+                    })
+                self._send_json({"ok": True, "scans": scans})
+            else:
+                self._send_json({"ok": False, "scans": [], "error": res.get("error", "SpiderFoot indisponible")})
+            return
+
+        if parsed.path == "/api/spiderfoot/summary":
+            scan_id = qs.get("id", [""])[0]
+            res = http_json(f"{SPIDERFOOT_URL}/scansummary?id={urllib.parse.quote(scan_id)}&by=type", timeout=10)
+            self._send_json({"ok": res["ok"], "summary": res["json"] or [], "error": res.get("error", "")})
+            return
+
+        if parsed.path == "/api/spiderfoot/live":
+            scan_id = qs.get("id", [""])[0]
+            limit = qs.get("limit", ["10"])[0]
+            st_res = http_json(f"{SPIDERFOOT_URL}/scanstatus?id={urllib.parse.quote(scan_id)}", timeout=8)
+            log_res = http_json(f"{SPIDERFOOT_URL}/scanlog?id={urllib.parse.quote(scan_id)}&limit={urllib.parse.quote(limit)}", timeout=8)
+
+            st_data = st_res["json"] if st_res["ok"] and isinstance(st_res["json"], list) else []
+            # SpiderFoot /scanstatus retourne [id, name, created, started, ended, status, correlations_dict]
+            status_val = st_data[5] if len(st_data) > 5 and isinstance(st_data[5], str) else ("RUNNING" if st_res["ok"] else "UNKNOWN")
+            started_val = st_data[3] if len(st_data) > 3 else ""
+            ended_val = st_data[4] if len(st_data) > 4 else ""
+            corr = st_data[6] if len(st_data) > 6 and isinstance(st_data[6], dict) else {}
+            events_val = sum(v for v in corr.values() if isinstance(v, (int, float))) if corr else 0
+
+            raw_logs = log_res["json"] if log_res["ok"] and isinstance(log_res["json"], list) else []
+            lines = []
+            for row in reversed(raw_logs[-10:]):
+                lines.append({
+                    "time": row[0] if len(row) > 0 else "",
+                    "component": row[1] if len(row) > 1 else "",
+                    "level": row[2] if len(row) > 2 else "INFO",
+                    "message": re.sub(r"&quot;", '"', re.sub(r"&amp;", "&", str(row[3] if len(row) > 3 else ""))),
+                })
+
+            self._send_json({
+                "ok": st_res["ok"] or log_res["ok"],
+                "scan_id": scan_id,
+                "status": status_val,
+                "started": started_val,
+                "ended": ended_val,
+                "events": events_val,
+                "lines": lines,
+            })
+            return
+
+        if parsed.path == "/api/spiderfoot/results":
+            scan_id = qs.get("id", [""])[0]
+            ev_type = qs.get("eventType", [""])[0]
+            url = f"{SPIDERFOOT_URL}/scaneventresults?id={urllib.parse.quote(scan_id)}"
+            if ev_type:
+                url += f"&eventType={urllib.parse.quote(ev_type)}"
+            res = http_json(url, timeout=15)
+            rows = res["json"] if res["ok"] and isinstance(res["json"], list) else []
+            formatted = []
+            for r in rows[:300]:
+                formatted.append({
+                    "time": r[0] if len(r) > 0 else "",
+                    "data": r[1] if len(r) > 1 else "",
+                    "source": r[2] if len(r) > 2 else "",
+                    "module": r[3] if len(r) > 3 else "",
+                    "type": r[10] if len(r) > 10 else (r[4] if len(r) > 4 else ""),
+                })
+            self._send_json({"ok": res["ok"], "count": len(rows), "results": formatted, "error": res.get("error", "")})
+            return
+
+        # --- Coffre OSINT classé, Graphe, Corrélations & Archives hors-ligne ---
+        if parsed.path == "/api/vault/search":
+            q = qs.get("q", [""])[0]
+            cat = qs.get("category", ["all"])[0]
+            inv_id = qs.get("inv_id", [""])[0]
+            res = vault.search_vault(query=q, category=cat, inv_id=inv_id)
+            self._send_json({
+                "ok": True,
+                "stats": vault.get_vault_stats(),
+                "categories": vault.CATEGORIES,
+                "correlations": vault.get_critical_correlations(inv_id=inv_id),
+                **res,
+            })
+            return
+
+        if parsed.path == "/api/vault/graph":
+            inv_id = qs.get("inv_id", [""])[0]
+            graph = vault.get_graph_data(inv_id=inv_id)
+            corrs = vault.get_critical_correlations(inv_id=inv_id)
+            self._send_json({"ok": True, "correlations": corrs, **graph})
+            return
+
+        if parsed.path == "/api/vault/correlations":
+            inv_id = qs.get("inv_id", [""])[0]
+            self._send_json({"ok": True, "correlations": vault.get_critical_correlations(inv_id=inv_id)})
+            return
+
+        if parsed.path == "/api/investigate/autopivot/status":
+            inv_id = qs.get("inv_id", [""])[0]
+            with _AUTOPIVOT_LOCK:
+                st = _AUTOPIVOT_STATE.get(inv_id) or {"inv_id": inv_id, "running": False, "pivots": [], "findings_added": 0, "log": []}
+            self._send_json({"ok": True, "status": st})
+            return
+
+        if parsed.path == "/api/settings/apikeys":
+            self._send_json({"ok": True, **apikeys.get_masked_keys()})
+            return
+
+        if parsed.path == "/api/archives":
+            inv_id = qs.get("inv_id", [""])[0]
+            res = vault.search_vault(query="", category="all", inv_id=inv_id)
+            self._send_json({"ok": True, "archives": res["archives"]})
+            return
+
+        if parsed.path.startswith("/api/archives/") and parsed.path.endswith("/view"):
+            parts = parsed.path.strip("/").split("/")
+            arch_id = parts[2] if len(parts) >= 4 else ""
+            mode = qs.get("mode", ["text"])[0]
+            data = vault.get_archive_content(arch_id, mode=mode)
+            if not data:
+                self._send_json({"ok": False, "error": "Archive introuvable"}, status=404)
+                return
+            self._send_bytes(data["content"], data["content_type"])
+            return
+
+        # --- Dossiers / Investigations sauvegardées ---
+        if parsed.path == "/api/investigations":
+            self._send_json({"ok": True, "items": load_investigations()})
+            return
+
+        if parsed.path.startswith("/api/investigations/") and parsed.path.endswith("/export"):
+            parts = parsed.path.strip("/").split("/")
+            inv_id = parts[2] if len(parts) >= 4 else ""
+            fmt = qs.get("format", ["md"])[0]
+            items = load_investigations()
+            found = next((i for i in items if i.get("id") == inv_id), None)
+            if not found:
+                self._send_json({"ok": False, "error": "Dossier introuvable"}, status=404)
+                return
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", found.get("target", "osint"))[:40]
+            if fmt == "json":
+                enriched = dict(found)
+                enriched["vault_summary"] = vault.get_investigation_vault_summary(inv_id)
+                payload_bytes = json.dumps(enriched, ensure_ascii=False, indent=2).encode("utf-8")
+                seal = vault.seal_export_content(
+                    payload_bytes,
+                    vpn_ip=found.get("vpn_ip", "Inconnue"),
+                    target=found.get("target", "general"),
+                )
+                sealed_doc = dict(enriched)
+                sealed_doc["integrity_seal"] = {
+                    "sha256_content": seal["sha256"],
+                    "timestamp_utc": seal["timestamp_utc"],
+                    "vpn_exit_ip": seal["vpn_ip"],
+                    "hmac_seal": seal["hmac_seal"],
+                }
+                raw = json.dumps(sealed_doc, ensure_ascii=False, indent=2).encode("utf-8")
+                self._send_bytes(
+                    raw,
+                    "application/json; charset=utf-8",
+                    extra_headers={"Content-Disposition": f'attachment; filename="osint_{slug}.json"'},
+                )
+            else:
+                md = build_markdown_report(found).encode("utf-8")
+                self._send_bytes(
+                    md,
+                    "text/markdown; charset=utf-8",
+                    extra_headers={"Content-Disposition": f'attachment; filename="osint_{slug}.md"'},
+                )
+            return
+
+        self._send_json({"error": "Not found"}, status=404)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        body = self._read_json_body()
+
+        # --- Passerelle MCP (JSON-RPC 2.0 pour Agents IA locaux) ---
+        if parsed.path == "/api/mcp":
+            self._send_json(dispatch_mcp(body))
+            return
+
+        # --- Recherche unifiée (SearXNG + SpiderFoot + Web-Check + SOCMINT) ---
+        if parsed.path == "/api/investigate":
+            target = str(body.get("target", "")).strip()
+            if not target:
+                self._send_json({"ok": False, "error": "Veuillez saisir une cible."}, status=400)
+                return
+            res = perform_investigation(
+                target=target,
+                name=str(body.get("name", "")).strip(),
+                run_searx=bool(body.get("run_searxng", True)),
+                run_sf=bool(body.get("run_spiderfoot", True)),
+                auto_archive=bool(body.get("auto_archive", True)),
+                auto_forensics=bool(body.get("auto_forensics", True)),
+                preset=str(body.get("dork_preset", "general")),
+                categories=str(body.get("categories", "general")),
+                sf_usecase=str(body.get("sf_usecase", "passive")),
+            )
+            self._send_json(res)
+            return
+
+        # --- Auto-Pivot récursif borné ---
+        if parsed.path == "/api/investigate/autopivot":
+            inv_id = str(body.get("inv_id", "")).strip()
+            if not inv_id:
+                self._send_json({"ok": False, "error": "inv_id requis pour l'auto-pivot."}, status=400)
+                return
+            max_pivots = body.get("max_pivots", 5)
+            min_confidence = body.get("min_confidence", 0.85)
+            self._send_json(start_autopivot(inv_id, max_pivots=max_pivots, min_confidence=min_confidence))
+            return
+
+        # --- Audit passif instantané Web-Check ---
+        if parsed.path == "/api/webcheck":
+            url = str(body.get("url", "")).strip()
+            inv_id = str(body.get("inv_id", "")).strip() or "webcheck"
+            target = str(body.get("target", "")).strip()
+            if not url:
+                self._send_json({"ok": False, "error": "URL ou domaine requis."}, status=400)
+                return
+            wc = webcheck.run_webcheck(url, timeout=6.0)
+            stored = 0
+            if wc.get("ok"):
+                wc_items = webcheck.webcheck_to_findings(wc, target=target or wc.get("host", ""))
+                if wc_items:
+                    stored = vault.store_findings(inv_id, target or wc.get("host", ""), wc_items)
+            self._send_json({"ok": wc.get("ok", False), "webcheck": wc, "stored_findings": stored})
+            return
+
+        # --- Fusion de deux nœuds dans le graphe ---
+        if parsed.path == "/api/vault/merge":
+            keep_id = str(body.get("keep_id", "")).strip()
+            merge_id = str(body.get("merge_id", "")).strip()
+            self._send_json(vault.merge_findings(keep_id, merge_id))
+            return
+
+        # --- Vérification cryptographique d'une archive (ou de toutes les archives) ---
+        if parsed.path == "/api/archives/verify-all":
+            inv_id = str(body.get("inv_id", "")).strip()
+            res = vault.verify_all_archives(inv_id=inv_id)
+            log_activity("integrity", f"Audit HMAC en lot : {res['valid']}/{res['total']} archive(s) intègre(s)")
+            self._send_json(res)
+            return
+
+        if parsed.path.startswith("/api/archives/") and parsed.path.endswith("/verify"):
+            parts = parsed.path.strip("/").split("/")
+            arch_id = parts[2] if len(parts) >= 4 else ""
+            res = vault.verify_archive(arch_id)
+            log_activity("integrity", f"Vérification archive {arch_id} -> {'OK' if res.get('valid') else 'ALERTE'}")
+            self._send_json(res)
+            return
+
+        # --- Lookup SOCMINT direct (Maigret / Holehe :8091) ---
+        if parsed.path == "/api/socmint/lookup":
+            target = str(body.get("target", "")).strip()
+            mode = str(body.get("mode", "auto")).strip().lower()
+            inv_id = str(body.get("inv_id", "")).strip()
+            self._send_json(run_socmint_sync(target, mode=mode, inv_id=inv_id))
+            return
+
+        # --- Gestionnaire centralisé de clés API + synchro SpiderFoot ---
+        if parsed.path == "/api/settings/apikeys":
+            saved = apikeys.save_keys(body)
+            sf_sync = apikeys.sync_keys_to_spiderfoot(SPIDERFOOT_URL, http_json)
+            saved["spiderfoot_sync"] = sf_sync
+            self._send_json(saved)
+            return
+
+        # --- Analyse Forensics / EXIF / OCR d'un document (:8093) ---
+        if parsed.path == "/api/forensics/inspect":
+            url = str(body.get("url", "")).strip()
+            inv_id = str(body.get("inv_id", "")).strip()
+            target = str(body.get("target", "")).strip()
+            self._send_json(run_forensics_inspect(url, inv_id=inv_id, target=target))
+            return
+
+        # --- Symbiose : Import & classement automatique des résultats SpiderFoot dans le Coffre ---
+        if parsed.path == "/api/vault/sync-spiderfoot":
+            scan_id = str(body.get("scan_id", "")).strip()
+            inv_id = str(body.get("inv_id", "")).strip() or scan_id
+            target = str(body.get("target", "")).strip() or scan_id
+            res = http_json(f"{SPIDERFOOT_URL}/scaneventresults?id={urllib.parse.quote(scan_id)}", timeout=20)
+            rows = res["json"] if res["ok"] and isinstance(res["json"], list) else []
+            to_store = []
+            for r in rows[:500]:
+                val = str(r[1] if len(r) > 1 else "")
+                mod = str(r[3] if len(r) > 3 else "")
+                ev_type = str(r[10] if len(r) > 10 else (r[4] if len(r) > 4 else ""))
+                url = val if val.startswith(("http://", "https://")) else ""
+                to_store.append({
+                    "source": "spiderfoot",
+                    "title": f"{ev_type}: {val[:140]}",
+                    "value": val,
+                    "url": url,
+                    "snippet": f"Module SpiderFoot : {mod}",
+                    "engine": mod,
+                    "sf_type": ev_type,
+                })
+            inserted = vault.store_findings(inv_id, target, to_store)
+            self._send_json({"ok": True, "synced": inserted, "total_events": len(rows), "stats": vault.get_vault_stats()})
+            return
+
+        # --- Archivage hors-ligne d'une URL (ou lot d'URLs) via le tunnel VPN ---
+        if parsed.path == "/api/archive":
+            url = str(body.get("url", "")).strip()
+            title = str(body.get("title", "")).strip()
+            inv_id = str(body.get("inv_id", "")).strip()
+            target = str(body.get("target", "")).strip()
+            send_ab = bool(body.get("send_to_archivebox", True))
+            visual_capture = bool(body.get("visual_capture", False))
+            health = get_global_health()
+            vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
+            res = vault.archive_url(
+                url,
+                title=title,
+                inv_id=inv_id,
+                target=target,
+                vpn_ip=vpn_ip,
+                send_archivebox=send_ab,
+                visual_capture=visual_capture,
+            )
+            self._send_json(res)
+            return
+
+        if parsed.path == "/api/archive/batch":
+            urls_items = body.get("urls") or []
+            inv_id = str(body.get("inv_id", "")).strip()
+            target = str(body.get("target", "")).strip()
+            health = get_global_health()
+            vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
+            vault.archive_batch_async(urls_items, inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+            self._send_json({"ok": True, "queued": min(len(urls_items), 10)})
+            return
+
+        # --- Pont Sentinel dVPN ---
+        if parsed.path == "/api/sentinel/autoconnect":
+            res = http_json(f"{SENTINEL_URL}/api/autoconnect", method="POST", data=body, timeout=15)
+            self._send_json(res["json"] or {"ok": False, "message": res.get("error", "Erreur auto-connexion")})
+            return
+
+        if parsed.path == "/api/sentinel/connect":
+            res = http_json(f"{SENTINEL_URL}/api/connect", method="POST", data=body, timeout=35)
+            self._send_json(res["json"] or {"ok": False, "output": res.get("error", "Erreur connexion Sentinel")})
+            return
+
+        if parsed.path == "/api/sentinel/disconnect":
+            res = http_json(f"{SENTINEL_URL}/api/disconnect", method="POST", data={}, timeout=25)
+            self._send_json(res["json"] or {"ok": False, "output": res.get("error", "Erreur déconnexion Sentinel")})
+            return
+
+        if parsed.path == "/api/sentinel/killswitch":
+            res = http_json(f"{SENTINEL_URL}/api/killswitch", method="POST", data=body, timeout=10)
+            self._send_json(res["json"] or {"ok": False, "error": res.get("error", "Erreur Kill Switch")})
+            return
+
+        # --- Pont SpiderFoot ---
+        if parsed.path == "/api/spiderfoot/stop":
+            scan_id = str(body.get("id", "")).strip()
+            if not scan_id:
+                self._send_json({"ok": False, "message": "Aucun ID de scan fourni."}, status=400)
+                return
+            res = http_request(
+                f"{SPIDERFOOT_URL}/stopscan?id={urllib.parse.quote(scan_id)}",
+                headers={"Accept": "application/json"},
+                timeout=12,
+            )
+            msg = ""
+            if res["ok"]:
+                msg = f"Arrêt du scan {scan_id} demandé avec succès (ABORT-REQUESTED)."
+            else:
+                # Extraire le message JSON éventuel de SpiderFoot (ex: {"error": {"message": "..."}})
+                raw_err = res.get("text") or res.get("error", "")
+                try:
+                    j = json.loads(raw_err)
+                    msg = (j.get("error") or {}).get("message") or str(j)
+                except Exception:
+                    msg = _clean_sf_error(raw_err)
+                # Si le scan est déjà en ABORT-REQUESTED / ABORTED / FINISHED, informer clairement
+                if any(k in msg.upper() for k in ("ABORT-REQUESTED", "ALREADY ABORTED", "ALREADY FINISHED")):
+                    self._send_json({"ok": True, "already_stopped": True, "message": msg})
+                    return
+            self._send_json({"ok": res["ok"], "message": msg})
+            return
+
+        if parsed.path == "/api/spiderfoot/autoconfig-searxng":
+            self._send_json(sf_auto_configure_searxng())
+            return
+
+        # --- Notes & suppression d'investigations ---
+        if parsed.path == "/api/investigations/notes":
+            inv_id = str(body.get("id", ""))
+            notes = str(body.get("notes", ""))
+            items = load_investigations()
+            for item in items:
+                if item.get("id") == inv_id:
+                    item["notes"] = notes
+                    save_investigations(items)
+                    self._send_json({"ok": True})
+                    return
+            self._send_json({"ok": False, "error": "Dossier introuvable"}, status=404)
+            return
+
+        if parsed.path == "/api/investigations/delete":
+            inv_id = str(body.get("id", ""))
+            items = [i for i in load_investigations() if i.get("id") != inv_id]
+            save_investigations(items)
+            self._send_json({"ok": True})
+            return
+
+        self._send_json({"error": "Not found"}, status=404)
+
+    def log_message(self, fmt, *args):
+        print(f"[osint-hub] {self.address_string()} - {fmt % args}", flush=True)
+
+
+if __name__ == "__main__":
+    def _handle_sigterm(signum, frame):
+        print("[osint-hub] Arrêt propre (SIGTERM).", flush=True)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    signal.signal(signal.SIGINT, _handle_sigterm)
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    vault.init_db()
+    server = ThreadingHTTPServer(("0.0.0.0", HUB_PORT), HubHandler)
+    print(f"[osint-hub] Command Center listening on 0.0.0.0:{HUB_PORT}", flush=True)
+    server.serve_forever()

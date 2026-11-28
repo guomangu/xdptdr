@@ -1,0 +1,45 @@
+# ==============================================================================
+# .gitignore — Stack OSINT Isolée & Portable
+# Exclut toutes les données runtime, bases SQLite, secrets, archives et images .tar
+# tout en conservant la structure des dossiers (.gitkeep) et la config SearXNG.
+# ==============================================================================
+
+# Environnement hôte généré dynamiquement par ./osint-stack.sh
+.env
+
+# Données runtime & secrets du Hub Central (conserver .gitkeep)
+hub-data/*
+!hub-data/.gitkeep
+
+# Données runtime SpiderFoot (bases SQLite, WAL, cache, logs)
+spiderfoot-data/*
+!spiderfoot-data/.gitkeep
+
+# Données runtime Sentinel dVPN (portefeuille, clés, config VPN)
+sentinel-data/*
+!sentinel-data/.gitkeep
+
+# Données runtime ArchiveBox (SQLite, snapshots, logs)
+archivebox-data/*
+!archivebox-data/.gitkeep
+
+# Données runtime Portainer CE (certificats TLS, clés privées, base)
+portainer-data/*
+!portainer-data/.gitkeep
+
+# Archives d'images conteneurs exportées hors-ligne (*.tar)
+images/*
+!images/.gitkeep
+
+# Sécurité globale : bases SQLite, fichiers temporaires, secrets & caches Python
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.tmp
+*.log
+__pycache__/
+*.py[cod]
+.DS_Store

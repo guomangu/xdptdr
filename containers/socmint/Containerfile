@@ -1,0 +1,16 @@
+# Micro-conteneur SOCMINT (port interne 8091) — Maigret + Holehe
+# Budget RAM cible : 192m · Partage le namespace réseau de sentinel-dvpn
+FROM docker.io/library/python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    SOCMINT_PORT=8091
+
+RUN pip install --no-cache-dir maigret holehe
+
+WORKDIR /opt/socmint
+COPY worker.py /opt/socmint/worker.py
+
+EXPOSE 8091
+
+ENTRYPOINT ["python3", "/opt/socmint/worker.py"]
