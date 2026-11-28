@@ -386,8 +386,42 @@ def searxng_search(query, categories="general", engines="", force_refresh=False,
     return result
 
 
+def learned_expansions_for_target(target):
+    """
+    Spec 06 — Boucle d'auto-enrichissement des termes : expansions apprises dans `term_index`
+    (ex. « 68 000 » -> colmar, haut-rhin) pour une cible donnée (CP, lieux, années détectés).
+    """
+    out = []
+    try:
+        spec = taxonomy.parse_target_spec(target)
+        cands = set(spec.get("postal_codes") or []) | set(spec.get("locations") or []) | set(spec.get("years") or [])
+        for tok in re.findall(r"\b\d{5}\b", taxonomy.normalize_text(taxonomy.collapse_spaced_numbers(str(target or "")))):
+            cands.add(tok)
+        t_norm = taxonomy.normalize_text(target)
+        for t in cands:
+            row = vault.get_term(t)
+            if row:
+                for e in row.get("expansions") or []:
+                    if e and e not in t_norm and e not in out:
+                        out.append(e)
+    except Exception:
+        pass
+    return out
+
+
+def expand_target_with_terms(target):
+    """Ajoute les expansions apprises à la cible avant génération des requêtes (élargissement OR contrôlé)."""
+    try:
+        exps = learned_expansions_for_target(target)
+    except Exception:
+        return target
+    if not exps:
+        return target
+    return f"{target} {' '.join(exps[:4])}".strip()
+
+
 def run_unified_searxng(target, preset="general", categories="general", engines=""):
-    queries = build_osint_queries(target, preset=preset)
+    queries = build_osint_queries(expand_target_with_terms(target), preset=preset)
     seen_urls = set()
     merged = []
     errors = []
@@ -421,7 +455,7 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
     `external_call_cache` (via `searxng_search`) pour un zéro doublon réseau.
     """
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
-    all_queries = build_osint_queries(full_target, preset=preset)
+    all_queries = build_osint_queries(expand_target_with_terms(full_target), preset=preset)
     norm_tokens = [taxonomy.normalize_text(t) for t in append_tokens]
     norm_tokens = [t for t in norm_tokens if t]
     delta_queries = [q for q in all_queries if any(tok in taxonomy.normalize_text(q) for tok in norm_tokens)]
@@ -1776,6 +1810,9 @@ def perform_investigation(
             target = f"{base_target} {' '.join(append_tokens)}".strip()
         name = str(name or "").strip() or str(existing_inv.get("name") or f"OSINT - {base_target}")
     name = str(name or "").strip() or f"OSINT - {target}"
+    # Boucle d'auto-enrichissement : la requête saisie alimente aussi l'index des termes
+    # (ex. « colmar 68000 » apprend 68000 -> colmar -> haut-rhin)
+    vault.learn_cooccurrences_from_text(target, source="query", inv_id=str(inv_id or ""))
     target_spec = taxonomy.parse_target_spec(target)
     ttype = target_spec["kind"]
     sf_target = target_spec["sf_target"] or target
@@ -2296,8 +2333,24 @@ class HubHandler(BaseHTTPRequestHandler):
                     "execution_plan": exec_plan,
                     "variants": taxonomy.generate_identity_variants(spec, max_variants=8),
                     "queries_preview": queries_preview,
+                    "term_expansions": learned_expansions_for_target(q),
                 },
             })
+            return
+
+        # --- Spec 06 : index des termes auto-enrichi (autocomplétion + catégories du dossier) ---
+        if parsed.path == "/api/terms":
+            q = qs.get("q", [""])[0]
+            inv_id = qs.get("inv_id", [""])[0]
+            kind = qs.get("kind", [""])[0]
+            if inv_id:
+                res = vault.get_terms_for_inv(inv_id=inv_id)
+                groups = res.get("groups") or {}
+                if kind:
+                    groups = {kind: groups.get(kind, [])}
+                self._send_json({"ok": True, "inv_id": inv_id, "groups": groups, "total_terms": res.get("total_terms", 0)})
+            else:
+                self._send_json({"ok": True, "terms": vault.search_terms(q, limit=14)})
             return
 
         if parsed.path == "/api/activity":
@@ -2599,6 +2652,27 @@ class HubHandler(BaseHTTPRequestHandler):
                 append_tokens=append_tokens,
             )
             self._send_json(res)
+            return
+
+        # --- Spec 06 : confirmation utilisateur d'un terme (fiabilisation progressive, +1 preuve) ---
+        if parsed.path == "/api/terms/confirm":
+            term = str(body.get("term", "")).strip()
+            expansion = str(body.get("expansion", "")).strip()
+            inv_id = str(body.get("inv_id", "")).strip()
+            if not term:
+                self._send_json({"ok": False, "error": "Paramètre 'term' requis."}, status=400)
+                return
+            ok = vault.learn_term(
+                term,
+                kind=str(body.get("kind", ""))[:40],
+                label=str(body.get("label", ""))[:120],
+                expansions=[expansion] if expansion else None,
+                source="user_confirm",
+                inv_id=inv_id,
+            )
+            row = vault.get_term(term)
+            log_activity("terms", f"Terme confirmé par l'opérateur : '{term}' (preuve {row['evidence'] if row else 0})")
+            self._send_json({"ok": ok, "term": row})
             return
 
         # --- Auto-Pivot récursif multi-niveaux ---

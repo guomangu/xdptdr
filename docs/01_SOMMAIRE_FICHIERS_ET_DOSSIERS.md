@@ -39,7 +39,7 @@ osint/
 │   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
 │   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
 │   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 9 outils OSINT (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
-│   │   └── index.html                         # SPA complète sans dépendance (Omni-Input Entropie, Profils Probabilistes, Pivot 6 axes, Fiche Portrait, Graphe Canvas & Arbitrage conflits)
+│   │   └── index.html                         # SPA sans dépendance : flux central « Twitter-like » 3 colonnes (barre Token-Chip tag-driven, micro-tags display_chips cliquables, bannière « Nouvelles sources », tiroir, raccourcis clavier, 3 thèmes) + Omni-Input Entropie, Profils Probabilistes, Pivot 6 axes, navigateur « Organiser par : » des termes auto-enrichis, Fiche Portrait, Graphe Canvas & Arbitrage conflits
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
 │   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
@@ -63,13 +63,15 @@ osint/
 │   └── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
 │       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
-├── tests/                                     # 6 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
+├── tests/                                     # 8 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
 │   ├── test_taxonomy.py
 │   ├── test_tree_engine.py
 │   ├── test_vault_integrity.py
 │   ├── test_api_contracts.py
 │   ├── test_chrono_and_deep_sources.py        # Tests V2 (Deep Web, Dark Web .onion v3, Chrono-OSINT, E.164, Arbitrage & MCP)
-│   └── test_entropy_and_axes.py               # Tests Spec 06 (Compilateur d'Entropie, Profils Probabilistes, Pivot 6 axes & Portrait)
+│   ├── test_entropy_and_axes.py               # Tests Spec 06 (Compilateur d'Entropie, Profils Probabilistes, Pivot 6 axes & Portrait)
+│   ├── test_flux_chips_and_delta.py           # Spec 06 UX : display_chips, mode incrémental inv_id/append_tokens, anti-faux-positifs nominatifs
+│   └── test_term_index_loop.py                # Spec 06 boucle de termes : « 68 000 » -> 68000 -> Colmar/Haut-Rhin, term_index, expansion des requêtes
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations
@@ -80,7 +82,7 @@ osint/
 │   └── 05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md # Facette 4 : Podman, dVPN, micro-services & HMAC
 │
 └── [DONNÉES PERSISTANTES AU RUNTIME — PORTABLES PAR COPIER-COLLER]
-    ├── hub-data/                              # osint_vault.db (SQLite WAL+FTS5), investigations.json, vault_secret.key (0600), api_keys.json (0600), archives/
+    ├── hub-data/                              # osint_vault.db (SQLite WAL+FTS5 + term_index), investigations.json, vault_secret.key (0600), api_keys.json (0600), archives/
     ├── spiderfoot-data/                       # Base SQLite SpiderFoot, logs, cache
     ├── searxng-data/                          # settings.yml (format JSON activé)
     ├── archivebox-data/                       # Snapshots ArchiveBox (Readability + Wget + SQLite)
@@ -115,18 +117,20 @@ Opérateur / Agent IA (HTTP :8090 ou MCP /api/mcp)
    │
    ▼
 [app.py] parse_target_spec(target) ──► Noyau (core_entity) + Qualificateurs (année, métier, lieu, email, @pseudo...)
+   │   (+ « 68 000 » normalisé en 68000, + expansion apprise via term_index : 68000 -> colmar, haut-rhin)
    │
-   ├──► [SearXNG :8080] Requêtes booléennes ciblées ("noyau" + qualificateurs) via tunnel VPN
+   ├──► [SearXNG :8080] Requêtes booléennes ciblées ("noyau" + qualificateurs + expansions apprises) via tunnel VPN
    ├──► [SpiderFoot :5001] Scan sur sf_target (noyau propre) via tunnel VPN
    ├──► [Web-Check interne] Audit passif TLS/SAN + HTTP + Analytics si domaine détecté
    ├──► [socmint-worker :8091] Maigret / Holehe sur pseudo ou e-mail détecté
    ├──► [doc-forensics :8093] EXIF / GPS / PDF / OCR sur Top 3 documents
-   └──► [headless-renderer :8092] + [ArchiveBox :8000] Archivage hors-ligne scellé HMAC-SHA256
+   └──► [headless-renderer :8092] + [ArchiveBox :8000] Archivage hors-ligne scellé HMAC-SHA256 (S_anchor >= 0.85 seulement)
    │
    ▼
 [taxonomy.py] + [tree_engine.py] + [vault.py]
    ├── Classification multi-axes (type:*, domain:*, qual:*, src:*)
    ├── Scoring probabiliste S_anchor + BFS S_graph + Corroboration S_corr -> C(v)
    ├── Résolution d'identités P1 (Union-Find) + Arbre Récursif P0..PN (Entropie H_norm + Radix)
+   ├── display_chips (micro-tags serveur) + apprentissage term_index depuis les contenus ingérés
    └── Persistance SQLite WAL + Indexation plein-texte FTS5 + Cache LRU (16 entrées)
 ```

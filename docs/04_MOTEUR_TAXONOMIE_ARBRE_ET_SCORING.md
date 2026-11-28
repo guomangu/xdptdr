@@ -58,7 +58,8 @@ Calculé par `taxonomy.compute_anchor_details(finding, target_spec)` :
 - **Personne / Pseudo (simple ou multi-termes)** :
   - Noyau dans slug/titre + **2+ qualificateurs** corroborés → `0.94–0.99` (`family:direct`)
   - Noyau dans slug/titre + **1 qualificateur** corroboré → `0.89–0.94` (`family:direct`)
-  - Noyau dans snippet + **1+ qualificateur** corroboré → `0.85–0.91` (`family:direct`)
+  - Noyau dans snippet + **1+ qualificateur** corroboré → plafonné à `0.84` (`family:homonym` — anti-faux-positifs : seuls un titre/slug ou le graphe BFS confirment `family:direct`)
+  - **Variantes d'ordre du nom reconnues** (Nom Prénom ↔ Prénom Nom) + slugs des deux ordres ; un seul token du nom (« guillaume » ou « anguenot » seuls) ne vaut jamais un match noyau (bruit ≤ 0.55)
   - Noyau dans slug/titre (requête simple sans qualificateur) → `0.92` (`family:direct`)
   - Noyau dans slug/titre mais **0 qualificateur** sur une requête qualifiée → `0.70–0.74` (`family:homonym`)
   - Noyau dans snippet seul → `0.62` (`family:homonym`)
@@ -103,9 +104,10 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
    - **Auto-Pivot récursif centré sur l'identité (`extract_pivot_candidates` + `start_autopivot`)** :
      - **Ne cherche JAMAIS un site/domaine tiers seul** lors d'une enquête d'identité (`person`/`username`/`email`) : les plateformes génériques (`linkedin.com`, `facebook.com`, `wikipedia.org`, `118000.fr`, `dna.fr`, `societe.com`…) sont exclues, un site tiers non générique est requêté en `site:<domaine> "<identité>"` (`site_scoped`), et seul un domaine personnel contenant le nom de la cible est audité en tant que `domain`.
      - Extrait les indices d'identité **même quand l'URL est opaque** : `@handles` dans les titres/snippets, pseudos nettoyés des URLs sociales/forges, e-mails, organisations/entreprises/écoles (`org_context` requêté en `"<identité>" "<organisation>"`), Analytics IDs et auteurs EXIF.
+     - **Aucun pivot sur un seul token du nom** en enquête d'identité à noyau multi-mots : un candidat `person` doit contenir tous les tokens du noyau (anti-faux-positifs « Guillaume »/« Anguenot » seuls).
      - **Cache persistant global (`external_call_cache`)** : tous les appels réussis (SearXNG, Maigret, Holehe, Web-Check, Forensics) sont sauvegardés dans SQLite et servis en < 1 ms lors de tout appel identique ultérieur.
    - **Enrichissements externes** (`sync-spiderfoot`, `webcheck`, `forensics/inspect`, `socmint/lookup`, fusion graphe) : déclenchent automatiquement `reclassify_investigation(inv_id)` et `refreshActiveViews()` côté UI.
-   - **Archivage en lot (`archive_batch_async`)** : n'active Web-Check automatique que si la cible est un domaine correspondant à l'hôte archivé, empêchant toute pollution d'une enquête personne par des SAN TLS de sites tiers.
+   - **Archivage en lot (`archive_batch_async`)** : n'active Web-Check automatique que si la cible est un domaine correspondant à l'hôte archivé, empêchant toute pollution d'une enquête personne par des SAN TLS de sites tiers. **Seules les cibles directes (`S_anchor ≥ 0.85`) sont archivées scellées** (Top 5), et l'auto-forensics ne vise que les documents à `S_anchor ≥ 0.70` — plus d'archives HMAC gaspillées sur du bruit.
 
 ---
 
@@ -132,6 +134,13 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
    - Corrélation automatique `SHARES_SSH_KEY` ($w = 0{,}99$), `SHARES_PGP_KEY` ($w = 0{,}98$), `SAME_PLATFORM_UID` ($w = 0{,}98$) et `VERIFIED_LINK` ($w = 0{,}92$ via `<a/link rel="me">`).
 
 ---
+
+## 7bis. Boucle d'auto-enrichissement des termes (`term_index`)
+
+1. **Normalisation des nombres espacés** : `taxonomy.collapse_spaced_numbers` transforme « 68 000 » en `68000` dès `parse_target_spec` (et dans les chips), pour que `POSTAL_RE` le détecte.
+2. **Enrichissement statique** : `DEPARTMENTS` (préfixe CP → département) + `postal_to_department("68000") → "Haut-Rhin"` ; les noms de départements sont ajoutés à `KNOWN_LOCATIONS`.
+3. **Apprentissage par co-occurrence** (`taxonomy.extract_term_cooccurrences`) : depuis une requête saisie (`perform_investigation`) ou un contenu ingéré (`vault.store_findings`), ex. « Colmar (Haut-Rhin), CP 68 000 » apprend `68000→colmar`, `68000→haut-rhin`, `colmar→haut-rhin` (transitif via le préfixe CP). Persistance SQLite `term_index`, **+1 preuve** par occurrence et par confirmation utilisateur (`POST /api/terms/confirm`).
+4. **Consommation de la boucle** : expansion des requêtes (`app.expand_target_with_terms` dans `run_unified_searxng`/`run_delta_searxng`), libellés de chips enrichis (« CP 68000 — Colmar (Haut-Rhin) » via `term_lookup`), autocomplétion `GET /api/terms?q=`, et regroupement « Organiser par : » des termes du dossier (`vault.get_terms_for_inv`, tri fréquence → preuve : Colmar, Mulhouse, puis zones).
 
 ## 8. Extensions Spec 06 : Compilateur d'Entropie, Taxonomie Étendue & Profils Flexibles Probabilistes
 

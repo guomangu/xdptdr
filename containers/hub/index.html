@@ -484,6 +484,33 @@
   .bottom-bar button .ric { font-size: 1.25rem; }
   .bottom-bar button.active { color: var(--accent); }
 
+  /* Spec 06 — Boucle d'auto-enrichissement des termes : autocomplétion + navigateur « Organiser par » */
+  .flux-autocomplete {
+    position: absolute; left: 14px; right: 14px; top: 100%; margin-top: 4px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    z-index: 30; box-shadow: 0 10px 30px rgba(0,0,0,0.35); overflow: hidden; max-height: 260px; overflow-y: auto;
+  }
+  .ac-item {
+    display: flex; width: 100%; text-align: left; align-items: center; gap: 6px;
+    background: transparent; color: var(--text); border: none; padding: 8px 12px;
+    font-size: 0.82rem; border-radius: 0; font-weight: 600; cursor: pointer;
+  }
+  .ac-item:hover { background: rgba(29,155,240,0.12); color: var(--accent); }
+  .term-browser-bar { padding: 10px 14px 0; }
+  .term-browser { padding: 12px 14px; }
+  .term-group { margin-bottom: 14px; }
+  .term-group h5 { margin: 0 0 7px; font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .term-group h5 .cnt { opacity: 0.7; font-weight: 600; text-transform: none; }
+  .term-chip {
+    display: inline-flex; align-items: center; gap: 6px; margin: 0 6px 6px 0;
+    border: 1px solid var(--border); background: var(--deep); color: var(--text);
+    border-radius: 999px; padding: 5px 12px; font-size: 0.82rem; font-weight: 600; cursor: pointer; transition: 0.12s;
+  }
+  .term-chip:hover { border-color: var(--accent); color: var(--accent); }
+  .term-chip .exp { color: var(--muted); font-weight: 500; font-size: 0.74rem; }
+  .term-chip .ev { color: var(--ok); font-size: 0.72rem; font-weight: 700; }
+  .term-chip .n { color: var(--muted); font-size: 0.72rem; font-variant-numeric: tabular-nums; }
+
   /* Points de rupture stricts (Spec 06 §2.1) */
   @media (max-width: 1279px) {
     .app-shell { grid-template-columns: 72px minmax(0, 1fr); }
@@ -569,6 +596,7 @@
         <button class="sec sm" onclick="fluxAddInputToken()" title="Ajouter le tag saisi">＋</button>
       </div>
       <div id="flux-parse-preview" class="flux-parse-preview" style="display:none;"></div>
+      <div id="flux-autocomplete" class="flux-autocomplete" style="display:none;"></div>
       <div class="tokenbar-actions">
         <button id="btn-flux-complete" onclick="fluxComplete()">➕ Compléter la recherche</button>
         <button class="sec" onclick="fluxPivot()">🔀 Pivoter</button>
@@ -581,6 +609,8 @@
     <div id="flux-new-banner" class="new-banner" style="display:none;" onclick="fluxConsumeNew()"></div>
     <div id="flux-conflicts"></div>
     <div id="flux-signal" style="padding:10px 14px 0;"></div>
+    <div class="term-browser-bar" id="term-browser-bar"></div>
+    <div id="flux-term-browser" class="term-browser" style="display:none;"></div>
     <div id="flux-feed" class="feed"></div>
     <div id="flux-noise" class="noise-accordion"></div>
   </div>
@@ -3456,6 +3486,7 @@ function fluxAddToken(token, tier) {
   HubState.tokens.push({id: 'tk' + (++_fluxTokenSeq), label: token, token, tier: tier || 'common', mode: 'required'});
   renderTokenChips();
   scheduleFluxParse();
+  fluxConfirmTerm(token);
   if (HubState.autoCompleteOnTagClick && HubState.invId) fluxComplete();
   else {
     const btn = document.getElementById('btn-flux-complete');
@@ -3502,7 +3533,45 @@ function renderTokenChips() {
 
 function scheduleFluxParse() {
   clearTimeout(_fluxParseTimer);
-  _fluxParseTimer = setTimeout(fluxParsePreview, 180);
+  _fluxParseTimer = setTimeout(() => { fluxParsePreview(); fluxAutocomplete(); }, 180);
+}
+
+// Confirmation opérateur d'un terme : +1 preuve dans l'index (fiabilisation progressive)
+function fluxConfirmTerm(term, expansion, kind, label) {
+  try {
+    api('/api/terms/confirm', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({term: String(term || ''), expansion: expansion || '', kind: kind || '', label: label || '', inv_id: HubState.invId || ''})
+    }).then(res => {
+      if (res && res.ok && res.term) toast(`Terme « ${term} » confirmé — preuve ★${res.term.evidence}`);
+    }).catch(() => {});
+  } catch (e) {}
+}
+
+async function fluxAutocomplete() {
+  const inp = document.getElementById('flux-input');
+  const box = document.getElementById('flux-autocomplete');
+  if (!inp || !box) return;
+  const raw = inp.value.trim();
+  if (raw.length < 2) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  const last = raw.split(/\s+/).pop();
+  try {
+    const res = await api('/api/terms?q=' + encodeURIComponent(last));
+    const terms = res.terms || [];
+    if (!terms.length || inp.value.trim().split(/\s+/).pop() !== last) { box.style.display = 'none'; return; }
+    box.style.display = 'block';
+    box.innerHTML = terms.slice(0, 8).map(t =>
+      `<button type="button" class="ac-item" onclick="fluxPickSuggestion('${esc(t.term)}')">${esc(t.label)} <span style="color:var(--muted); font-size:0.72rem; font-weight:500;">${esc((t.expansions || []).map(e => '→ ' + e).join(' '))}</span>${t.evidence ? ` <span style="color:var(--ok); font-size:0.72rem;">★${t.evidence}</span>` : ''}</button>`
+    ).join('');
+  } catch (e) {}
+}
+
+function fluxPickSuggestion(term) {
+  const inp = document.getElementById('flux-input');
+  const box = document.getElementById('flux-autocomplete');
+  if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+  fluxAddToken(term, 'rare');
+  if (inp) { inp.value = ''; inp.focus(); }
 }
 
 async function fluxParsePreview() {
@@ -3525,9 +3594,14 @@ async function fluxParsePreview() {
       ...(tt.characteristics || []).slice(0, 4).map(x => `<span class="hint-pill" style="border-style:dashed;cursor:default;">🧩 ${esc(x.value)}</span>`),
     ].join('');
     const conns = ((p.execution_plan || {}).connectors_to_run || []).join(', ');
+    const expansions = p.term_expansions || [];
+    const expPills = expansions.slice(0, 5).map(e =>
+      `<button type="button" class="hint-pill" style="color:#5eead4; border-color:rgba(45,212,191,0.5);" title="Expansion apprise par la boucle de termes — cliquer pour ajouter" onclick="fluxAddToken('${esc(e)}','rare')">➕ ${esc(e)}</button>`
+    ).join('');
     box.style.display = 'flex';
     box.innerHTML = `<span class="badge ${mm[0]}">${mm[1]} · R_Q ${Math.round((resv.score || 0) * 100)}%</span>
       ${pills}
+      ${expPills ? `<span class="muted" style="font-size:0.72rem;">boucle :</span>${expPills}` : ''}
       <span class="muted" style="font-size:0.72rem;">connecteurs : ${esc(conns || 'searxng')}</span>`;
     _lastFluxPlan = p.execution_plan || {};
     renderEngineToggles(_lastFluxPlan);
@@ -3624,6 +3698,8 @@ function fluxPivot() {
 function fluxNew() {
   HubState.invId = null;
   HubState.invTarget = '';
+  _termBrowserKind = 'flux';
+  renderTermBrowserBar();
   HubState.tokens = [];
   HubState.appliedTokens = [];
   HubState.localFilterTags = [];
@@ -3686,8 +3762,74 @@ async function fluxLoadInv(invId) {
   } catch (e) { toast('Erreur de chargement du dossier.'); }
 }
 
+// --- Navigateur « Organiser par : » adossé aux catégories de termes auto-enrichies (Spec 06) ---
+const _TERM_GROUPS = [
+  ['flux', '📋 Flux'],
+  ['location', '📍 Lieux & zones'],
+  ['postal_code', '🏷️ Codes postaux'],
+  ['role', '💼 Métiers'],
+  ['year', '📅 Années'],
+];
+const _TERM_KIND_LABEL = {location: '📍 Lieux & zones', postal_code: '🏷️ Codes postaux', role: '💼 Métiers', year: '📅 Années'};
+let _termBrowserKind = 'flux';
+
+function renderTermBrowserBar() {
+  const el = document.getElementById('term-browser-bar');
+  if (!el) return;
+  el.innerHTML = `<div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
+    <span class="muted" style="font-size:0.76rem; font-weight:700;">Organiser par :</span>
+    <div class="axis-seg">${_TERM_GROUPS.map(([k, l]) => `<button type="button" class="${_termBrowserKind === k ? 'active' : ''}" onclick="setTermBrowser('${k}')">${l}</button>`).join('')}</div>
+  </div>`;
+}
+
+async function setTermBrowser(kind) {
+  _termBrowserKind = kind || 'flux';
+  renderTermBrowserBar();
+  const browser = document.getElementById('flux-term-browser');
+  const feed = document.getElementById('flux-feed');
+  const noise = document.getElementById('flux-noise');
+  if (_termBrowserKind === 'flux') {
+    if (browser) { browser.style.display = 'none'; browser.innerHTML = ''; }
+    if (feed) feed.style.display = '';
+    if (noise) noise.style.display = '';
+    return;
+  }
+  if (!HubState.invId) { toast('Ouvrez d\'abord un dossier pour voir ses termes enrichis.'); _termBrowserKind = 'flux'; renderTermBrowserBar(); return; }
+  if (feed) feed.style.display = 'none';
+  if (noise) noise.style.display = 'none';
+  if (browser) { browser.style.display = 'block'; browser.innerHTML = '<p class="muted">Chargement des termes du dossier…</p>'; }
+  try {
+    const res = await api('/api/terms?inv_id=' + encodeURIComponent(HubState.invId));
+    const groups = res.groups || {};
+    const kindSel = _termBrowserKind;
+    const items = groups[kindSel] || [];
+    if (!browser) return;
+    if (!items.length) {
+      const all = Object.entries(groups).filter(([, v]) => v.length);
+      browser.innerHTML = `<p class="muted">Aucun terme « ${_TERM_KIND_LABEL[kindSel] || kindSel} » détecté dans ce dossier pour le moment.</p>` +
+        (all.length ? `<p class="muted" style="font-size:0.78rem;">Catégories disponibles : ${all.map(([k, v]) => `<button type="button" class="hint-pill" onclick="setTermBrowser('${k}')">${_TERM_KIND_LABEL[k] || k} (${v.length})</button>`).join(' ')}</p>` : '');
+      return;
+    }
+    browser.innerHTML = `<div class="term-group">
+      <h5>${_TERM_KIND_LABEL[kindSel] || kindSel} <span class="cnt">— ${items.length} terme(s) auto-enrichi(s), triés par fréquence puis preuve ; clic = ajouter à la recherche + confirmer</span></h5>
+      <div>${items.map(t => {
+        const rk = regData({term: t.term, kind: t.kind, label: t.label, expansion: (t.expansions || [])[0] || ''});
+        return `<button type="button" class="term-chip" data-action="term-pick" data-reg="${rk}" title="${esc(t.label)} — cliquer : ajouter à la barre Token-Chip et confirmer (preuve +1)">
+          ${esc(t.label)} <span class="n">×${t.count}</span>
+          ${(t.expansions && t.expansions.length) ? `<span class="exp">${esc(t.expansions.slice(0, 3).map(e => '→ ' + e).join(' '))}</span>` : ''}
+          ${t.evidence ? `<span class="ev">★${t.evidence}</span>` : ''}
+        </button>`;
+      }).join('')}</div>
+    </div>`;
+  } catch (e) {
+    if (browser) browser.innerHTML = '<p class="muted">Termes indisponibles.</p>';
+  }
+}
+
 function fluxRefresh() {
   loadRailDossiers();
+  renderTermBrowserBar();
+  if (_termBrowserKind !== 'flux') { setTermBrowser(_termBrowserKind); return; }
   if (HubState.invId) loadFluxFeed();
   else renderFluxEmpty();
 }
@@ -3698,9 +3840,13 @@ function renderFluxEmpty() {
   el.innerHTML = `<div class="feed-empty">
     <span class="big">🏠</span>
     <strong>Flux d'investigation</strong><br>
-    <span class="muted">Composez une cible avec des tags (nom, lieu, @pseudo, année, métier…), puis <em>➕ Compléter la recherche</em>.<br>
-    Chaque micro-tag sous une source est cliquable : il s'ajoute à la barre et enrichit le dossier en cours sans perdre les résultats acquis.</span><br><br>
-    <button onclick="switchTab('search')">🔍 Ouvrir la recherche avancée</button>
+    <div style="max-width:520px; margin:10px auto 14px; text-align:left; font-size:0.88rem;" class="muted">
+      <div style="margin-bottom:6px;"><strong style="color:var(--text);">①</strong> Tapez qui ou quoi chercher : un nom, un e-mail, un pseudo, un lieu, une année… <span style="opacity:0.8;">(ex. <code>guillaume anguenot colmar 68000</code>)</span></div>
+      <div style="margin-bottom:6px;"><strong style="color:var(--text);">②</strong> Cliquez sur <em>➕ Compléter la recherche</em> — les pilules se colorent selon leur rareté et les termes appris s'affichent en dessous.</div>
+      <div><strong style="color:var(--text);">③</strong> Cliquez sur n'importe quel <strong>micro-tag</strong> sous une source (📍 Colmar, 🏷️ 68000, @pseudo…) pour l'ajouter et affiner sans rien perdre. « Organiser par : » regroupe les termes du dossier par catégorie.</div>
+    </div>
+    <button onclick="document.getElementById('flux-input').focus()">✍️ Commencer à taper</button>
+    <button class="sec" style="margin-left:8px;" onclick="switchTab('search')">🔍 Recherche avancée</button>
   </div>`;
   document.getElementById('flux-noise').innerHTML = '';
 }
@@ -4030,6 +4176,13 @@ function fluxDelegatedClick(e) {
     if (data && data.id) openOfflineArchive(data.id, data.title || '');
   } else if (action === 'inspect') {
     openFluxDrawer(el.getAttribute('data-card-id'));
+  } else if (action === 'term-pick') {
+    // Clic sur un terme du navigateur « Organiser par » : ajout à la barre + confirmation (boucle)
+    if (data && data.term) {
+      fluxAddToken(data.term, 'common');
+      fluxConfirmTerm(data.term, data.expansion || '', data.kind || '', data.label || '');
+      toast(`Terme « ${data.term} » ajouté à la recherche et confirmé pour le profil.`);
+    }
   } else if (action === 'select-card') {
     HubState.selectedCardId = el.getAttribute('data-card-id');
     document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
@@ -4088,6 +4241,7 @@ function fluxScrollHide() {
 try { setTheme(localStorage.getItem('hub-theme') || 'dim'); } catch (e) { setTheme('dim'); }
 renderTokenChips();
 renderEngineToggles(null);
+renderTermBrowserBar();
 updateFluxInvLabel();
 renderFluxEmpty();
 refreshHealth();

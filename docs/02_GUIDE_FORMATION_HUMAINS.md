@@ -17,6 +17,14 @@ Ce guide décrit l'exploitation complète du **Hub Central (`http://127.0.0.1:80
 
 ---
 
+## 1bis. Démarrage express en 3 étapes (néophyte)
+
+1. **Tapez qui/quoi chercher** dans la barre `#` du Flux (haut de page) : `guillaume anguenot colmar 68000` — les pilules se colorent (🔑 unique, 💎 rare, 🏷️ commun) et les **expansions apprises** apparaissent en dessous (ex. `68000 → colmar → haut-rhin`, la boucle de termes a appris que 68000 = Colmar, Haut-Rhin).
+2. Cliquez **➕ Compléter la recherche**. Les sources arrivent sous forme de cartes ; cliquez sur n'importe quel **micro-tag** (📍 Colmar, 🏷️ CP 68000 — Colmar, @pseudo, 🆔 UID…) pour l'ajouter et affiner **sans perdre les résultats**.
+3. Consultez le panneau de droite (Portrait, clés uniques, tendances, état VPN) et **« Organiser par : »** pour explorer les termes du dossier par catégorie (Lieux & zones, Codes postaux, Métiers, Années) — un clic ajoute **et confirme** le terme (preuve ★+1).
+
+Raccourcis clavier : `/` focus recherche · `J`/`K` naviguer · `Entrée` inspecter · `A` archiver · `Échap` fermer. Thèmes 🌑/🌗/☀️ en haut à droite.
+
 ## 2. Lancer une investigation unifiée (Omni-Input & Compilateur d'Entropie)
 
 Dans l'onglet **🎯 Recherche & Investigation**, le champ **Omni-Input** auto-extensible accepte une cible simple, une requête composée, un numéro de téléphone `E.164` ou un **paragraphe biographique brut multi-lignes** (des puces **Exemples rapides** sont cliquables sous le champ) :
@@ -54,6 +62,7 @@ La page d'accueil est désormais un **flux à 3 colonnes** (rail de navigation +
 - **Tiroir d'inspection** (Entrée) : lecture hors-ligne, Web-Check, Forensics, graphe sans quitter le flux. **Raccourcis** : `/` focus barre, `J`/`K` navigation carte, `Entrée` inspecter, `A` archiver, `Échap` fermer.
 - **Responsive** : 3 colonnes ≥ 1280 px, rail icônes 72 px en 768–1279 px, bottom bar 56 px + header auto-rétractable en < 768 px. **3 thèmes** : 🌑 Lights Out, 🌗 Dim (défaut), ☀️ Clair (persistés en `localStorage`).
 - **Anti-faux-positifs nominatifs** : variantes d'ordre du nom (Nom Prénom ↔ Prénom Nom), un match en *snippet seul* reste sous le seuil `family:direct` (0.85), aucun pivot automatique sur un seul token du nom, et l'auto-archivage ne scelle que les cibles directes (`S_anchor ≥ 0.85`).
+- **Boucle d'auto-enrichissement des termes** : « 68 000 » est normalisé en `68000`, enrichi statiquement en **Haut-Rhin**, et appris par co-occurrence en **Colmar** (`term_index` SQLite, +1 preuve par occurrence et par confirmation). La barre de saisie propose l'autocomplétion (`GET /api/terms`), l'aperçu affiche les expansions apprises (➕), les chips affichent « CP 68000 — Colmar (Haut-Rhin) », et les requêtes SearXNG s'auto-élargissent (`68 000 colmar haut-rhin`). Le sélecteur **« Organiser par : »** du flux référence les catégories de termes du dossier (📍 Lieux & zones, 🏷️ Codes postaux, 💼 Métiers, 📅 Années) : Colmar, puis Mulhouse, puis les zones — **un clic ajoute le terme à la recherche et le confirme** (preuve ★+1) pour le profil recherché.
 
 ## 3. Explorer les résultats : Fiche Portrait, Profils Probabilistes & Pivot 6 Axes
 

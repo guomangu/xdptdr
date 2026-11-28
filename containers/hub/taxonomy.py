@@ -375,6 +375,111 @@ YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
 POSTAL_RE = re.compile(r"\b(\d{5})\b")
 HANDLE_RE = re.compile(r"(?:^|\s)(@[a-zA-Z0-9._-]{2,35})(?=$|\s)")
 
+SPACED_NUMBER_RE = re.compile(r"\b(\d{1,3})((?:[ \u00a0]\d{3})+)\b")
+
+
+def collapse_spaced_numbers(text):
+    """Normalise les nombres écrits avec séparateurs d'espaces : « 68 000 » -> « 68000 », « 1 000 000 » -> « 1000000 »."""
+    if not text or " " not in text:
+        return text
+    return SPACED_NUMBER_RE.sub(lambda m: m.group(1) + re.sub(r"[ \u00a0]", "", m.group(2)), text)
+
+
+# Départements français (préfixe CP 2 chiffres -> nom) — permet l'enrichissement statique
+# « 68000 -> Haut-Rhin » sans aucun appel externe ; la ville est apprise par co-occurrence.
+DEPARTMENTS = {
+    "01": "Ain", "02": "Aisne", "03": "Allier", "04": "Alpes-de-Haute-Provence", "05": "Hautes-Alpes",
+    "06": "Alpes-Maritimes", "07": "Ardèche", "08": "Ardennes", "09": "Ariège", "10": "Aube",
+    "11": "Aude", "12": "Aveyron", "13": "Bouches-du-Rhône", "14": "Calvados", "15": "Cantal",
+    "16": "Charente", "17": "Charente-Maritime", "18": "Cher", "19": "Corrèze", "2A": "Corse-du-Sud",
+    "2B": "Haute-Corse", "21": "Côte-d'Or", "22": "Côtes-d'Armor", "23": "Creuse", "24": "Dordogne",
+    "25": "Doubs", "26": "Drôme", "27": "Eure", "28": "Eure-et-Loir", "29": "Finistère", "30": "Gard",
+    "31": "Haute-Garonne", "32": "Gers", "33": "Gironde", "34": "Hérault", "35": "Ille-et-Vilaine",
+    "36": "Indre", "37": "Indre-et-Loire", "38": "Isère", "39": "Jura", "40": "Landes",
+    "41": "Loir-et-Cher", "42": "Loire", "43": "Haute-Loire", "44": "Loire-Atlantique", "45": "Loiret",
+    "46": "Lot", "47": "Lot-et-Garonne", "48": "Lozère", "49": "Maine-et-Loire", "50": "Manche",
+    "51": "Marne", "52": "Haute-Marne", "53": "Mayenne", "54": "Meurthe-et-Moselle", "55": "Meuse",
+    "56": "Morbihan", "57": "Moselle", "58": "Nièvre", "59": "Nord", "60": "Oise",
+    "61": "Orne", "62": "Pas-de-Calais", "63": "Puy-de-Dôme", "64": "Pyrénées-Atlantiques",
+    "65": "Hautes-Pyrénées", "66": "Pyrénées-Orientales", "67": "Bas-Rhin", "68": "Haut-Rhin", "69": "Rhône",
+    "70": "Haute-Saône", "71": "Saône-et-Loire", "72": "Sarthe", "73": "Savoie", "74": "Haute-Savoie",
+    "75": "Paris", "76": "Seine-Maritime", "77": "Seine-et-Marne", "78": "Yvelines", "79": "Deux-Sèvres",
+    "80": "Somme", "81": "Tarn", "82": "Tarn-et-Garonne", "83": "Var", "84": "Vaucluse",
+    "85": "Vendée", "86": "Vienne", "87": "Haute-Vienne", "88": "Vosges", "89": "Yonne",
+    "90": "Territoire de Belfort", "91": "Essonne", "92": "Hauts-de-Seine", "93": "Seine-Saint-Denis",
+    "94": "Val-de-Marne", "95": "Val-d'Oise", "971": "Guadeloupe", "972": "Martinique", "973": "Guyane",
+    "974": "La Réunion", "976": "Mayotte",
+}
+
+# Les noms de départements sont aussi des lieux reconnus (boucle d'enrichissement ville <-> département)
+# (mise à jour différée ci-dessous, après la définition de normalize_text)
+
+
+def postal_to_department(cp):
+    """Déduit le département d'un code postal français (préfixe à 2 chiffres ; 20 -> Corse)."""
+    digits = re.sub(r"\D", "", str(cp or ""))
+    if len(digits) != 5:
+        return ""
+    prefix = digits[:2]
+    if prefix == "20":
+        return "Corse"
+    if prefix == "97":
+        return DEPARTMENTS.get(digits[:3], "")
+    return DEPARTMENTS.get(prefix, "")
+
+
+def extract_term_cooccurrences(text):
+    """
+    Boucle d'auto-enrichissement (Spec 06 — index des termes) : détecte dans un texte brut les
+    co-occurrences « code postal <-> ville <-> département » et renvoie les termes à apprendre :
+    `[{term, kind, expansion, label}]` (ex. « Colmar (Haut-Rhin), CP 68000 » -> 68000->colmar,
+    68000->haut-rhin, colmar->haut-rhin). 100 % déterministe, sans appel externe.
+    """
+    out = []
+    if not text:
+        return out
+    blob = collapse_spaced_numbers(str(text))
+    norm = normalize_text(blob)
+    padded = f" {norm} "
+    cps = POSTAL_RE.findall(norm)[:3]
+    locs = []
+    for loc in sorted(KNOWN_LOCATIONS, key=len, reverse=True):
+        if len(locs) >= 4:
+            break
+        if f" {loc} " in padded or f" {loc}," in padded or f" {loc}." in padded or f"({loc})" in padded:
+            locs.append(loc)
+    seen_pairs = set()
+
+    def _emit(term, kind, expansion, label):
+        key = (term, expansion)
+        if not term or not expansion or key in seen_pairs or expansion == term:
+            return
+        seen_pairs.add(key)
+        out.append({"term": term, "kind": kind, "expansion": expansion, "label": label[:120]})
+
+    for cp in cps:
+        dept = postal_to_department(cp)
+        dept_n = normalize_text(dept) if dept else ""
+        for loc in locs:
+            if loc != dept_n:
+                lbl = f"CP {cp} — {loc.capitalize()}" + (f" ({dept})" if dept else "")
+                _emit(cp, "postal_code", loc, lbl)
+                # Enrichissement transitif : la ville co-occurrente hérite du département du CP
+                if dept_n:
+                    _emit(loc, "location", dept_n, f"{loc.capitalize()} — {dept}")
+        if dept_n:
+            _emit(cp, "postal_code", dept_n, f"CP {cp} — {dept}")
+    dept_norms = {normalize_text(d) for d in DEPARTMENTS.values()}
+    for loc in locs:
+        if loc in dept_norms:
+            continue  # un nom de département n'apprend pas lui-même
+        for dept_name in DEPARTMENTS.values():
+            dn = normalize_text(dept_name)
+            if dn and (f" {dn} " in padded or f"({dn})" in padded or f" {dn}," in padded or f" {dn}-" in padded):
+                _emit(loc, "location", dn, f"{loc.capitalize()} — {dept_name}")
+                break
+    return out
+
 
 # ==============================================================================
 # Normalisation Unicode, URL & Cible
@@ -391,6 +496,11 @@ def normalize_text(text):
     if "  " in s or "\n" in s or "\t" in s:
         s = re.sub(r"\s+", " ", s)
     return s.strip()
+
+
+# Les noms de départements sont aussi des lieux reconnus (boucle d'enrichissement ville <-> département)
+KNOWN_LOCATIONS.update(normalize_text(d) for d in DEPARTMENTS.values())
+KNOWN_LOCATIONS.add("corse")
 
 
 def extract_host(url_or_host):
@@ -586,7 +696,7 @@ def parse_target_spec(target):
     exclusions = []
     operators = []
     temporal_constraints = []
-    working = unquoted
+    working = collapse_spaced_numbers(unquoted)  # « 68 000 » -> « 68000 »
 
     for m in re.finditer(r"(?:^|\s)((?:site|filetype|ext|inurl|intitle):[^\s\"']+)", working, flags=re.IGNORECASE):
         operators.append(m.group(1).strip())
@@ -1780,7 +1890,7 @@ def _chip_icon_from_label(label_dict, key, fallback):
     return parts[0] if parts and not parts[0].isascii() else fallback
 
 
-def build_display_chips(finding, max_chips=14):
+def build_display_chips(finding, max_chips=14, term_lookup=None):
     """
     Spec 06 (cahier UX §6.1) — Génère les micro-tags d'affichage (`display_chips`) d'une
     découverte, prêts à être rendus comme pilules cliquables côté navigateur :
@@ -1797,7 +1907,7 @@ def build_display_chips(finding, max_chips=14):
     value = str(f.get("value") or "")
     url = str(f.get("url") or "")
     snippet = str(f.get("snippet") or "")
-    blob = f"{title} {value} {snippet}"
+    blob = collapse_spaced_numbers(f"{title} {value} {snippet}")
     blob_l = f" {normalize_text(blob)} "
 
     chips = []
@@ -1861,7 +1971,16 @@ def build_display_chips(finding, max_chips=14):
         if loc_count >= 2:
             break
         if f" {loc} " in blob_l or f" {loc}," in blob_l or f" {loc}." in blob_l:
-            _add("location", "📍", loc.capitalize(), loc, "common")
+            loc_label = loc.capitalize()
+            if callable(term_lookup):
+                try:
+                    exps = term_lookup(loc) or []
+                    dept_exp = next((e for e in exps if e in {normalize_text(d) for d in DEPARTMENTS.values()} or e == "corse"), "")
+                    if dept_exp:
+                        loc_label += f" — {dept_exp.capitalize()}"
+                except Exception:
+                    pass
+            _add("location", "📍", loc_label, loc, "common")
             loc_count += 1
     role_count = 0
     for role in sorted(MULTIWORD_ROLES, key=len, reverse=True):
@@ -1889,7 +2008,20 @@ def build_display_chips(finding, max_chips=14):
         _add("date", "📅", f"Année {year_m.group(1)}", year_m.group(1), "rare")
     postal_m = POSTAL_RE.search(blob)
     if postal_m:
-        _add("postal", "🏷️", f"CP {postal_m.group(1)}", postal_m.group(1), "rare")
+        cp = postal_m.group(1)
+        dept = postal_to_department(cp)
+        cp_label = f"CP {cp}"
+        if dept:
+            cp_label += f" — {dept}"
+        if callable(term_lookup):
+            try:
+                extra = term_lookup(cp) or []
+                cities = [e for e in extra if e and not e.startswith(("haut", "bas", "corse")) and e not in (normalize_text(dept) if dept else "")]
+                if cities:
+                    cp_label = f"CP {cp} — {cities[0].capitalize()}" + (f" ({dept})" if dept else "")
+            except Exception:
+                pass
+        _add("postal", "🏷️", cp_label, cp, "rare")
 
     # --- Classification & preuve — tier:characteristic ---
     art = str(f.get("art_domain") or "")

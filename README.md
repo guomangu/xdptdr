@@ -18,7 +18,7 @@ Ce script unique installe les dépendances système (`podman`, `podman-compose`,
 
 | Service | URL locale | Rôle |
 | :--- | :--- | :--- |
-| **🛰️ OSINT Command Center (Hub)** | **`http://127.0.0.1:8090`** | **Interface centrale unique** : pilote Auto-VPN/Sentinel, lance SearXNG/Dorks + SpiderFoot + Web-Check + SOCMINT + Forensics, Graphe relationnel & Timeline Canvas pur, Corrélations critiques, Auto-Pivot (+1), Coffre FTS5, archives scellées HMAC-SHA256, Clés API & passerelle MCP (`/api/mcp`) |
+| **🛰️ OSINT Command Center (Hub)** | **`http://127.0.0.1:8090`** | **Interface centrale unique** : pilote Auto-VPN/Sentinel, lance SearXNG/Dorks + SpiderFoot + Web-Check + SOCMINT + Forensics, Graphe relationnel & Timeline Canvas pur, Corrélations critiques, Auto-Pivot (+1), Coffre FTS5, archives scellées HMAC-SHA256, Clés API & passerelle MCP (`/api/mcp`), **flux central « Twitter-like » tag-driven** (barre Token-Chip, micro-tags cliquables, « Organiser par : » termes auto-enrichis) et boucle de précision des termes (`term_index` : « 68 000 » → Colmar, Haut-Rhin) |
 | **🛡️ Sentinel / Auto-VPN** | `http://127.0.0.1:3845` | Tunnel VPN gratuit auto-sélectionné (7 essais), nœuds Sentinel dVPN & Kill Switch `iptables` |
 | **🕷️ SpiderFoot OSINT** | `http://127.0.0.1:5001` | Moteur OSINT automatisé (+200 modules et graphes relationnels) |
 | **🔍 SearXNG** | `http://127.0.0.1:8080` | Métamoteur privé (70+ moteurs, Google Dorking & API JSON) |

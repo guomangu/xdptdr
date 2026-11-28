@@ -38,7 +38,7 @@ ARCHIVEBOX_URL = os.environ.get("ARCHIVEBOX_INTERNAL_URL", "http://127.0.0.1:800
 RENDERER_URL = os.environ.get("RENDERER_INTERNAL_URL", "http://127.0.0.1:8092")
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-_DB_LOCK = threading.Lock()
+_DB_LOCK = threading.RLock()  # RLock : term_lookup/learn_term peuvent être appelés depuis search_vault (même thread)
 
 CATEGORIES = {
     "identity": "👤 Identités & Social",
@@ -307,6 +307,20 @@ def init_db():
                     last_hit_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_call_cache_engine ON external_call_cache(engine, created_at DESC);
+
+                -- Spec 06 : index des termes auto-enrichi (boucle CP <-> ville <-> département, etc.)
+                CREATE TABLE IF NOT EXISTS term_index (
+                    term_norm TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    expansions TEXT NOT NULL DEFAULT '[]',
+                    evidence INTEGER NOT NULL DEFAULT 1,
+                    sources TEXT NOT NULL DEFAULT '',
+                    inv_id TEXT NOT NULL DEFAULT '',
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_term_index_kind ON term_index(kind, evidence DESC, last_seen DESC);
             """)
             # Migrations idempotentes pour bases existantes
             _ensure_column(conn, "findings", "confidence", "REAL DEFAULT 0.85")
@@ -556,6 +570,7 @@ def store_findings(inv_id, target, items):
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     target_spec = taxonomy.parse_target_spec(target) if target else None
     inserted = 0
+    _learn_blobs = []
     with _DB_LOCK:
         conn = _connect()
         try:
@@ -574,6 +589,7 @@ def store_findings(inv_id, target, items):
                 custom_tags = item.get("tags")
                 custom_rel = str(item.get("relation_type", "")).strip()
                 observed_at = str(item.get("observed_at", "") or "").strip() or now
+                _learn_blobs.append(f"{title} {snippet} {value}")
 
                 arch_id = None
                 if url:
@@ -714,6 +730,18 @@ def store_findings(inv_id, target, items):
             conn.commit()
         finally:
             conn.close()
+    # Boucle d'auto-enrichissement (hors verrou DB) : apprendre les co-occurrences détectées
+    # dans les contenus ingérés (CP <-> ville <-> département, etc.)
+    _hint_locs = sorted(taxonomy.KNOWN_LOCATIONS, key=len, reverse=True)[:48]
+    for blob in _learn_blobs:
+        if not blob:
+            continue
+        if re.search(r"\d{5}", taxonomy.collapse_spaced_numbers(blob)):
+            learn_cooccurrences_from_text(blob, source="ingest", inv_id=inv_id or "")
+        else:
+            blob_n = f" {taxonomy.normalize_text(blob)} "
+            if any(f" {l} " in blob_n or f" {l}," in blob_n for l in _hint_locs):
+                learn_cooccurrences_from_text(blob, source="ingest", inv_id=inv_id or "")
     tree_engine.invalidate_tree_cache()
     return inserted
 
@@ -1514,6 +1542,7 @@ def get_vault_stats():
             cache_row = conn.execute(
                 "SELECT COUNT(*) AS c, COALESCE(SUM(hit_count), 0) AS h FROM external_call_cache"
             ).fetchone()
+            terms_row = conn.execute("SELECT COUNT(*) AS c, COALESCE(SUM(evidence), 0) AS e FROM term_index").fetchone()
             return {
                 "findings": total_f,
                 "archives": total_a,
@@ -1521,6 +1550,8 @@ def get_vault_stats():
                 "by_category": by_cat,
                 "cached_calls": cache_row["c"] if cache_row else 0,
                 "cache_hits": cache_row["h"] if cache_row else 0,
+                "terms": terms_row["c"] if terms_row else 0,
+                "term_evidence": terms_row["e"] if terms_row else 0,
             }
         finally:
             conn.close()
@@ -1546,11 +1577,189 @@ def _filter_findings_by_tags(findings, tags):
     return matched
 
 
+# ==============================================================================
+# Spec 06 — Index des termes auto-enrichi (boucle d'apprentissage : CP <-> ville <-> département,
+# alimentée par les termes de recherche saisis ET les termes détectés dans les contenus ingérés)
+# ==============================================================================
+def learn_term(term, kind="", label="", expansions=None, source="", inv_id=""):
+    """Upsert d'un terme appris : chaque co-occurrence détectée ou confirmation utilisateur ajoute +1 preuve."""
+    init_db()
+    t = taxonomy.normalize_text(term)
+    if not t or len(t) > 80:
+        return False
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    exps = sorted({taxonomy.normalize_text(e) for e in (expansions or []) if e and taxonomy.normalize_text(e) != t})
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT label, expansions, evidence, sources FROM term_index WHERE term_norm = ?", (t,)
+            ).fetchone()
+            if row:
+                old_exps = set(json.loads(row["expansions"] or "[]"))
+                merged = sorted(old_exps | set(exps))
+                srcs = sorted({s for s in (row["sources"] or "").split(",") if s} | ({source} if source else set()))
+                conn.execute(
+                    "UPDATE term_index SET label = ?, expansions = ?, evidence = ?, sources = ?, last_seen = ? WHERE term_norm = ?",
+                    (label or row["label"], json.dumps(merged, ensure_ascii=False), int(row["evidence"]) + 1, ",".join(srcs[:12]), now, t),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO term_index (term_norm, kind, label, expansions, evidence, sources, inv_id, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?)",
+                    (t, kind, label, json.dumps(exps, ensure_ascii=False), 1, (source or "")[:60], inv_id or "", now, now),
+                )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+
+def learn_cooccurrences_from_text(text, source="", inv_id=""):
+    """Apprend dans `term_index` les co-occurrences d'un texte (requête saisie ou contenu détecté)."""
+    pairs = taxonomy.extract_term_cooccurrences(text)
+    n = 0
+    for p in pairs:
+        if learn_term(p["term"], kind=p.get("kind", ""), label=p.get("label", ""), expansions=[p["expansion"]], source=source or "auto", inv_id=inv_id):
+            n += 1
+    if n:
+        tree_engine.invalidate_tree_cache()
+    return n
+
+
+def get_term(term_norm):
+    """Retourne la ligne `term_index` d'un terme (avec expansions décodées) ou None."""
+    init_db()
+    t = taxonomy.normalize_text(term_norm)
+    if not t:
+        return None
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT * FROM term_index WHERE term_norm = ?", (t,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["expansions"] = json.loads(d.get("expansions") or "[]")
+            return d
+        finally:
+            conn.close()
+
+
+def term_lookup(term_norm):
+    """Expansions apprises d'un terme — utilisées pour enrichir les libellés des micro-tags (chips)."""
+    row = get_term(term_norm)
+    return list(row["expansions"]) if row else []
+
+
+def search_terms(q="", limit=12):
+    """Autocomplétion globale : termes appris (preuve d'abord) + indices statiques (CP -> département, villes connues)."""
+    init_db()
+    qn = taxonomy.normalize_text(taxonomy.collapse_spaced_numbers(q or ""))
+    out = []
+    if qn:
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                rows = conn.execute(
+                    "SELECT term_norm, kind, label, expansions, evidence FROM term_index WHERE term_norm LIKE ? ORDER BY evidence DESC, last_seen DESC LIMIT ?",
+                    (qn + "%", limit),
+                ).fetchall()
+            finally:
+                conn.close()
+        for r in rows:
+            out.append({
+                "term": r["term_norm"], "kind": r["kind"], "label": r["label"] or r["term_norm"],
+                "expansions": json.loads(r["expansions"] or "[]"), "evidence": r["evidence"],
+            })
+    if qn.isdigit() and len(qn) == 5:
+        dept = taxonomy.postal_to_department(qn)
+        if dept:
+            out.insert(0, {"term": qn, "kind": "postal_code", "label": f"CP {qn} — {dept}", "expansions": [taxonomy.normalize_text(dept)], "evidence": 0})
+    seen = {t["term"] for t in out}
+    if qn:
+        for loc in sorted(taxonomy.KNOWN_LOCATIONS, key=len, reverse=True):
+            if len(out) >= limit:
+                break
+            if loc.startswith(qn) and loc not in seen:
+                out.append({"term": loc, "kind": "location", "label": loc.capitalize(), "expansions": term_lookup(loc), "evidence": 0})
+                seen.add(loc)
+    return out
+
+
+def get_terms_for_inv(inv_id="", max_findings=300):
+    """
+    Termes du dossier regroupés par catégorie (location, postal_code, role, year…), enrichis par
+    l'index appris : chaque entrée {term, kind, label, count, evidence, expansions}, triée par
+    fréquence dans le dossier puis preuve (ex. Colmar, puis Mulhouse, puis les zones/départements).
+    """
+    init_db()
+    groups = {}
+    if inv_id:
+        with _DB_LOCK:
+            conn = _connect()
+            try:
+                rows = conn.execute(
+                    "SELECT title, value, url, snippet FROM findings WHERE inv_id = ? AND source != 'target_root' LIMIT ?",
+                    (inv_id, max_findings),
+                ).fetchall()
+            finally:
+                conn.close()
+        dept_norms = {normalize_text_safe(d) for d in taxonomy.DEPARTMENTS.values()}
+        for r in rows:
+            blob = f"{r['title']} {r['value']} {r['snippet']} {r['url']}"
+            norm = taxonomy.normalize_text(taxonomy.collapse_spaced_numbers(blob))
+            padded = f" {norm} "
+            counts = {}
+            for p in taxonomy.extract_term_cooccurrences(blob):
+                key = (p["term"], p["kind"])
+                counts[key] = counts.get(key, 0) + 1
+            for loc in taxonomy.KNOWN_LOCATIONS:
+                if f" {loc} " in padded or f" {loc}," in padded:
+                    counts[(loc, "location")] = counts.get((loc, "location"), 0) + 1
+            for cp in taxonomy.POSTAL_RE.findall(norm)[:5]:
+                counts[(cp, "postal_code")] = counts.get((cp, "postal_code"), 0) + 1
+            for y in taxonomy.YEAR_RE.findall(blob)[:5]:
+                counts[(y, "year")] = counts.get((y, "year"), 0) + 1
+            for role in taxonomy.MULTIWORD_ROLES:
+                if f" {role} " in padded:
+                    counts[(role, "role")] = counts.get((role, "role"), 0) + 1
+            for role in taxonomy.SINGLE_ROLES:
+                if f" {role} " in padded:
+                    counts[(role, "role")] = counts.get((role, "role"), 0) + 1
+            for (term, kind), cnt in counts.items():
+                g = groups.setdefault(kind, {})
+                if term in g:
+                    g[term]["count"] += cnt
+                    continue
+                row = get_term(term)
+                dept = taxonomy.postal_to_department(term) if kind == "postal_code" else ""
+                if row and row.get("label"):
+                    label = row["label"]
+                elif dept:
+                    label = f"CP {term} — {dept}"
+                else:
+                    label = term.capitalize()
+                g[term] = {
+                    "term": term, "kind": kind, "label": label, "count": cnt,
+                    "evidence": (row["evidence"] if row else 0),
+                    "expansions": (row["expansions"] if row else ([taxonomy.normalize_text(dept)] if dept else [])),
+                }
+    result = {
+        kind: sorted(g.values(), key=lambda x: (-x["count"], -x["evidence"], x["term"]))[:40]
+        for kind, g in groups.items()
+    }
+    return {"ok": True, "inv_id": inv_id, "groups": result, "total_terms": sum(len(v) for v in result.values())}
+
+
+def normalize_text_safe(s):
+    return taxonomy.normalize_text(s)
+
+
 def _attach_display_chips(findings):
     """Spec 06 (cahier UX §6.1) — ajoute `display_chips` à chaque finding retourné (léger, déterministe)."""
     for f in findings or []:
         if isinstance(f, dict) and "display_chips" not in f:
-            f["display_chips"] = taxonomy.build_display_chips(f)
+            f["display_chips"] = taxonomy.build_display_chips(f, term_lookup=term_lookup)
     return findings
 
 
@@ -1830,6 +2039,20 @@ def get_vault_tree(inv_id="", query="", tags=None, family="", min_split=6, max_d
         filter_family=fam,
         root_axis=axis,
     )
+
+    # Enrichissement des libellés de chips via l'index des termes appris (CP -> ville, ville -> département)
+    def _enrich_leaves(node_list):
+        for nd in node_list or []:
+            for lf in nd.get("leaves") or []:
+                if isinstance(lf, dict):
+                    lf["display_chips"] = taxonomy.build_display_chips(lf, term_lookup=term_lookup)
+            _enrich_leaves(nd.get("children"))
+
+    _enrich_leaves(built.get("tree"))
+    prof_root = (built.get("profiles") or {}).get("root")
+    if prof_root:
+        _enrich_leaves([prof_root])
+
     result = {
         "ok": True,
         "inv_id": inv_id,

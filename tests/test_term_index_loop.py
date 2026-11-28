@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""
+Suite de tests unitaires Spec 06 — Boucle d'auto-enrichissement des termes (index `term_index`) :
+  1. Normalisation « 68 000 » -> 68000, département via préfixe CP (68000 -> Haut-Rhin)
+  2. Co-occurrences apprises : CP <-> ville <-> département (depuis une requête OU un contenu ingéré)
+  3. term_index persistant : learn/get/search, preuve +1 (y compris confirmation utilisateur)
+  4. Expansion des requêtes (68000 -> « 68000 colmar haut-rhin ») et enrichissement des libellés de chips
+  5. Regroupement « Organiser par : » des termes du dossier (Colmar avant Mulhouse, zones ensuite)
+"""
+
+import importlib
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "containers", "hub")))
+
+import taxonomy
+
+
+class TestTermIndexLoop(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        os.environ["HUB_DATA_DIR"] = self._tmpdir.name
+        import vault
+        import app
+        importlib.reload(vault)
+        importlib.reload(app)
+        self.vault = vault
+        self.app = app
+        self.vault.init_db()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    # 1. Nombres espacés + département statique
+    def test_spaced_postal_and_department_prefix(self):
+        spec = taxonomy.parse_target_spec("recherche 68 000")
+        self.assertIn("68000", spec["postal_codes"])
+        self.assertEqual(taxonomy.postal_to_department("68000"), "Haut-Rhin")
+        self.assertEqual(taxonomy.postal_to_department("75001"), "Paris")
+        self.assertEqual(taxonomy.postal_to_department("20000"), "Corse")
+        self.assertEqual(taxonomy.postal_to_department("99999"), "")
+        self.assertEqual(taxonomy.collapse_spaced_numbers("budget 1 000 000 €"), "budget 1000000 €")
+
+    # 2. Co-occurrences extraites d'un texte (sans auto-lien)
+    def test_extract_term_cooccurrences(self):
+        pairs = taxonomy.extract_term_cooccurrences("Habite à Colmar (Haut-Rhin), CP 68 000")
+        by = {(p["term"], p["expansion"]) for p in pairs}
+        self.assertIn(("68000", "colmar"), by)
+        self.assertIn(("68000", "haut-rhin"), by)
+        self.assertIn(("colmar", "haut-rhin"), by)
+        for p in pairs:
+            self.assertNotEqual(p["term"], p["expansion"])
+        self.assertEqual(taxonomy.extract_term_cooccurrences(""), [])
+
+    # 3. Apprentissage persistant + preuves
+    def test_learn_get_search_terms_and_evidence(self):
+        vault = self.vault
+        self.assertIsNone(vault.get_term("68000"))
+        self.assertTrue(vault.learn_term("68000", kind="postal_code", label="CP 68000 — Colmar (Haut-Rhin)", expansions=["colmar", "haut-rhin"], source="query"))
+        vault.learn_term("68000", kind="postal_code", label="CP 68000 — Colmar (Haut-Rhin)", expansions=["colmar"], source="user_confirm")
+        row = vault.get_term("68000")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["evidence"], 2)
+        self.assertEqual(set(row["expansions"]), {"colmar", "haut-rhin"})
+        self.assertEqual(row["label"], "CP 68000 — Colmar (Haut-Rhin)")
+        terms = vault.search_terms("68")
+        self.assertTrue(any(t["term"] == "68000" for t in terms))
+        # Indice statique CP -> département même sans apprentissage
+        terms2 = vault.search_terms("67000")
+        self.assertEqual(terms2[0]["term"], "67000")
+        self.assertIn("bas-rhin", terms2[0]["expansions"])
+        # Autocomplétion villes connues
+        terms3 = vault.search_terms("col")
+        self.assertTrue(any(t["term"] == "colmar" for t in terms3))
+
+    # 4. Boucle complète : ingestion apprend, la requête s'auto-élargit, les chips s'enrichissent
+    def test_full_loop_ingest_query_expansion_and_chips(self):
+        vault = self.vault
+        app = self.app
+        vault.store_findings("inv_loop", "guillaume anguenot", [
+            {"source": "searxng", "title": "Profil à Colmar (Haut-Rhin)", "value": "https://exemple.fr/p1",
+             "url": "https://exemple.fr/p1", "snippet": "Développeur à Colmar, CP 68 000, Haut-Rhin", "engine": "google"},
+            {"source": "searxng", "title": "Autre à Mulhouse", "value": "https://exemple.fr/p2",
+             "url": "https://exemple.fr/p2", "snippet": "Mulhouse 68100", "engine": "bing"},
+        ])
+        # Ingestion -> apprentissage CP 68000 -> colmar
+        row = vault.get_term("68000")
+        self.assertIsNotNone(row)
+        self.assertIn("colmar", row["expansions"])
+        self.assertIn("haut-rhin", row["expansions"])
+        # La cible « 68 000 » s'auto-élargit avec les expansions apprises
+        expanded = app.expand_target_with_terms("68 000")
+        self.assertIn("68 000", expanded)  # cible d'origine préservée
+        self.assertIn("colmar", expanded)    # expansion apprise ajoutée
+        self.assertIn("haut-rhin", expanded)
+        # Requête SearXNG élargie (boucle auto-enrichissante)
+        captured = []
+        app.searxng_search = lambda q, **k: captured.append(q) or {"ok": True, "query": q, "count": 0, "results": [], "entities": {}}
+        app.run_unified_searxng("68 000")
+        self.assertTrue(any("colmar" in q for q in captured))
+        # Chips enrichis : le libellé CP porte la ville apprise
+        res = vault.search_vault(inv_id="inv_loop")
+        chips = {}
+        for f in res["findings"]:
+            for c in f.get("display_chips", []):
+                chips.setdefault(c["kind"], []).append(c)
+        postal_labels = [c["label"] for c in chips.get("postal", [])]
+        self.assertTrue(any("Colmar" in l and "Haut-Rhin" in l for l in postal_labels), postal_labels)
+
+    # 5. « Organiser par : » — termes du dossier regroupés, triés par fréquence (Colmar avant Mulhouse)
+    def test_terms_for_inv_grouped_and_sorted(self):
+        vault = self.vault
+        vault.store_findings("inv_grp", "guillaume anguenot colmar", [
+            {"source": "searxng", "title": "Colmar Colmar Colmar", "value": "", "url": "https://a.fr", "snippet": "Colmar, 68000 Colmar", "engine": "g"},
+            {"source": "searxng", "title": "Mulhouse", "value": "", "url": "https://b.fr", "snippet": "Mulhouse 68100", "engine": "b"},
+        ])
+        res = vault.get_terms_for_inv("inv_grp")
+        self.assertTrue(res["ok"])
+        locs = res["groups"].get("location", [])
+        terms = [t["term"] for t in locs]
+        self.assertIn("colmar", terms)
+        self.assertIn("mulhouse", terms)
+        # Colmar (3 occurrences) avant Mulhouse (1)
+        self.assertLess(terms.index("colmar"), terms.index("mulhouse"))
+        colmar = next(t for t in locs if t["term"] == "colmar")
+        self.assertIn("haut-rhin", colmar["expansions"])
+        cps = res["groups"].get("postal_code", [])
+        self.assertTrue(any(t["term"] == "68000" for t in cps))
+        cp68 = next(t for t in cps if t["term"] == "68000")
+        self.assertIn("Haut-Rhin", cp68["label"])
+        self.assertGreaterEqual(res["total_terms"], 3)
+
+    # 6. Stats du coffre incluent l'index des termes
+    def test_vault_stats_include_terms(self):
+        self.vault.learn_term("colmar", kind="location", label="Colmar — Haut-Rhin", expansions=["haut-rhin"], source="test")
+        stats = self.vault.get_vault_stats()
+        self.assertGreaterEqual(stats["terms"], 1)
+        self.assertGreaterEqual(stats["term_evidence"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -29,6 +29,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
    - `vault.classify_finding(...)` reste rétrocompatible `(cat, tags)` tout en déléguant à `taxonomy.classify_and_tag(...)`.
 4. **Budget mémoire & gestion cache** :
    - `osint-hub` est plafonné à `mem_limit: 128m`. Le cache d'arbres dans `tree_engine.py` est un LRU borné à **16 entrées**, invalidé systématiquement sur toute écriture SQLite (`store_findings`, `merge_findings`, `archive_url`, `reclassify_investigation`).
+   - La table `term_index` (boucle d'auto-enrichissement des termes) reste bornée : termes normalisés ≤ 80 caractères, sources plafonnées à 12, pas de contenu brut stocké — aucun impact sur le budget `128m`.
 5. **Arrêt propre `SIGTERM`** :
    - `app.py` et `webui.py` interceptent `SIGTERM`/`SIGINT` pour quitter sans délai de 10 s sous Podman.
 6. **Spécificités amont vérifiées** :
@@ -43,8 +44,10 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | Méthode | Endpoint | Paramètres / Corps | Réponse & comportement |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/` | — | Sert `containers/hub/index.html` (SPA complète sans dépendance). |
-| `GET` | `/api/health` | — | État des 9 services, ports publics, stats coffre (`findings`, `archives`, `relations`, `by_category`) et tunnel VPN actif. |
+| `GET` | `/api/health` | — | État des 9 services, ports publics, stats coffre (`findings`, `archives`, `relations`, `by_category`, `terms`, `term_evidence`) et tunnel VPN actif. |
 | `GET` | `/api/activity` | — | 40 derniers événements du journal temps réel unifié du Hub. |
+| `GET` | `/api/terms` | `q?` (autocomplétion globale) ou `inv_id` + `kind?` (catégories du dossier) | **Spec 06 — boucle d'auto-enrichissement des termes** : sans `inv_id`, suggestions `term_index` (preuve d'abord) + indices statiques (CP → département, villes connues) ; avec `inv_id`, termes du dossier regroupés par catégorie (`location`, `postal_code`, `role`, `year`…), enrichis et triés par fréquence puis preuve. |
+| `POST` | `/api/terms/confirm` | `{term, expansion?, kind?, label?, inv_id?}` | Confirmation opérateur d'un terme : **+1 preuve** dans `term_index` (`source=user_confirm`) — fiabilisation progressive. Retourne la ligne à jour. |
 | `GET` | `/api/parse-target` | `q`, `preset?` | Compilateur d'Entropie (`taxonomy.parse_target_spec`) → `{ok, parsed: {kind, is_raw_dump, core_entity, sf_target, qualifiers, resolvability, tiered_tokens, execution_plan, queries_preview}}`. |
 | `POST` | `/api/investigate` | `{target, name?, run_searxng?, run_spiderfoot?, auto_archive?, auto_forensics?, dork_preset?, categories?, sf_usecase?, autopivot_depth?: 2, inv_id?, append_tokens?}` | Parse la cible composée, lance SearXNG (dorks ciblés), classe & trie par pertinence probabiliste, stocke en SQLite/FTS5, lance SpiderFoot sur `sf_target`, Web-Check, SOCMINT, GitHub API, Auto-Archive Top 5 (uniquement `S_anchor >= 0.85`), Auto-Forensics Top 3 PDF et **Auto-Pivot récursif multi-niveaux** si `autopivot_depth > 0`. Retourne `{ok, investigation, searxng, spiderfoot, correlations, tree, autopivot, auto_archiving}`. **Mode incrémental (Spec 06 §6.1)** : si `inv_id` existe dans `investigations.json` et `append_tokens` est fourni, le dossier est **réutilisé** (pas de nouveau dossier), seules les requêtes delta inédites sont lancées (cache `external_call_cache` anti-doublon), les nouvelles entrées sont marquées `qual:delta_new`, la cible racine évolue (`vault.extend_investigation_root_target`) et `reclassify_investigation` met à jour `S_graph`/`S_corr` ; la réponse contient en plus `incremental: true` et `delta: {inv_id, append_tokens, new_findings, queries, reclassified}`. |
 | `POST` | `/api/investigate/autopivot` | `{inv_id, max_depth?: 2, max_pivots?: 5, min_confidence?: 0.55}` | Auto-pivot récursif multi-niveaux (1..5) classé du plus probable au moins probable, dédupliqué via `autopivot_history` et croisant SearXNG + SOCMINT + Web-Check + BFS entre chaque niveau. |
@@ -147,6 +150,16 @@ autopivot_history(
   entity_norm TEXT NOT NULL, entity_raw TEXT NOT NULL, entity_type TEXT NOT NULL,
   depth INTEGER DEFAULT 1, score REAL DEFAULT 0.0, findings_added INTEGER DEFAULT 0,
   created_at TEXT NOT NULL, UNIQUE(inv_id, entity_norm)
+);
+
+-- Index des termes auto-enrichi (boucle CP <-> ville <-> département, alimentée par les
+-- requêtes saisies et les contenus ingérés ; +1 preuve par co-occurrence ou confirmation)
+term_index(
+  term_norm TEXT PRIMARY KEY, kind TEXT DEFAULT '', label TEXT DEFAULT '',
+  expansions TEXT DEFAULT '[]',          -- JSON: expansions apprises (ex. ["colmar","haut-rhin"])
+  evidence INTEGER DEFAULT 1,            -- nombre de preuves cumulées
+  sources TEXT DEFAULT '', inv_id TEXT DEFAULT '',
+  first_seen TEXT, last_seen TEXT
 );
 
 -- Cache persistant des appels externes réussis (SearXNG, Maigret, Holehe, Web-Check, Forensics)
