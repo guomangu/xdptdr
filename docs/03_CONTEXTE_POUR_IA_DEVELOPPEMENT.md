@@ -46,9 +46,10 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `GET` | `/api/health` | — | État des 9 services, ports publics, stats coffre (`findings`, `archives`, `relations`, `by_category`) et tunnel VPN actif. |
 | `GET` | `/api/activity` | — | 40 derniers événements du journal temps réel unifié du Hub. |
 | `GET` | `/api/parse-target` | `q`, `preset?` | Analyse multi-termes déterministe (`taxonomy.parse_target_spec`) → `{ok, parsed: {kind, core_entity, sf_target, qualifiers, queries_preview}}`. |
-| `POST` | `/api/investigate` | `{target, name?, run_searxng?, run_spiderfoot?, auto_archive?, auto_forensics?, dork_preset?, categories?, sf_usecase?}` | Parse la cible composée, lance SearXNG (dorks ciblés), classe & trie par pertinence probabiliste, stocke en SQLite/FTS5, lance SpiderFoot sur `sf_target`, Web-Check, SOCMINT, GitHub API, Auto-Archive Top 5 et Auto-Forensics Top 3 PDF. Retourne `{ok, investigation, searxng, spiderfoot, correlations, tree, auto_archiving}`. |
-| `POST` | `/api/investigate/autopivot` | `{inv_id, max_pivots?: 5, min_confidence?: 0.85}` | Auto-pivot récursif borné en arrière-plan sur les entités inédites. |
-| `GET` | `/api/investigate/autopivot/status` | `inv_id` | État d'avancement et découvertes ajoutées par l'auto-pivot. |
+| `POST` | `/api/investigate` | `{target, name?, run_searxng?, run_spiderfoot?, auto_archive?, auto_forensics?, dork_preset?, categories?, sf_usecase?, autopivot_depth?: 2}` | Parse la cible composée, lance SearXNG (dorks ciblés), classe & trie par pertinence probabiliste, stocke en SQLite/FTS5, lance SpiderFoot sur `sf_target`, Web-Check, SOCMINT, GitHub API, Auto-Archive Top 5, Auto-Forensics Top 3 PDF et **Auto-Pivot récursif multi-niveaux** si `autopivot_depth > 0`. Retourne `{ok, investigation, searxng, spiderfoot, correlations, tree, autopivot, auto_archiving}`. |
+| `POST` | `/api/investigate/autopivot` | `{inv_id, max_depth?: 2, max_pivots?: 5, min_confidence?: 0.55}` | Auto-pivot récursif multi-niveaux (1..5) classé du plus probable au moins probable, dédupliqué via `autopivot_history` et croisant SearXNG + SOCMINT + Web-Check + BFS entre chaque niveau. |
+| `POST` | `/api/investigate/autopivot/stop` | `{inv_id}` | Demande l'arrêt gracieux d'un auto-pivot récursif en cours. |
+| `GET` | `/api/investigate/autopivot/status` | `inv_id` | État détaillé (`current_level`, `max_depth`, `current_entity`, `pivots`, `findings_added`, `correlations_count`, `log`). |
 | `POST` | `/api/webcheck` | `{url, inv_id?, target?}` | Audit passif TLS/X.509 SAN, HTTP headers, technologies, Analytics IDs, `robots.txt` & `security.txt` + injection Coffre. |
 | `POST` | `/api/socmint/lookup` | `{target, mode?: "auto"\|"username"\|"email", inv_id?}` | Appel `socmint-worker` (`:8091` Maigret / Holehe) + injection Coffre. |
 | `POST` | `/api/forensics/inspect` | `{url, inv_id?, target?}` | Appel `doc-forensics` (`:8093` ExifTool + Poppler + OCR) + injection Coffre. |
@@ -118,6 +119,14 @@ relations(
 
 -- Index plein-texte FTS5 (inclut les tags normalisés type:*, domain:*, qual:*, family:*)
 vault_fts USING fts5(ref_type, ref_id, target, category, title, content);
+
+-- Historique persistant des pivots automatiques (anti-redondance multi-sessions)
+autopivot_history(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, inv_id TEXT NOT NULL,
+  entity_norm TEXT NOT NULL, entity_raw TEXT NOT NULL, entity_type TEXT NOT NULL,
+  depth INTEGER DEFAULT 1, score REAL DEFAULT 0.0, findings_added INTEGER DEFAULT 0,
+  created_at TEXT NOT NULL, UNIQUE(inv_id, entity_norm)
+);
 ```
 
 ---

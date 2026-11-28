@@ -40,6 +40,8 @@ STRONG_RELATION_TYPES = {
     "AUTHORED_BY",
     "LOCATED_AT",
     "USES_TECH",
+    "PIVOTED_FROM",
+    "CORROBORATES",
 }
 
 _CACHE_LOCK = threading.Lock()

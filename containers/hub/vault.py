@@ -268,6 +268,20 @@ def init_db():
                     title,
                     content
                 );
+
+                CREATE TABLE IF NOT EXISTS autopivot_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    inv_id TEXT NOT NULL,
+                    entity_norm TEXT NOT NULL,
+                    entity_raw TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    depth INTEGER DEFAULT 1,
+                    score REAL DEFAULT 0.0,
+                    findings_added INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(inv_id, entity_norm)
+                );
+                CREATE INDEX IF NOT EXISTS idx_autopivot_inv ON autopivot_history(inv_id);
             """)
             # Migrations idempotentes pour bases existantes
             _ensure_column(conn, "findings", "confidence", "REAL DEFAULT 0.85")
@@ -470,8 +484,19 @@ def store_findings(inv_id, target, items):
                     url_to_fid[url] = actual_fid
 
                 # Extraction automatique de triplets dans `relations`
+                parent_fid = str(item.get("parent_finding_id", "") or "").strip()
+                rel_inv = inv_id or "global"
+                if parent_fid and parent_fid != actual_fid:
+                    p_rel = custom_rel or "PIVOTED_FROM"
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO relations
+                        (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (rel_inv, parent_fid, p_rel, actual_fid, confidence, f"autopivot:{source}"[:160], now),
+                    )
                 if root_id and actual_fid != root_id:
-                    rel_inv = inv_id or "global"
                     if cat == "contact" and url and url in url_to_fid and url_to_fid[url] != actual_fid:
                         conn.execute(
                             """
@@ -1510,6 +1535,49 @@ def reclassify_investigation(inv_id=""):
 
     tree_engine.invalidate_tree_cache()
     return {"ok": True, "inv_id": inv_id, "reclassified": updated}
+
+
+def get_pivoted_entities(inv_id):
+    """Retourne l'ensemble des entités (normalisées) déjà pivotées pour ce dossier (anti-redondance)."""
+    init_db()
+    if not inv_id:
+        return set()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT entity_norm FROM autopivot_history WHERE inv_id = ?",
+                (inv_id,),
+            ).fetchall()
+            return {r["entity_norm"] for r in rows}
+        finally:
+            conn.close()
+
+
+def record_autopivot_entity(inv_id, entity_raw, entity_type, depth=1, score=0.0, findings_added=0):
+    """Enregistre une entité pivotée dans autopivot_history pour éviter toute recherche redondante."""
+    init_db()
+    if not inv_id or not entity_raw:
+        return
+    entity_norm = taxonomy.normalize_text(entity_raw)
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO autopivot_history
+                (inv_id, entity_norm, entity_raw, entity_type, depth, score, findings_added, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(inv_id, entity_norm) DO UPDATE SET
+                    findings_added = excluded.findings_added,
+                    depth = MIN(depth, excluded.depth)
+                """,
+                (inv_id, entity_norm, str(entity_raw)[:200], str(entity_type)[:40], int(depth), float(score), int(findings_added), now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def get_archive_content(arch_id, mode="text"):

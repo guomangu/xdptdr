@@ -283,6 +283,15 @@
           <option value="all">SpiderFoot : All (+200 modules)</option>
         </select>
 
+        <select id="autopivot-depth" title="Nombre de niveaux de pivots automatiques récursifs">
+          <option value="0">🔄 Auto-Pivot : Désactivé (0)</option>
+          <option value="1">🔄 Auto-Pivot : 1 niveau</option>
+          <option value="2" selected>🔄 Auto-Pivot : 2 niveaux (recommandé)</option>
+          <option value="3">🔄 Auto-Pivot : 3 niveaux (approfondi)</option>
+          <option value="4">🔄 Auto-Pivot : 4 niveaux (très profond)</option>
+          <option value="5">🔄 Auto-Pivot : 5 niveaux (exhaustif)</option>
+        </select>
+
         <label class="chk"><input type="checkbox" id="chk-auto-archive" checked> 📦 Archiver auto Top 5</label>
         <label class="chk"><input type="checkbox" id="chk-auto-forensics" checked> 🔬 Forensics auto Top 3 PDF</label>
       </div>
@@ -305,6 +314,7 @@
     </div>
 
     <div id="active-investigation-area" style="display:none;">
+      <div id="autopivot-live-bar" style="display:none; margin-bottom:12px; padding:10px 14px; background:rgba(56,189,248,0.09); border:1px solid var(--accent); border-radius:10px; font-size:0.84rem;"></div>
       <div id="search-correlations-banner"></div>
       <div class="grid-2">
         <div>
@@ -876,6 +886,7 @@ async function launchInvestigation() {
   const autoForensics = document.getElementById('chk-auto-forensics') ? document.getElementById('chk-auto-forensics').checked : true;
   const dorkPreset = document.getElementById('dork-preset').value;
   const sfUsecase = document.getElementById('sf-usecase').value;
+  const autopivotDepth = parseInt(document.getElementById('autopivot-depth') ? document.getElementById('autopivot-depth').value : '2', 10) || 0;
 
   btn.disabled = true;
   btn.textContent = '⏳ Investigation en cours...';
@@ -884,7 +895,7 @@ async function launchInvestigation() {
   document.getElementById('live-scan-badge').className = 'badge b-info';
   document.getElementById('live-scan-meta').textContent = `Cible : ${target}`;
 
-  pushCmdLog(`investigate --target "${target}" --dork=${dorkPreset} --spiderfoot=${sfUsecase}`);
+  pushCmdLog(`investigate --target "${target}" --dork=${dorkPreset} --spiderfoot=${sfUsecase} --autopivot-depth=${autopivotDepth}`);
   if (runSearx) pushCmdLog(`searxng-query --preset ${dorkPreset} "${target}" (exécution en cours...)`);
   if (runSf) pushCmdLog(`spiderfoot-start --profile ${sfUsecase} "${target}"`);
 
@@ -901,6 +912,7 @@ async function launchInvestigation() {
         auto_forensics: autoForensics,
         dork_preset: dorkPreset,
         sf_usecase: sfUsecase,
+        autopivot_depth: autopivotDepth,
       })
     });
 
@@ -930,6 +942,10 @@ async function launchInvestigation() {
     }
 
     renderInvestigationResult(res.investigation, res.searxng, res.spiderfoot, res.correlations || [], res.tree || null);
+    if (res.autopivot && res.autopivot.started && res.investigation && res.investigation.id) {
+      pushCmdLog(`autopivot-auto --inv ${res.investigation.id} --depth ${autopivotDepth} (expansion récursive du plus probable au moins probable)`);
+      pollAutoPivot(res.investigation.id);
+    }
     refreshHealth();
     toast('Investigation lancée, classée et sauvegardée dans ./hub-data/.');
   } catch (err) {
@@ -2008,31 +2024,83 @@ function renderCorrelationsBanner(containerId, correlations) {
   `;
 }
 
-async function triggerAutoPivot(invId) {
+let _lastApFindingsCount = {};
+
+async function triggerAutoPivot(invId, customDepth = null) {
   const id = invId || (_activeInv ? _activeInv.id : '');
   if (!id) { toast('Sélectionnez ou lancez d\'abord une investigation.'); return; }
-  pushCmdLog(`autopivot --inv ${id} --max-pivots 5 --min-confidence 0.85`);
+  const selEl = document.getElementById('autopivot-depth');
+  const selVal = selEl ? (parseInt(selEl.value, 10) || 0) : 2;
+  const maxDepth = customDepth || (selVal > 0 ? selVal : 2);
+  pushCmdLog(`autopivot --inv ${id} --depth ${maxDepth} --max-pivots 5 --min-confidence 0.55`);
   const res = await api('/api/investigate/autopivot', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({inv_id: id, max_pivots: 5, min_confidence: 0.85})
+    body: JSON.stringify({inv_id: id, max_depth: maxDepth, max_pivots: 5, min_confidence: 0.55})
   });
   if (res.ok) {
-    toast('Auto-Pivot (+1) lancé en arrière-plan (max 5 entités)...');
+    toast(`Auto-Pivot récursif lancé (${maxDepth} niveau(x), sans refaire les pivots déjà effectués)...`);
+    _lastApFindingsCount[id] = 0;
     pollAutoPivot(id);
   } else {
     toast(res.error || 'Échec de l\'auto-pivot.');
   }
 }
 
+async function stopAutoPivot(invId) {
+  if (!invId) return;
+  const res = await api('/api/investigate/autopivot/stop', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({inv_id: invId})
+  });
+  if (res.ok) toast('Arrêt gracieux de l\'Auto-Pivot demandé.');
+}
+
 async function pollAutoPivot(invId) {
   const res = await api('/api/investigate/autopivot/status?inv_id=' + encodeURIComponent(invId));
   const st = res.status || {};
+  const bar = document.getElementById('autopivot-live-bar');
+  const added = st.findings_added || 0;
+  const pivotsCount = (st.pivots || []).length;
+
+  if (bar) {
+    bar.style.display = 'block';
+    if (st.running) {
+      bar.innerHTML = `
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <span class="badge b-info">🔄 AUTO-PIVOT RÉCURSIF · NIVEAU ${st.current_level || 1}/${st.max_depth || 2}</span>
+            <strong style="margin-left:8px;">${esc(st.current_entity || 'Analyse des entités prioritaires...')}</strong>
+            <span class="muted" style="margin-left:8px;">${pivotsCount} pivot(s) · +${added} découverte(s)</span>
+          </div>
+          <button class="danger sm" onclick="stopAutoPivot('${esc(invId)}')">⏹️ Stopper Auto-Pivot</button>
+        </div>
+      `;
+    } else {
+      bar.innerHTML = `
+        <div class="row" style="justify-content:space-between;">
+          <div>
+            <span class="badge b-ok">✅ AUTO-PIVOT TERMINÉ (${st.current_level || 0}/${st.max_depth || 2} niveaux)</span>
+            <span style="margin-left:8px;"><strong>${pivotsCount}</strong> pivot(s) exécuté(s) · <strong>+${added}</strong> découverte(s) croisée(s) · <strong>${st.correlations_count || 0}</strong> corrélation(s)</span>
+          </div>
+          <button class="sec sm" onclick="document.getElementById('autopivot-live-bar').style.display='none'">Masquer</button>
+        </div>
+      `;
+    }
+  }
+
+  // Rafraîchir l'arbre/graphe en direct dès que de nouvelles découvertes arrivent
+  if (added > (_lastApFindingsCount[invId] || 0)) {
+    _lastApFindingsCount[invId] = added;
+    refreshActiveViews();
+  }
+
   if (st.running) {
-    setTimeout(() => pollAutoPivot(invId), 2000);
+    setTimeout(() => pollAutoPivot(invId), 2500);
   } else {
-    pushCmdLog(`autopivot-done --inv ${invId} -> +${st.findings_added || 0} découvertes (${(st.pivots || []).length} pivots)`);
-    toast(`Auto-Pivot terminé : +${st.findings_added || 0} découverte(s) ajoutée(s).`);
+    pushCmdLog(`autopivot-done --inv ${invId} -> +${added} découvertes (${pivotsCount} pivots sur ${st.current_level || 0} niveau(x))`);
+    toast(`Auto-Pivot récursif terminé : +${added} découverte(s) ajoutée(s) (${pivotsCount} pivots).`);
     refreshActiveViews();
   }
 }

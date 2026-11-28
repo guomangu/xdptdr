@@ -811,10 +811,204 @@ def run_forensics_inspect(url, inv_id="", target=""):
     }
 
 
-def start_autopivot(inv_id, max_pivots=5, min_confidence=0.85):
-    """Lance un auto-pivot récursif borné en arrière-plan sur les entités inédites d'un dossier."""
+_GENERIC_PIVOT_DOMAINS = {
+    "wikipedia.org", "wikimedia.org", "google.com", "bing.com", "duckduckgo.com",
+    "yahoo.com", "prezi.com", "indeed.fr", "indeed.com", "leboncoin.fr", "amazon.fr",
+    "amazon.com", "apple.com", "microsoft.com", "w3.org", "schema.org", "cloudflare.com",
+    "118000.fr", "le118000.fr", "pagesjaunes.fr", "pagesblanches.fr", "dna.fr",
+}
+
+_SOCIAL_NON_USER_SEGS = {
+    "in", "pub", "dir", "p", "u", "user", "users", "profile", "profiles", "people",
+    "search", "explore", "topics", "watch", "posts", "status", "questions", "hashtag",
+    "reel", "reels", "stories", "events", "groups", "pages", "company", "school",
+    "jobs", "login", "signup", "about", "help", "privacy", "terms", "share", "intent",
+}
+
+
+def _extract_username_from_url(url):
+    """Extrait un pseudonyme/slug exploitable depuis une URL de profil social ou forge de code."""
+    if not url:
+        return []
+    host = taxonomy.extract_host(url)
+    if not (any(h in host for h in taxonomy.SOCIAL_HOSTS) or any(h in host for h in taxonomy.CODE_DEVOPS_HOSTS)):
+        return []
+    segs = [s.strip() for s in urllib.parse.urlparse(url).path.strip("/").split("/") if s.strip()]
+    if not segs:
+        return []
+
+    cand = ""
+    if segs[0].lower() in ("in", "u", "user", "users", "profile", "people") and len(segs) >= 2:
+        cand = segs[1]
+    elif segs[0].lower() not in _SOCIAL_NON_USER_SEGS:
+        cand = segs[0]
+
+    cand = cand.lstrip("@").strip()
+    if not cand or len(cand) < 3 or len(cand) > 64 or cand.lower() in _SOCIAL_NON_USER_SEGS:
+        return []
+
+    out = [cand]
+    # Nettoyer les suffixes numériques LinkedIn (ex: guillaume-anguenot-378737176 -> guillaume-anguenot)
+    stripped_li = re.sub(r"-[0-9a-f]{6,}$", "", cand, flags=re.IGNORECASE)
+    if stripped_li != cand and len(stripped_li) >= 4:
+        out.append(stripped_li)
+    # Nettoyer les suffixes numériques Facebook (ex: guillaume.anguenot.9 -> guillaume.anguenot)
+    stripped_fb = re.sub(r"\.\d{1,4}$", "", cand)
+    if stripped_fb != cand and len(stripped_fb) >= 4:
+        out.append(stripped_fb)
+    return list(dict.fromkeys(out))
+
+
+def extract_pivot_candidates(nodes, inv_target, already_pivoted, min_confidence=0.55):
+    """
+    Extrait TOUTES les entités pivotables (usernames de profils, e-mails, domaines propres,
+    analytics IDs, auteurs EXIF, IPs) depuis les découvertes d'un dossier,
+    déduplique contre `already_pivoted` et la cible initiale, et classe strictement
+    du plus probable au moins probable.
+    """
+    t_spec = taxonomy.parse_target_spec(inv_target) if inv_target else None
+    skip_norms = set(already_pivoted or set())
+    if t_spec:
+        for s in (t_spec.get("norm"), t_spec.get("core_norm")):
+            if s:
+                skip_norms.add(s)
+
+    fam_weights = {
+        "family:direct": 1.00,
+        "family:ecosystem": 0.88,
+        "family:homonym": 0.64,
+        "family:noise": 0.25,
+    }
+    type_weights = {
+        "email": 1.00,
+        "analytics": 0.98,
+        "username": 0.94,
+        "domain": 0.90,
+        "person": 0.85,
+        "ip": 0.82,
+    }
+
+    pool = {}  # norm_key -> candidate dict
+
+    def _register(entity_raw, ptype, node):
+        ent = str(entity_raw or "").strip()
+        if not ent or len(ent) < 3 or len(ent) > 120:
+            return
+        ent_norm = taxonomy.normalize_text(ent)
+        if not ent_norm or ent_norm in skip_norms:
+            return
+        fam = str(node.get("family") or "family:ecosystem")
+        # Ne jamais pivoter sur du bruit pur
+        if fam == "family:noise":
+            return
+        conf = float(node.get("confidence") or 0.5)
+        if conf < min_confidence and fam != "family:direct":
+            return
+
+        prob = round(
+            min(1.0, fam_weights.get(fam, 0.5) * max(conf, 0.5) * type_weights.get(ptype, 0.8)),
+            4,
+        )
+        slot = pool.get(ent_norm)
+        if slot is None:
+            pool[ent_norm] = {
+                "entity": ent,
+                "entity_norm": ent_norm,
+                "type": ptype,
+                "prob_score": prob,
+                "family": fam,
+                "parent_finding_id": node.get("id", ""),
+                "corroborations": 1,
+            }
+        else:
+            slot["corroborations"] += 1
+            # Bonus de corroboration multi-sources (+0.04 par preuve supplémentaire)
+            slot["prob_score"] = round(min(1.0, max(slot["prob_score"], prob) + 0.04), 4)
+            if fam == "family:direct" and slot["family"] != "family:direct":
+                slot["family"] = fam
+                slot["parent_finding_id"] = node.get("id", "")
+
+    for n in nodes or ():
+        if n.get("source") == "target_root":
+            continue
+        url = str(n.get("url") or "")
+        val = str(n.get("value") or "").strip()
+        title = str(n.get("title") or "")
+        snippet = str(n.get("snippet") or "")
+        dtype = str(n.get("data_type") or "")
+        blob = f"{title} {val} {snippet}"
+
+        # 1. E-mails présents dans valeur, titre ou snippet
+        for em in taxonomy.EMAIL_RE.findall(blob):
+            _register(em.lower(), "email", n)
+
+        # 2. Analytics IDs (pivots techniques ultra-forts)
+        for aid in taxonomy.ANALYTICS_RE.findall(blob):
+            _register(aid, "analytics", n)
+
+        # 3. Usernames / slugs extraits des URLs de profils sociaux & forges de code
+        for uname in _extract_username_from_url(url):
+            _register(uname, "username", n)
+
+        # 4. Valeur directe non-URL (domaine, pseudo, IP, auteur EXIF)
+        if val and not val.startswith(("http://", "https://")):
+            if taxonomy.IPV4_RE.fullmatch(val):
+                _register(val, "ip", n)
+            elif taxonomy.DOMAIN_RE.fullmatch(val):
+                reg = taxonomy.extract_registrable_domain(val)
+                if reg and reg not in _GENERIC_PIVOT_DOMAINS and not (
+                    any(h in val.lower() for h in taxonomy.SOCIAL_HOSTS)
+                    or any(h in val.lower() for h in taxonomy.CODE_DEVOPS_HOSTS)
+                    or any(h in val.lower() for h in taxonomy.DIRECTORY_NOISE_HOSTS)
+                ):
+                    _register(val.lower(), "domain", n)
+            elif dtype == "type:person_name" or "qual:has_author_meta" in str(n.get("tags") or ""):
+                _register(val, "person", n)
+            elif dtype == "type:username" and " " not in val:
+                _register(val.lstrip("@"), "username", n)
+
+        # 5. Domaine propre d'une URL (hors plateformes sociales/annuaires/génériques)
+        if url:
+            host = taxonomy.extract_host(url)
+            reg = taxonomy.extract_registrable_domain(host)
+            if reg and reg not in _GENERIC_PIVOT_DOMAINS and not (
+                any(h in host for h in taxonomy.SOCIAL_HOSTS)
+                or any(h in host for h in taxonomy.CODE_DEVOPS_HOSTS)
+                or any(h in host for h in taxonomy.PASTE_HOSTS)
+                or any(h in host for h in taxonomy.LEGAL_CORPORATE_HOSTS)
+                or any(h in host for h in taxonomy.DIRECTORY_NOISE_HOSTS)
+            ):
+                _register(reg, "domain", n)
+
+    ordered = sorted(
+        pool.values(),
+        key=lambda c: (-c["prob_score"], -c["corroborations"], c["entity_norm"]),
+    )
+    return ordered
+
+
+def stop_autopivot(inv_id):
+    """Demande l'arrêt gracieux d'un auto-pivot récursif en cours."""
+    with _AUTOPIVOT_LOCK:
+        st = _AUTOPIVOT_STATE.get(inv_id)
+        if not st or not st.get("running"):
+            return {"ok": True, "already_stopped": True, "status": st or {"inv_id": inv_id, "running": False}}
+        st["stop_requested"] = True
+        st["log"].append("⏹️ Arrêt gracieux demandé par l'opérateur...")
+        return {"ok": True, "stopping": True, "status": st}
+
+
+def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
+    """
+    Lance un auto-pivot récursif multi-niveaux (1..5 niveaux) en arrière-plan :
+    - Classe tous les pivots candidats du plus probable au moins probable
+    - Ne refait jamais les pivots déjà enregistrés dans `autopivot_history`
+    - Croise SearXNG + SOCMINT (Maigret/Holehe) + Web-Check à chaque niveau
+    - Reclassifie et propage le graphe BFS entre chaque niveau pour alimenter le niveau suivant.
+    """
+    max_depth = max(1, min(5, int(max_depth or 2)))
     max_pivots = max(1, min(10, int(max_pivots or 5)))
-    min_confidence = max(0.0, min(1.0, float(min_confidence or 0.85)))
+    min_confidence = max(0.0, min(1.0, float(min_confidence if min_confidence is not None else 0.55)))
 
     with _AUTOPIVOT_LOCK:
         st = _AUTOPIVOT_STATE.get(inv_id)
@@ -824,90 +1018,142 @@ def start_autopivot(inv_id, max_pivots=5, min_confidence=0.85):
         state = {
             "inv_id": inv_id,
             "running": True,
+            "stop_requested": False,
+            "current_level": 0,
+            "max_depth": max_depth,
+            "max_pivots_per_level": max_pivots,
+            "current_entity": "",
             "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "pivots": [],
             "findings_added": 0,
-            "log": ["Sélection des entités inédites éligibles..."],
+            "correlations_count": 0,
+            "log": [f"Démarrage Auto-Pivot récursif ({max_depth} niveau(x), max {max_pivots}/niveau)..."],
         }
         _AUTOPIVOT_STATE[inv_id] = state
 
+    def _append_log(msg):
+        state["log"].append(msg)
+        if len(state["log"]) > 50:
+            del state["log"][:-50]
+
     def _worker():
         try:
-            graph = vault.get_graph_data(inv_id=inv_id, limit=300)
-            nodes = graph.get("nodes") or []
-            seen_targets = {str(n.get("target", "")).lower() for n in nodes if n.get("source") == "target_root"}
-            candidates = []
-            seen_cand = set()
+            # Récupérer la cible originale de l'investigation pour ancrer tous les pivots sur le même dossier
+            invs = load_investigations()
+            inv_obj = next((i for i in invs if i.get("id") == inv_id), None)
+            inv_target = (inv_obj or {}).get("target", "")
 
-            for n in nodes:
-                if n.get("source") == "target_root":
-                    continue
-                # Symbiose : ne pivoter que sur le signal utile (direct / écosystème), ignorer bruit et homonymes
-                fam = str(n.get("family") or "family:ecosystem")
-                if fam not in ("family:direct", "family:ecosystem"):
-                    continue
-                if float(n.get("confidence") or 0.85) < min_confidence:
-                    continue
-                val = str(n.get("value") or "").strip()
-                if not val or val.startswith(("http://", "https://")):
-                    continue
-                ttype = detect_target_type(val)
-                low = val.lower()
-                # Éviter de pivoter sur des domaines tiers génériques (réseaux sociaux, annuaires, presse)
-                if ttype == "domain" and (
-                    any(h in low for h in taxonomy.SOCIAL_HOSTS)
-                    or any(h in low for h in taxonomy.CODE_DEVOPS_HOSTS)
-                    or any(h in low for h in taxonomy.DIRECTORY_NOISE_HOSTS)
-                    or low.endswith("wikipedia.org")
-                ):
-                    continue
-                if ttype in ("email", "domain", "username") and low not in seen_targets and low not in seen_cand:
-                    seen_cand.add(low)
-                    candidates.append((val, ttype))
-                if len(candidates) >= max_pivots:
+            for level in range(1, max_depth + 1):
+                if state.get("stop_requested"):
+                    _append_log("⏹️ Auto-Pivot interrompu proprement.")
                     break
 
-            if not candidates:
-                state["log"].append("Aucune entité inédite éligible trouvée pour l'auto-pivot.")
-                return
+                state["current_level"] = level
+                graph = vault.get_graph_data(inv_id=inv_id, limit=500)
+                nodes = graph.get("nodes") or []
+                if not inv_target:
+                    root_node = next((n for n in nodes if n.get("source") == "target_root"), None)
+                    inv_target = (root_node or {}).get("target", "")
 
-            for entity, ttype in candidates:
-                state["pivots"].append({"entity": entity, "type": ttype})
-                state["log"].append(f"Pivot ({ttype}) -> {entity}...")
-                preset = "subdomains" if ttype == "domain" else ("leaks" if ttype == "email" else "social")
-                sr = run_unified_searxng(entity, preset=preset)
-                to_store = []
-                if sr.get("ok") and sr.get("results"):
-                    for r in sr["results"][:25]:
-                        to_store.append({
-                            "source": "autopivot-searxng",
-                            "title": r.get("title", ""),
-                            "value": r.get("url", ""),
-                            "url": r.get("url", ""),
-                            "snippet": r.get("content", ""),
-                            "engine": r.get("engine") or "searxng",
-                            "confidence": 0.85,
-                        })
-                if ttype == "domain":
-                    wc = webcheck.run_webcheck(entity, timeout=5.0)
-                    if wc.get("ok"):
-                        to_store.extend(webcheck.webcheck_to_findings(wc, target=entity))
-                elif ttype in ("email", "username"):
-                    run_socmint_async(entity, inv_id)
+                already_pivoted = vault.get_pivoted_entities(inv_id)
+                candidates = extract_pivot_candidates(
+                    nodes, inv_target, already_pivoted, min_confidence=min_confidence
+                )
 
-                if to_store:
-                    added = vault.store_findings(inv_id, entity, to_store)
+                if not candidates:
+                    _append_log(f"Niveau {level}/{max_depth} : aucune nouvelle entité inédite à pivoter (exploration saturée).")
+                    break
+
+                batch = candidates[:max_pivots]
+                _append_log(
+                    f"=== Niveau {level}/{max_depth} : {len(batch)} pivot(s) retenu(s) sur {len(candidates)} candidat(s) (du plus probable au moins probable) ==="
+                )
+                level_added = 0
+
+                for cand in batch:
+                    if state.get("stop_requested"):
+                        break
+                    entity = cand["entity"]
+                    ptype = cand["type"]
+                    prob = cand["prob_score"]
+                    parent_fid = cand["parent_finding_id"]
+                    state["current_entity"] = f"{entity} ({ptype} · {int(round(prob * 100))}%)"
+                    _append_log(f"[N{level}] Pivot {ptype} ({int(round(prob * 100))}%) -> {entity}")
+
+                    # Marquer immédiatement dans autopivot_history (évite doublons en cas de relance)
+                    vault.record_autopivot_entity(inv_id, entity, ptype, depth=level, score=prob, findings_added=0)
+
+                    to_store = []
+                    # 1. Requêtes SearXNG adaptées au type de pivot
+                    if ptype == "domain":
+                        sr = run_unified_searxng(entity, preset="all_dorks")
+                    elif ptype == "email":
+                        sr = run_unified_searxng(entity, preset="leaks")
+                    elif ptype == "username":
+                        sr = run_unified_searxng(entity, preset="social")
+                    else:
+                        sr = run_unified_searxng(f'"{entity}"', preset="general")
+
+                    if sr.get("ok") and sr.get("results"):
+                        for r in sr["results"][:20]:
+                            to_store.append({
+                                "source": f"autopivot-L{level}",
+                                "title": r.get("title", ""),
+                                "value": r.get("url", ""),
+                                "url": r.get("url", ""),
+                                "snippet": r.get("content", ""),
+                                "engine": r.get("engine") or "searxng",
+                                "parent_finding_id": parent_fid,
+                                "relation_type": "PIVOTED_FROM",
+                            })
+
+                    # 2. Enrichissement spécialisé synchrone (alimente immédiatement le niveau N+1 !)
+                    if ptype == "domain":
+                        wc = webcheck.run_webcheck(entity, timeout=5.0)
+                        if wc.get("ok"):
+                            for wf in webcheck.webcheck_to_findings(wc, target=inv_target or entity):
+                                wf["parent_finding_id"] = parent_fid
+                                to_store.append(wf)
+                    elif ptype == "username":
+                        soc = run_socmint_sync(entity, mode="username", inv_id=inv_id)
+                        if soc.get("ok"):
+                            level_added += int(soc.get("stored_findings") or 0)
+                            state["findings_added"] += int(soc.get("stored_findings") or 0)
+                    elif ptype == "email":
+                        soc = run_socmint_sync(entity, mode="email", inv_id=inv_id)
+                        if soc.get("ok"):
+                            level_added += int(soc.get("stored_findings") or 0)
+                            state["findings_added"] += int(soc.get("stored_findings") or 0)
+
+                    added = vault.store_findings(inv_id, inv_target or entity, to_store) if to_store else 0
+                    level_added += added
                     state["findings_added"] += added
-                    state["log"].append(f"  +{added} nouvelle(s) découverte(s) pour {entity}.")
-                else:
-                    state["log"].append(f"  Aucun résultat supplémentaire pour {entity}.")
-            if state["findings_added"] > 0:
+                    vault.record_autopivot_entity(inv_id, entity, ptype, depth=level, score=prob, findings_added=added)
+                    state["pivots"].append({
+                        "level": level,
+                        "entity": entity,
+                        "type": ptype,
+                        "prob_score": prob,
+                        "findings_added": added,
+                    })
+                    _append_log(f"  -> +{added} nouvelle(s) découverte(s) croisée(s) pour {entity}.")
+
+                # Reclassification + BFS + corrélations croisées à la fin de chaque niveau
                 vault.reclassify_investigation(inv_id=inv_id)
-                state["log"].append("Reclassification multi-axes & propagation BFS terminées.")
+                corrs = vault.get_critical_correlations(inv_id=inv_id)
+                state["correlations_count"] = len(corrs)
+                _append_log(
+                    f"Fin niveau {level}/{max_depth} : +{level_added} découverte(s), {len(corrs)} corrélation(s) critique(s)."
+                )
+                log_activity(
+                    "autopivot",
+                    f"Dossier {inv_id} · Niveau {level}/{max_depth} -> +{level_added} découverte(s), {len(corrs)} corrélation(s)",
+                )
         except Exception as exc:
-            state["log"].append(f"Erreur auto-pivot : {exc}")
+            _append_log(f"Erreur auto-pivot : {exc}")
         finally:
             state["running"] = False
+            state["current_entity"] = ""
             state["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     threading.Thread(target=_worker, daemon=True).start()
@@ -924,6 +1170,7 @@ def perform_investigation(
     preset="general",
     categories="general",
     sf_usecase="passive",
+    autopivot_depth=2,
 ):
     """Orchestre une investigation complète (SearXNG + Web-Check + SOCMINT + GitHub API + Forensics + SpiderFoot + Archives)."""
     target = str(target or "").strip()
@@ -1035,6 +1282,13 @@ def perform_investigation(
 
     tree_res = vault.get_vault_tree(inv_id=inv_id) if classified_results else {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
 
+    # Lancement automatique de l'Auto-Pivot récursif multi-niveaux si configuré (> 0)
+    ap_depth = max(0, min(5, int(autopivot_depth or 0)))
+    ap_res = None
+    if ap_depth > 0 and classified_results:
+        ap_res = start_autopivot(inv_id, max_depth=ap_depth, max_pivots=5, min_confidence=0.55)
+        log_activity("autopivot", f"Auto-Pivot récursif automatique lancé ({ap_depth} niveaux) sur '{target_spec['core_entity']}'")
+
     return {
         "ok": True,
         "investigation": inv,
@@ -1042,6 +1296,7 @@ def perform_investigation(
         "spiderfoot": sf_res,
         "correlations": vault.get_critical_correlations(inv_id=inv_id),
         "tree": tree_res,
+        "autopivot": ap_res,
         "auto_archiving": bool(auto_archive and classified_results),
     }
 
@@ -1069,6 +1324,7 @@ def dispatch_mcp(payload):
             target=str(args.get("target", "")),
             preset=str(args.get("dork_preset", "general")),
             sf_usecase=str(args.get("sf_usecase", "passive")),
+            autopivot_depth=int(args.get("autopivot_depth", 2) or 0),
         )
 
     def _tool_archive(args):
@@ -1437,19 +1693,29 @@ class HubHandler(BaseHTTPRequestHandler):
                 preset=str(body.get("dork_preset", "general")),
                 categories=str(body.get("categories", "general")),
                 sf_usecase=str(body.get("sf_usecase", "passive")),
+                autopivot_depth=int(body.get("autopivot_depth", 2) if body.get("autopivot_depth") is not None else 2),
             )
             self._send_json(res)
             return
 
-        # --- Auto-Pivot récursif borné ---
+        # --- Auto-Pivot récursif multi-niveaux ---
         if parsed.path == "/api/investigate/autopivot":
             inv_id = str(body.get("inv_id", "")).strip()
             if not inv_id:
                 self._send_json({"ok": False, "error": "inv_id requis pour l'auto-pivot."}, status=400)
                 return
+            max_depth = body.get("max_depth", 2)
             max_pivots = body.get("max_pivots", 5)
-            min_confidence = body.get("min_confidence", 0.85)
-            self._send_json(start_autopivot(inv_id, max_pivots=max_pivots, min_confidence=min_confidence))
+            min_confidence = body.get("min_confidence", 0.55)
+            self._send_json(start_autopivot(inv_id, max_depth=max_depth, max_pivots=max_pivots, min_confidence=min_confidence))
+            return
+
+        if parsed.path == "/api/investigate/autopivot/stop":
+            inv_id = str(body.get("inv_id", "")).strip()
+            if not inv_id:
+                self._send_json({"ok": False, "error": "inv_id requis."}, status=400)
+                return
+            self._send_json(stop_autopivot(inv_id))
             return
 
         # --- Audit passif instantané Web-Check ---

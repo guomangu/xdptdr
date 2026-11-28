@@ -97,8 +97,8 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
 3. **Compression ascendante Radix (`compress_single_child_chains`)** :
    - Fusionne tout nœud interne (sous $P_0$) à enfant unique sans feuille directe (`A → B`), tout en préservant `cluster_id`, `primary_finding_id`, `primary_target` et `urls` pour les actions contextuelles de l'UI.
 4. **Cache LRU borné** : `_TREE_CACHE` (`OrderedDict`, max 16 entrées, verrou `_CACHE_LOCK`), invalidé par `invalidate_tree_cache()` à chaque écriture SQLite.
-5. **Boucle de symbiose automatique** :
-   - **Auto-Pivot (`start_autopivot`)** : sélectionne exclusivement les candidats de `family:direct` / `family:ecosystem` (hors domaines tiers génériques), puis déclenche `vault.reclassify_investigation(inv_id)` pour propager les nouveaux pivots via BFS.
+5. **Boucle de symbiose automatique & Auto-Pivot récursif multi-niveaux** :
+   - **Auto-Pivot récursif (`extract_pivot_candidates` + `start_autopivot`)** : extrait les pivots multi-types (pseudos de profils sociaux/code avec nettoyage des suffixes LinkedIn/Facebook, e-mails, domaines propres hors plateformes génériques, Analytics IDs, auteurs EXIF, IPs), calcule une probabilité composite pondérée (`fam_weight * confidence * type_weight + bonus corroboration`), déduplique contre `autopivot_history`, exécute les niveaux `1..max_depth` (croisant SearXNG + SOCMINT + Web-Check), relie chaque découverte via `PIVOTED_FROM` au finding parent, puis lance `vault.reclassify_investigation(inv_id)` entre chaque niveau pour propager $S_{\text{graph}}$ par BFS.
    - **Enrichissements externes** (`sync-spiderfoot`, `webcheck`, `forensics/inspect`, `socmint/lookup`, fusion graphe) : déclenchent automatiquement `reclassify_investigation(inv_id)` et `refreshActiveViews()` côté UI.
    - **Archivage en lot (`archive_batch_async`)** : n'active Web-Check automatique que si la cible est un domaine correspondant à l'hôte archivé, empêchant toute pollution d'une enquête personne par des SAN TLS de sites tiers.
 

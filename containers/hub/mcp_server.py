@@ -82,6 +82,11 @@ MCP_TOOLS = [
                     "description": "Profil SpiderFoot (passive, footprint, investigate, all).",
                     "default": "passive",
                 },
+                "autopivot_depth": {
+                    "type": "integer",
+                    "description": "Nombre de niveaux de pivots automatiques récursifs (0 à 5, défaut: 2).",
+                    "default": 2,
+                },
             },
             "required": ["target"],
         },

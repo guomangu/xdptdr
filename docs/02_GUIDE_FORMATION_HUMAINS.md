@@ -35,7 +35,12 @@ Dans l'onglet **🎯 Recherche & Investigation**, le champ cible accepte aussi b
    - **📧 E-mails, 🌐 Domaines, 🖥️ IP, 🏷️ `@pseudos`** — déclenchent automatiquement Web-Check (si domaine) et SOCMINT Maigret/Holehe (si `@pseudo` ou e-mail).
 2. **Requêtes SearXNG ciblées (gain de temps)** : au lieu d'envoyer une chaîne rigide de 6 mots, le Hub génère automatiquement une requête booléenne précise :
    `"guillaume anguenot" (colmar OR "developpeur web" OR 1998)` suivie d'un filet de sécurité sur le noyau.
-3. **Classement probabiliste par pertinence** : chaque résultat est scoré de **0 % à 100 %** et trié du plus probablement pertinent au moins pertinent :
+3. **Auto-Pivot récursif multi-niveaux configurable (`0` à `5` niveaux)** :
+   - Configurable directement depuis **"Lancer une investigation unifiée"** (défaut : `2 niveaux`).
+   - Extrait automatiquement les pivots de toutes les sources (pseudonymes extraits des URLs LinkedIn/Instagram/GitHub/Facebook, e-mails, domaines propres, Analytics IDs, auteurs EXIF, IPs), les classe **du plus probable au moins probable**, croise SearXNG + SOCMINT (Maigret/Holehe) + Web-Check, et relance la reclassification + BFS entre chaque niveau jusqu'à épuisement du compteur.
+   - **Zéro recherche redondante** : chaque entité pivotée est mémorisée dans `autopivot_history` (SQLite) ; relancer l'Auto-Pivot sur un dossier existant complète uniquement les pistes inédites.
+   - Barre de progression en direct avec bouton **⏹️ Stopper Auto-Pivot** et actualisation temps réel de l'arbre.
+4. **Classement probabiliste par pertinence** : chaque résultat est scoré de **0 % à 100 %** et trié du plus probablement pertinent au moins pertinent :
    - Un profil corroborant l'identité noyau **+ plusieurs qualificateurs** (ex. `✓ colmar`, `✓ developpeur web`, `✓ 1998`) apparaît **en tête** (~96–99 %, `🎯 Cible directe`).
    - Un profil au même nom **sans aucun qualificateur confirmé** est automatiquement isolé dans `👥 Homonymes` (~70–74 %).
    - Une page mentionnant uniquement `colmar` et `developpeur web` sans l'identité noyau est reléguée en `🌫️ Bruit lexical` (~12–23 %).
