@@ -95,7 +95,7 @@ osint/
 │   │   ├── engine_runner.py                   # gather(return_exceptions=True) + sémaphores
 │   │   └── schemas.py                         # contrat ConnectorResult
 │   └── netrecon/                             # [SERVICE #11] Micro-service NetRecon (:8095 interne, 96m)
-│       ├── Containerfile                      # multi-stage Go (subfinder+httpx statiques) sur alpine:3.20
+│       ├── Containerfile                      # multi-stage golang:1.27-alpine (subfinder/httpx épinglés via ARG, CGO_ENABLED=0) -> alpine:3.20
 │       ├── worker.py                          # /health, /recon/domain (asyncio.create_subprocess_exec)
 │       ├── jsonl.py                           # parsing JSONL httpx -> ConnectorResult (stdlib pur)
 │       └── provider-config.yaml               # sources subfinder 100 % passives sans clé

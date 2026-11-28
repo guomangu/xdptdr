@@ -84,7 +84,8 @@ async def recon_domain(domain, max_hosts=100):
         cfg_args = ["-config", PROVIDER_CONFIG] if Path(PROVIDER_CONFIG).is_file() else []
         with _RECON_SEMAPHORE:
             subs_out = await _run(
-                [SUBFINDER_BIN, "-d", dom, "-silent", "-o", str(subs_file)] + cfg_args,
+                # -duc : désactive le « update check » (aucune télémétrie vers ProjectDiscovery)
+                [SUBFINDER_BIN, "-d", dom, "-silent", "-duc", "-o", str(subs_file)] + cfg_args,
                 timeout=SUBFINDER_TIMEOUT,
             )
             if subs_out is None:
@@ -98,8 +99,8 @@ async def recon_domain(domain, max_hosts=100):
 
         with _RECON_SEMAPHORE:
             httpx_out = await _run(
-                [HTTPX_BIN, "-l", str(subs_file), "-silent", "-json", "-title", "-tech-detect", "-status-code",
-                 "-timeout", "10", "-threads", "20"],
+                [HTTPX_BIN, "-l", str(subs_file), "-silent", "-duc", "-json", "-title", "-tech-detect",
+                 "-status-code", "-timeout", "10", "-threads", "20"],
                 timeout=HTTPX_TIMEOUT,
             )
         if httpx_out is None:

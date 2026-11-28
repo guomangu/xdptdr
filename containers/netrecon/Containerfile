@@ -1,11 +1,18 @@
 # LOT 8 — Micro-conteneur NetRecon (port interne 8095) : subfinder + httpx (Go statiques)
-# Multi-stage : build Go -> image finale alpine:3.20 + python3 (wrapper stdlib)
+# Multi-stage : build Go (toolchain épinglée, >= go.mod des outils) -> alpine:3.20 + python3
 # Budget RAM cible : 96m · sources passives UNIQUEMENT sans clé API (provider-config.yaml)
-FROM docker.io/library/golang:1.23-alpine AS gobuild
+FROM docker.io/library/golang:1.27-alpine AS gobuild
+
+# Versions épinglées (reproductible) — subfinder/httpx récents exigent Go >= 1.26
+ARG SUBFINDER_VERSION=v2.17.0
+ARG HTTPX_VERSION=v1.12.0
+
+ENV CGO_ENABLED=0 \
+    GOTOOLCHAIN=local
 
 RUN apk add --no-cache git build-base && \
-    go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest && \
-    go install github.com/projectdiscovery/httpx/cmd/httpx@latest
+    go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@${SUBFINDER_VERSION} && \
+    go install github.com/projectdiscovery/httpx/cmd/httpx@${HTTPX_VERSION}
 
 FROM docker.io/library/alpine:3.20
 

@@ -60,6 +60,60 @@ class TestJsonlParser(unittest.TestCase):
         self.assertIn("8.8.8.8", ents["ips"])
 
 
+def _load_netrecon_worker():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("netrecon_worker", NETRECON_DIR / "worker.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestNetreconBuildAndCommands(unittest.TestCase):
+    """Régression build LOT 8 : go install @latest exige Go >= 1.26 -> toolchain + versions épinglées."""
+
+    def test_containerfile_pinned_modern_go_no_latest(self):
+        cf = (NETRECON_DIR / "Containerfile").read_text(encoding="utf-8")
+        self.assertRegex(cf, r"golang:1\.(2[7-9]|[3-9]\d)-alpine")  # toolchain récente (go.mod outils >= 1.26)
+        self.assertIn("SUBFINDER_VERSION=v", cf)
+        self.assertIn("HTTPX_VERSION=v", cf)
+        self.assertIn("CGO_ENABLED=0", cf)  # binaires statiques
+        self.assertNotIn("@latest", cf)     # build reproductible
+        self.assertIn("go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@${SUBFINDER_VERSION}", cf)
+        self.assertIn("go install github.com/projectdiscovery/httpx/cmd/httpx@${HTTPX_VERSION}", cf)
+
+    def test_recon_domain_pipeline_uses_duc_and_json(self):
+        nr_worker = _load_netrecon_worker()
+        captured = []
+
+        async def fake_run(cmd, timeout, stdin_data=None):
+            captured.append(list(cmd))
+            if "-o" in cmd:  # subfinder : écrit le fichier de sous-domaines
+                Path(cmd[cmd.index("-o") + 1]).write_text("www.exemple.fr\napi.exemple.fr\n")
+                return ""
+            return SAMPLE_JSONL  # httpx : flux JSONL
+
+        orig = nr_worker._run
+        nr_worker._run = fake_run
+        try:
+            res = asyncio.run(nr_worker.recon_domain("exemple.fr", max_hosts=10))
+        finally:
+            nr_worker._run = orig
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["subdomains"], 2)
+        self.assertEqual(res["count"], 2)
+        sub_cmd, httpx_cmd = captured[0], captured[1]
+        self.assertIn("-duc", sub_cmd)          # pas de télémétrie ProjectDiscovery
+        self.assertIn("exemple.fr", sub_cmd)
+        self.assertIn("-duc", httpx_cmd)
+        self.assertIn("-json", httpx_cmd)
+        self.assertIn("-silent", sub_cmd)
+
+    def test_recon_domain_invalid(self):
+        nr_worker = _load_netrecon_worker()
+        res = asyncio.run(nr_worker.recon_domain("pas un domaine!!"))
+        self.assertFalse(res["ok"])
+
+
 class TestNetreconHubIntegration(unittest.TestCase):
     def setUp(self):
         self._tmpdir = tempfile.TemporaryDirectory()
