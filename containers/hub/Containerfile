@@ -18,6 +18,7 @@ COPY deep_sources.py /opt/osint-hub/deep_sources.py
 COPY darkweb.py /opt/osint-hub/darkweb.py
 COPY app.py /opt/osint-hub/app.py
 COPY index.html /opt/osint-hub/index.html
+COPY static /opt/osint-hub/static
 
 RUN mkdir -p /data
 

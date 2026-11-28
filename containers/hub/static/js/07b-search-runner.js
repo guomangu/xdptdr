@@ -1,0 +1,280 @@
+// À chaque clic sur « Rechercher », les tags saisis passent en « Tags validés » :
+// la phrase personne devient UN tag 👤, chaque qualificatif devient son propre tag typé
+// (« 68 000 colmar » -> deux tags liés, « guillaume anguenot » -> un tag nom+prénom).
+async function fluxSyncSearchedTags(target) {
+  const inp = document.getElementById('flux-input');
+  const rawPhrase = inp ? inp.value.trim().replace(/^["']|["']$/g, '') : '';
+  let added = 0;
+  try {
+    const r = await api('/api/parse-target?q=' + encodeURIComponent(target) + '&preset=general');
+    const p = r && r.parsed;
+    if (p) {
+      if (p.core_entity) {
+        if (p.kind === 'person') { fluxAddToken(String(p.core_entity), 'unique', 'person'); added++; }
+        else { fluxAddToken(String(p.core_entity), 'common', fluxInferKind(String(p.core_entity))); added++; }
+      }
+      (p.qualifiers || []).forEach(q => {
+        if (q && q.value) {
+          const v = String(q.value);
+          // ne pas re-découper la phrase saisie en mots isolés : elle reste un seul tag (voir ci-dessous)
+          if (rawPhrase && q.type === 'keyword' && rawPhrase.toLowerCase().indexOf(v.toLowerCase()) >= 0) return;
+          fluxAddToken(v, 'common', fluxQualKind(q.type)); added++;
+        }
+      });
+      // la phrase saisie entière devient UN seul tag d'information (jamais découpée en mots)
+      if (rawPhrase && !HubState.tokens.some(t => t.token.toLowerCase() === rawPhrase.toLowerCase())) {
+        fluxAddToken(rawPhrase, 'common', fluxInferKind(rawPhrase)); added++;
+      }
+    }
+  } catch (e) {}
+  if (!added && inp && inp.value.trim()) fluxAddInputToken();
+  if (inp) inp.value = '';
+}
+
+async function fluxComplete() {
+  // Fiabilité : UNE seule recherche à la fois, et son état est TOUJOURS affiché (bannière + bouton + journal)
+  if (HubState.searchRunning) {
+    toast('Une recherche est déjà en cours (1 max à la fois) — elle est affichée dans la bannière en haut de page.');
+    renderSearchStatus();
+    window.scrollTo({top: 0, behavior: 'smooth'});
+    return;
+  }
+  const target = fluxComposeTarget();
+  if (!target) { toast('Ajoutez au moins une information ou une cible dans la barre…'); return; }
+  await fluxSyncSearchedTags(target);
+  const newTokens = HubState.tokens
+    .filter(t => t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0)
+    .map(t => t.token);
+  HubState.searchRunning = {target, startedAt: Date.now(), invId: HubState.invId || ''};
+  renderSearchStatus();
+  pushCmdLog(`investigate --target "${target}" --inv ${HubState.invId || 'nouveau'} --append ${newTokens.join(' + ') || '-'}`);
+  try {
+    const res = await api('/api/investigate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        target,
+        inv_id: HubState.invId || undefined,
+        append_tokens: newTokens,
+        run_searxng: HubState.engines.web,
+        run_spiderfoot: HubState.engines.spiderfoot,
+        auto_archive: HubState.engines.archives,
+        auto_forensics: false,
+        dork_preset: 'general',
+        sf_usecase: 'passive',
+        autopivot_depth: HubState.autopivotDepth || 0,
+      })
+    });
+    if (res.busy) {
+      // Le serveur confirme qu'une recherche tourne déjà : on la ré-affiche au lieu de l'ignorer
+      toast(res.error || 'Une recherche est déjà en cours.');
+      pushCmdLog('[WARN] recherche rejetée : une recherche est déjà en cours côté serveur');
+      const rs = res.running || {};
+      HubState.searchRunning = {target: rs.target || target, startedAt: Date.parse(rs.started_at) || Date.now(), invId: rs.inv_id || HubState.invId};
+      renderSearchStatus();
+      pollInvestigateUntilDone();
+      return;
+    }
+    if (!res.ok) { toast(res.error || 'Erreur lors de la recherche.'); pushCmdLog(`[WARN] ${res.error || 'erreur'}`); return; }
+    const inv = res.investigation || {};
+    const isDelta = !!res.delta;
+    HubState.invId = inv.id || HubState.invId;
+    HubState.invTarget = inv.target || target;
+    _activeInv = {id: HubState.invId, target: HubState.invTarget, searxng_results: inv.searxng_results || []};
+    HubState.tokens.forEach(t => { if (t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0) HubState.appliedTokens.push(t.token); });
+    const inp = document.getElementById('flux-input');
+    if (inp) inp.value = '';
+    updateFluxInvLabel();
+    loadRailDossiers();
+    renderCorrelationsBanner('search-correlations-banner', res.correlations || []);
+    if (isDelta && res.delta) {
+      fluxNotifyNew(res.delta.new_findings || 0, 'via +' + (res.delta.append_tokens || []).join(' +'));
+      toast(`Complément : +${res.delta.new_findings || 0} source(s) nouvelle(s), ${res.delta.reclassified || 0} re-scorées.`);
+      pushCmdLog(`investigate-done -> delta +${res.delta.new_findings || 0} source(s) (${res.delta.reclassified || 0} re-scorées)`);
+    } else {
+      toast('Recherche lancée — dossier ' + (HubState.invId || ''));
+      pushCmdLog(`investigate-done -> dossier ${HubState.invId}`);
+    }
+    if (res.searxng) pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)`);
+    if (HubState.engines.deep && HubState.invId) {
+      api('/api/deep/enrich', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'all', query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
+    }
+    if (HubState.engines.darkweb && HubState.invId) {
+      api('/api/darkweb/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: target, inv_id: HubState.invId, target})}).then(() => fluxWatchTick(true));
+    }
+    await loadFluxFeed();
+    const sf = res.spiderfoot || {};
+    const scanId = inv.spiderfoot_scan_id || (sf.ok && sf.scan_id) || null;
+    if (scanId) {
+      currentLinkedSfId = scanId;
+      refreshLinkedSf();
+      startLiveScanMonitor(scanId, target);
+      pushCmdLog(`spiderfoot-running --id ${scanId} --target ${target}`);
+    }
+    if (res.autopivot && res.autopivot.started && HubState.invId) {
+      pushCmdLog(`autopivot-auto --inv ${HubState.invId} --depth ${HubState.autopivotDepth} (pivot automatique sur tous les termes)`);
+      pollAutoPivot(HubState.invId);
+    }
+    refreshHealth();
+  } catch (err) {
+    pushCmdLog(`[WARN] Erreur réseau temporaire : ${err.message || err}`);
+    toast('Erreur réseau temporaire — réessayez.');
+  } finally {
+    HubState.searchRunning = null;
+    renderSearchStatus();
+  }
+}
+
+function fluxNew() {
+  HubState.invId = null;
+  HubState.invTarget = '';
+  _termBrowserKind = 'flux';
+  renderTermBrowserBar();
+  HubState.tokens = [];
+  HubState.skippedTokens = new Set();
+  HubState.feed = [];
+  HubState.appliedTokens = [];
+  HubState.localFilterTags = [];
+  HubState.confBefore = {};
+  HubState.pendingNewCount = 0;
+  HubState.lastTotalFindings = 0;
+  HubState.treeData = null;
+  HubState.termGroups = {};
+  const inp = document.getElementById('flux-input');
+  if (inp) inp.value = '';
+  const nfq = document.getElementById('native-filter-q');
+  if (nfq) nfq.value = '';
+  renderPersonalTree();
+  updateFluxInvLabel();
+  renderFluxEmpty();
+  document.getElementById('flux-noise').innerHTML = '';
+  document.getElementById('flux-conflicts').innerHTML = '';
+  document.getElementById('flux-signal').innerHTML = '';
+  hideNewBanner();
+  if (inp) inp.focus();
+}
+
+function updateFluxInvLabel() {
+  const el = document.getElementById('flux-inv-label');
+  if (!el) return;
+  if (HubState.invId) {
+    const shortT = String(HubState.invTarget || '').slice(0, 72) + (String(HubState.invTarget || '').length > 72 ? '…' : '');
+    el.textContent = `Dossier #${HubState.invId} · ${shortT}`;
+    el.title = HubState.invTarget || '';
+  } else {
+    el.textContent = 'Aucun dossier actif — la 1ʳᵉ recherche en crée un';
+    el.title = '';
+  }
+}
+
+async function loadRailDossiers() {
+  const box = document.getElementById('rail-dossiers');
+  if (!box) return;
+  try {
+    const data = await api('/api/investigations');
+    const items = data.items || [];
+    if (!items.length) { box.innerHTML = '<span class="muted" style="font-size:0.76rem;">Aucun dossier.</span>'; return; }
+    box.innerHTML = items.slice(0, 12).map(inv =>
+      `<button type="button" class="rail-dossier-btn ${inv.id === HubState.invId ? 'active' : ''}" title="${esc(inv.target || '')} — ${esc(inv.created_at || '')}" onclick="fluxLoadInv('${esc(inv.id)}')">• ${esc(inv.name || inv.target || inv.id)}</button>`
+    ).join('');
+  } catch (e) {
+    box.innerHTML = '<span class="muted" style="font-size:0.76rem;">Indisponible.</span>';
+  }
+}
+
+async function fluxLoadInv(invId) {
+  if (!invId) return;
+  try {
+    const data = await api('/api/investigations');
+    const inv = (data.items || []).find(x => x.id === invId);
+    if (!inv) { toast('Dossier introuvable.'); return; }
+    HubState.invId = inv.id;
+    HubState.invTarget = inv.target || '';
+    _activeInv = {id: inv.id, target: inv.target || ''};
+    HubState.tokens = [];
+    HubState.skippedTokens = new Set();
+    HubState.appliedTokens = [];
+    HubState.localFilterTags = [];
+    HubState.confBefore = {};
+    HubState.pendingNewCount = 0;
+    const restored = loadPersonalTree(inv.id);
+    if (!restored) await seedPersonalTreeFromTarget(HubState.invTarget);
+    const inp = document.getElementById('flux-input');
+    if (inp) inp.value = '';
+    const nfq = document.getElementById('native-filter-q');
+    if (nfq) nfq.value = '';
+    _nativeFilterQ = '';
+    updateFluxInvLabel();
+    switchTab('flux');
+    renderPersonalTree();
+    await loadFluxFeed();
+    loadRailDossiers();
+  } catch (e) { toast('Erreur de chargement du dossier.'); }
+}
+
+
+// ---- Fiabilité : 1 recherche max à la fois, et son état est TOUJOURS affiché ----
+let _searchStatusTimer = null;
+let _reattachTimer = null;
+function renderSearchStatus() {
+  const b = document.getElementById('search-status-banner');
+  const btn = document.getElementById('btn-flux-complete');
+  const badge = document.getElementById('live-scan-badge');
+  if (!b) return;
+  clearInterval(_searchStatusTimer);
+  if (HubState.searchRunning) {
+    const r = HubState.searchRunning;
+    b.style.display = 'flex';
+    const paint = () => {
+      const el = document.getElementById('search-elapsed');
+      if (el && r.startedAt) el.textContent = Math.max(0, Math.round((Date.now() - r.startedAt) / 1000)) + 's';
+    };
+    b.innerHTML = `<span class="spinner">⏳</span><strong>Recherche en cours</strong><span class="ss-target">« ${esc(r.target)} »</span><span class="badge b-info">1 recherche max à la fois</span><span class="muted">depuis <span id="search-elapsed">0s</span></span>`;
+    paint();
+    _searchStatusTimer = setInterval(paint, 1000);
+    if (btn) { btn.disabled = true; btn.textContent = 'Recherche en cours…'; }
+    if (badge) { badge.textContent = 'EN COURS'; badge.className = 'badge b-info'; }
+    const lc = document.getElementById('live-scan-console');
+    if (lc) lc.classList.add('open');
+    const meta = document.getElementById('live-scan-meta');
+    if (meta) meta.textContent = `Cible : ${r.target}`;
+  } else {
+    b.style.display = 'none';
+    b.innerHTML = '';
+    if (btn) { btn.disabled = false; btn.textContent = 'Rechercher'; }
+  }
+}
+
+function pollInvestigateUntilDone() {
+  clearInterval(_reattachTimer);
+  _reattachTimer = setInterval(async () => {
+    try {
+      const res = await api('/api/investigate/status');
+      const st = res.status || {};
+      if (!st.running) {
+        clearInterval(_reattachTimer);
+        HubState.searchRunning = null;
+        renderSearchStatus();
+        refreshHealth();
+        if (HubState.invId) await loadFluxFeed();
+      } else {
+        HubState.searchRunning = {target: st.target || '', invId: st.inv_id || HubState.invId, startedAt: Date.parse(st.started_at) || Date.now()};
+        renderSearchStatus();
+      }
+    } catch (e) {}
+  }, 3000);
+}
+
+async function reattachInvestigation() {
+  // Au rechargement de page : si une recherche tourne encore côté serveur, on la ré-affiche ici
+  try {
+    const res = await api('/api/investigate/status');
+    if (res.status && res.status.running) {
+      HubState.searchRunning = {target: res.status.target || '', invId: res.status.inv_id || '', startedAt: Date.parse(res.status.started_at) || Date.now()};
+      renderSearchStatus();
+      toast('Une recherche est déjà en cours côté serveur — ré-affichée ici (1 max à la fois).');
+      pollInvestigateUntilDone();
+    }
+  } catch (e) {}
+}
+

@@ -10,7 +10,7 @@ Ce document constitue le **point d'entrée cartographique** du projet `osint-hub
 | :--- | :--- | :--- |
 | Modifier un endpoint REST, un outil MCP ou le schéma SQLite | [03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md](03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md) | `containers/hub/app.py`, `vault.py`, `mcp_server.py` |
 | Modifier la détection multi-termes, les tags, le scoring ou l'arbre récursif | [04_MOTEUR_TAXONOMIE_ARBRE_ET_SCORING.md](04_MOTEUR_TAXONOMIE_ARBRE_ET_SCORING.md) | `containers/hub/taxonomy.py`, `tree_engine.py` |
-│   └── index.html                         # SPA sans dépendance : page unique « Investigation » (ex-Flux + ex-Recherche fusionnées : barre de recherche + autocomplétion, 4 zones séparées dont ✅ recherchées / 🚫 rejetées, en-tête réductible, 1 recherche max toujours affichée, résultats en cartes par source + cluster « Profil » des résultats validés exportable avec arborescence d'informations parent (profil) → enfants triés du plus rare au moins rare, chaque info avec son type et son lien cliquable vers la source, clic = agrégation des résultats, micro-tags display_chips cliquables dont SIREN/SIRET, pivot sur une info, type modifiable au clic, enrichissement Internet par résultat) + Graphe Canvas & Arbitrage conflits
+| Modifier l'interface graphique (Investigation 3 blocs, Arbre Personnel, Arbre Natif, Coffre & Archives) | [02_GUIDE_FORMATION_HUMAINS.md](02_GUIDE_FORMATION_HUMAINS.md) | `containers/hub/index.html`, `containers/hub/static/css/*`, `containers/hub/static/js/*` (≤ 500 lignes/fichier) |
 | Modifier le tunnel dVPN, le Kill Switch, les micro-services, HMAC ou `compose.yml` | [05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md](05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md) | `compose.yml`, `osint-stack.sh`, `sentinel-entrypoint.sh`, `containers/{sentinel,socmint,renderer,forensics}/*` |
 
 ---
@@ -39,7 +39,10 @@ osint/
 │   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
 │   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
 │   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 9 outils OSINT (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
-│   │   └── index.html                         # SPA sans dépendance : flux central « Twitter-like » 3 colonnes (barre Token-Chip tag-driven, micro-tags display_chips cliquables, bannière « Nouvelles sources », tiroir, raccourcis clavier, 3 thèmes) + Omni-Input Entropie, Profils Probabilistes, Pivot 6 axes, 3 zones de recherche explicites (barre / ✅ Tags validés / 🚫 Tags refusés), bouton 🔍 Rechercher qui valide les tags saisis, navigateur « Organiser par : » des termes auto-enrichis (dont 👤 Noms nom+prénom appris), Graphe Canvas & Arbitrage conflits
+│   │   ├── index.html                         # Coque HTML modulaire (≤ 500 lignes) : Topbar, Rail gauche, Investigation 3 blocs, Coffre & Archives, Rail droit
+│   │   └── static/                            # Interface orientée composants (zéro bundler, live-mounted, ≤ 500 lignes par fichier)
+│   │       ├── css/                           # 01-base.css, 02-layout.css, 03-investigation.css, 04-vault-graph.css
+│   │       └── js/                            # 00-templates.js, 01-core.js, 02-health-sentinel.js, 03-dossiers-tools.js, 03b-quick-tools.js, 04-vault-tree.js, 05-vault-page.js, 06-graph-timeline.js, 07-search-bar.js, 07b-search-runner.js, 08-personal-tree.js, 09-native-tree.js, 10-native-feed.js, 11-events-init.js
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
 │   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
@@ -63,7 +66,7 @@ osint/
 │   └── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
 │       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
-├── tests/                                     # 8 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
+├── tests/                                     # 10 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
 │   ├── test_taxonomy.py
 │   ├── test_tree_engine.py
 │   ├── test_vault_integrity.py
@@ -71,6 +74,8 @@ osint/
 │   ├── test_chrono_and_deep_sources.py        # Tests V2 (Deep Web, Dark Web .onion v3, Chrono-OSINT, E.164, Arbitrage & MCP)
 │   ├── test_entropy_and_axes.py               # Tests Spec 06 (Compilateur d'Entropie, Profils Probabilistes, Pivot 6 axes & Portrait)
 │   ├── test_flux_chips_and_delta.py           # Spec 06 UX : display_chips, mode incrémental inv_id/append_tokens, anti-faux-positifs nominatifs
+│   ├── test_investigate_single_flight.py      # Verrou non bloquant 1 recherche max à la fois (409 busy)
+│   ├── test_modular_ui.py                     # Contrat front-end modulaire (≤ 500 lignes/fichier, intégrité /static/ & anti-traversée)
 │   └── test_term_index_loop.py                # Spec 06 boucle de termes : « 68 000 » -> 68000 -> Colmar/Haut-Rhin, term_index, expansion des requêtes
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)

@@ -1,0 +1,236 @@
+  /* 3 Blocs Investigation : 1) Recherche  2) Arbre Personnel  3) Arbre Natif */
+  .inv-section {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px 16px; margin-bottom: 16px;
+  }
+  .inv-section-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    flex-wrap: wrap; margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--border);
+  }
+  .inv-section-title {
+    display: flex; align-items: center; gap: 8px; font-size: 0.96rem; font-weight: 800; color: var(--text); margin: 0;
+  }
+  .inv-step-num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; border-radius: 7px; font-size: 0.74rem; font-weight: 800;
+    background: rgba(29,155,240,0.16); color: var(--accent); border: 1px solid rgba(29,155,240,0.35);
+    flex-shrink: 0;
+  }
+  .inv-personal-panel { border-top: 3px solid var(--ok); }
+  .inv-native-panel { border-top: 3px solid var(--accent); }
+
+  /* Bloc 1 : Recherche compacte */
+  .inv-search-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: var(--deep); border: 1.5px solid var(--accent); border-radius: 11px;
+    padding: 6px 10px; position: relative;
+  }
+  .inv-search-bar:focus-within { box-shadow: 0 0 0 3px rgba(29,155,240,0.18); }
+  .inv-search-meta-fields {
+    display: none; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px;
+    padding: 8px 10px; background: var(--deep); border: 1px dashed var(--border); border-radius: 10px;
+  }
+  .inv-search-meta-fields.open { display: grid; }
+  .inv-search-meta-fields input { font-size: 0.8rem; padding: 6px 10px; }
+  .inv-controls-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; margin-top: 10px;
+  }
+  .inv-dossier-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border);
+    font-size: 0.76rem; color: var(--muted);
+  }
+  .inv-dossier-name {
+    max-width: 480px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-weight: 600; color: var(--text);
+  }
+  .engine-drawer { display: none; margin-top: 8px; padding: 8px 10px; background: var(--deep); border: 1px solid var(--border); border-radius: 10px; }
+  .engine-drawer.open { display: block; }
+
+  /* Journal en direct compact/dépliable */
+  .live-console-bar {
+    margin-top: 10px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--deep); overflow: hidden;
+  }
+  .live-console-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px; cursor: pointer; font-size: 0.78rem; user-select: none;
+  }
+  .live-console-hdr:hover { background: rgba(255,255,255,0.03); }
+  .live-console-body { display: none; padding: 0 10px 8px; }
+  .live-console-bar.open .live-console-body { display: block; }
+  .live-console-body pre { margin: 0; min-height: 70px; max-height: 150px; font-size: 0.76rem; color: var(--accent); border: none; padding: 6px 4px; }
+
+  /* Bloc 2 : Triage Rapide par Rareté (1er résultat non validé par niveau) */
+  .triage-deck {
+    background: var(--deep); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px; margin-bottom: 14px;
+  }
+  .triage-deck-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; margin-bottom: 10px;
+  }
+  .triage-deck-title { font-size: 0.84rem; font-weight: 800; color: var(--text); }
+  .triage-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+  }
+  @media (max-width: 820px) { .triage-grid { grid-template-columns: 1fr; } }
+  .triage-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+    border-left: 3px solid var(--border); transition: border-color 0.14s, transform 0.12s;
+  }
+  .triage-card:hover { border-color: var(--accent); }
+  .triage-card.tier-unique { border-left-color: #f59e0b; }
+  .triage-card.tier-rare { border-left-color: #a78bfa; }
+  .triage-card.tier-characteristic { border-left-color: #2dd4bf; }
+  .triage-card.tier-common { border-left-color: #64748b; }
+  .triage-card-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 0.72rem;
+  }
+  .tier-pill {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+    font-size: 0.68rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  .tier-pill.tier-unique { background: rgba(245,158,11,0.18); color: #fbbf24; }
+  .tier-pill.tier-rare { background: rgba(167,139,250,0.18); color: #c4b5fd; }
+  .tier-pill.tier-characteristic { background: rgba(45,212,191,0.16); color: #5eead4; }
+  .tier-pill.tier-common { background: rgba(100,116,139,0.22); color: var(--muted); }
+  .triage-val-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .triage-val { font-size: 0.92rem; font-weight: 700; color: var(--text); word-break: break-word; }
+  .triage-src {
+    font-size: 0.74rem; color: var(--accent); display: flex; align-items: center; gap: 6px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .triage-src a { color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .triage-quote {
+    font-size: 0.77rem; color: var(--muted); line-height: 1.4;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    max-height: 2.8em; padding: 0 0 0 8px; border-left: 2px solid var(--border);
+  }
+  .triage-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .btn-ok {
+    background: rgba(0,186,124,0.18); color: var(--ok); border: 1px solid rgba(0,186,124,0.45);
+    padding: 5px 11px; border-radius: 7px; font-size: 0.76rem; font-weight: 700; cursor: pointer;
+  }
+  .btn-ok:hover { background: var(--ok); color: #fff; opacity: 1; }
+  .btn-rej {
+    background: rgba(244,33,46,0.14); color: var(--err); border: 1px solid rgba(244,33,46,0.4);
+    padding: 5px 11px; border-radius: 7px; font-size: 0.76rem; font-weight: 700; cursor: pointer;
+  }
+  .btn-rej:hover { background: var(--err); color: #fff; opacity: 1; }
+  .btn-ghost {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    padding: 4px 8px; border-radius: 7px; font-size: 0.73rem; font-weight: 600; cursor: pointer;
+  }
+  .btn-ghost:hover { border-color: var(--accent); color: var(--text); }
+  .triage-done {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 8px; background: rgba(0,186,124,0.07);
+    border: 1px dashed rgba(0,186,124,0.35); font-size: 0.78rem; color: var(--ok);
+  }
+
+  /* Bloc 2 : Arbre Personnel (Validé / Refusé) — affichage riche comme les résultats trouvés */
+  .pt-tabs {
+    display: inline-flex; gap: 4px; padding: 3px; background: var(--deep);
+    border: 1px solid var(--border); border-radius: 9px;
+  }
+  .pt-tabs button {
+    background: transparent; color: var(--muted); border: none; border-radius: 6px;
+    padding: 5px 11px; font-size: 0.78rem; font-weight: 700; cursor: pointer;
+  }
+  .pt-tabs button.active.tab-val { background: rgba(0,186,124,0.18); color: var(--ok); }
+  .pt-tabs button.active.tab-rej { background: rgba(244,33,46,0.16); color: var(--err); }
+  .pt-tabs button.active.tab-both { background: rgba(29,155,240,0.18); color: var(--accent); }
+  .pt-parent-node {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 9px 12px; border-radius: 10px; margin-bottom: 10px;
+    background: rgba(0,186,124,0.09); border: 1px solid rgba(0,186,124,0.38);
+  }
+  .pt-tier-group { margin-bottom: 10px; }
+  .pt-tier-hdr {
+    display: flex; align-items: center; gap: 8px; font-size: 0.73rem; font-weight: 800;
+    color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em;
+    margin-bottom: 6px; padding-left: 4px;
+  }
+  .pt-cards-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 8px;
+  }
+  .pt-card {
+    background: var(--deep); border: 1px solid var(--border); border-radius: 10px;
+    padding: 9px 11px; border-left: 3px solid var(--ok); display: flex; flex-direction: column; gap: 5px;
+    transition: border-color 0.12s;
+  }
+  .pt-card:hover { border-color: var(--accent); }
+  .pt-card.rejected { border-left-color: var(--err); background: rgba(244,33,46,0.04); opacity: 0.88; }
+  .pt-card.rejected .pt-card-val { text-decoration: line-through; color: var(--muted); }
+  .pt-card-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .pt-card-val { font-weight: 700; font-size: 0.88rem; color: var(--text); word-break: break-word; }
+  .pt-card-src { font-size: 0.73rem; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pt-card-quote {
+    font-size: 0.76rem; color: var(--muted); line-height: 1.35;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .pt-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .pt-card-acts { display: inline-flex; gap: 4px; align-items: center; }
+
+  /* Bloc 3 : Arbre Natif (ordonné par rareté, paginé pour milliers de faux positifs) */
+  .native-toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 10px 12px; background: var(--deep); border: 1px solid var(--border);
+    border-radius: 10px; margin-bottom: 12px;
+  }
+  .native-toolbar input[type=text] {
+    flex: 1; min-width: 180px; padding: 6px 10px; font-size: 0.82rem; background: var(--card);
+  }
+  .native-filter-pills { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+  .nf-pill {
+    background: var(--card); color: var(--muted); border: 1px solid var(--border);
+    padding: 4px 9px; border-radius: 999px; font-size: 0.74rem; font-weight: 600; cursor: pointer;
+  }
+  .nf-pill:hover { border-color: var(--accent); color: var(--text); }
+  .nf-pill.active { background: rgba(29,155,240,0.18); color: var(--accent); border-color: var(--accent); }
+  .native-branch {
+    border: 1px solid var(--border); border-radius: 10px; background: var(--deep);
+    margin-bottom: 10px; overflow: hidden;
+  }
+  .native-branch.tier-unique { border-left: 3px solid #f59e0b; }
+  .native-branch.tier-rare { border-left: 3px solid #a78bfa; }
+  .native-branch.tier-characteristic { border-left: 3px solid #2dd4bf; }
+  .native-branch.tier-common { border-left: 3px solid #64748b; }
+  .native-branch > summary {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 12px; cursor: pointer; list-style: none; user-select: none;
+    background: rgba(255,255,255,0.02); font-size: 0.86rem; font-weight: 700;
+  }
+  .native-branch > summary::-webkit-details-marker { display: none; }
+  .native-branch > summary:hover { background: rgba(29,155,240,0.06); }
+  .native-branch-body { padding: 8px 10px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
+  .native-info-row {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+    padding: 8px 10px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
+    transition: border-color 0.12s;
+  }
+  .native-info-row:hover { border-color: var(--accent); }
+  .native-info-row.is-val { border-left: 3px solid var(--ok); }
+  .native-info-row.is-rej { border-left: 3px solid var(--err); opacity: 0.6; }
+  .native-info-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .native-info-acts { display: flex; align-items: center; gap: 4px; flex-shrink: 0; flex-wrap: wrap; }
+
+  /* Nettoyage des pills & cartes de résultats (zéro wrapping cassé sur 2 lignes) */
+  .micro-tag {
+    display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .info-srcs { display: inline-flex; gap: 4px; align-items: center; flex-wrap: nowrap; }
+  .info-src { max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .src-card { padding: 11px 14px; border: 1px solid var(--border); border-radius: 10px; margin-bottom: 8px; background: var(--deep); }
+  .src-snippet {
+    font-size: 0.83rem; color: var(--muted); margin-top: 4px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  .src-card:hover .src-snippet { -webkit-line-clamp: 6; }
+  .src-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; align-items: center; }
+  .load-more-bar { text-align: center; padding: 10px 0 4px; }
+

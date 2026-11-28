@@ -162,6 +162,7 @@ services:
       # Front live : app.py relit index.html à chaque GET /, donc toute modification du
       # dépôt (git pull) est servie immédiatement, même sans reconstruire l'image.
       - ./containers/hub/index.html:/opt/osint-hub/index.html:ro${VOLUME_LABEL_COMMA:-}
+      - ./containers/hub/static:/opt/osint-hub/static:ro${VOLUME_LABEL_COMMA:-}
     mem_limit: 128m
     restart: unless-stopped
 

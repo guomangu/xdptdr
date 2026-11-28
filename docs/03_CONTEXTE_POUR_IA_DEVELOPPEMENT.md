@@ -18,9 +18,10 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 
 ## 2. Invariants critiques (NE JAMAIS CASSER)
 
-1. **Zéro dépendance `pip` dans `osint-hub` et `sentinel-dvpn/webui.py`** :
+1. **Zéro dépendance `pip` dans `osint-hub` et `sentinel-dvpn/webui.py` & Front-end modulaire (≤ 500 lignes/fichier)** :
    - Tous les modules de `containers/hub/` (`app.py`, `vault.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `deep_sources.py`, `darkweb.py`, `apikeys.py`, `mcp_server.py`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
    - Tout nouveau fichier `.py` ajouté dans `containers/hub/` **DOIT** être ajouté via une directive `COPY` explicite dans `containers/hub/Containerfile`.
+   - L'interface graphique centrale est **strictement modulaire orientée composants** (`containers/hub/index.html` + `containers/hub/static/css/*.css` + `containers/hub/static/js/*.js`), **sans bundler**, live-mounted dans `compose.yml`, et **chaque fichier front-end doit rester ≤ 500 lignes** (vérifié automatiquement par `tests/test_modular_ui.py`).
 2. **Portabilité totale par copier-coller** :
    - Zéro chemin absolu codé en dur dans les sources. Toutes les données résident dans `HUB_DATA_DIR=/data` (`./hub-data`).
    - Les migrations SQLite dans `vault.init_db()` doivent être **100 % idempotentes** (`_ensure_column` + `CREATE INDEX IF NOT EXISTS` après ajout des colonnes).
@@ -43,7 +44,8 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 ### A. Investigation unifiée, parsing multi-termes & enrichissements
 | Méthode | Endpoint | Paramètres / Corps | Réponse & comportement |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/` | — | Sert `containers/hub/index.html` (SPA complète sans dépendance). |
+| `GET` | `/` | — | Sert `containers/hub/index.html` (coque HTML modulaire, `Cache-Control: no-store`). |
+| `GET` | `/static/<path>` | — | Sert les composants CSS/JS de `containers/hub/static/` (protégé contre la traversée de répertoire, `Cache-Control: no-store`). |
 | `GET` | `/api/health` | — | État des 9 services, ports publics, stats coffre (`findings`, `archives`, `relations`, `by_category`, `terms`, `term_evidence`) et tunnel VPN actif. |
 | `GET` | `/api/activity` | — | 40 derniers événements du journal temps réel unifié du Hub. |
 | `GET` | `/api/terms` | `q?` (autocomplétion globale) ou `inv_id` + `kind?` (catégories du dossier) | **Spec 06 — boucle d'auto-enrichissement des termes** : sans `inv_id`, suggestions `term_index` (preuve d'abord) + indices statiques (CP → département, villes connues) ; avec `inv_id`, termes du dossier regroupés par catégorie (`location`, `postal_code`, `role`, `year`…), enrichis et triés par fréquence puis preuve. |

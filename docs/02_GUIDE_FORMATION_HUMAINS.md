@@ -52,17 +52,24 @@ Dans l'onglet **🎯 Recherche & Investigation**, le champ **Omni-Input** auto-e
 
 ---
 
-## 2bis. Flux central « Twitter-like » (vue par défaut, boucle Tag-Driven)
+## 2bis. Page Investigation en 3 blocs (Triage anti-faux-positifs) & Coffre plein cadre
 
-La page d'accueil est désormais un **flux à 3 colonnes** (rail de navigation + fil central + panneau Portrait/OpSec), inspiré de Twitter/X :
+La page **Investigation** suit un template strict en **3 blocs verticaux** conçu pour rester fluide et lisible même face à **des milliers de faux positifs** :
 
-- **Barre `Token-Chip` en trois zones explicites** : ① champ d'**ajout d'un terme recherché** (autocomplétion `/api/terms`, expansions apprises en dessous) ; ② zone **✅ Tags validés** (pilules colorées par entropie 🔑 unique / 💎 rare / 🏷️ commun / 🧩 caractéristique, **type d'information affiché sur chaque pilule** — 📍 Lieu, 🏷️ CP, 💼 Métier, @ Pseudo, ✉️ E-mail, 🆔 UID… — clic = cycle 🔒 noyau (+) ↔ ~ contexte (OR), 🚫 = refuser, × = retirer) ; ③ zone **🚫 Tags refusés** (clic = réintégrer, × = supprimer ; envoyés en `-terme` dans les requêtes). Boutons : **🔍 Rechercher** (chaque clic valide les tags saisis en « Tags validés » ; mode incrémental : conserve le dossier `inv_id`, n'envoie que les requêtes delta des nouveaux tags, marque `qual:delta_new` et re-score la corroboration), **🆕 Nouveau dossier**. (Plus de bouton Pivoter manuel : les pivots sont **automatiques** ; le bouton **➕ Tag** d'une carte ajoute l'élément aux tags validés et le confirme.) Sous la barre, les connecteurs recommandés par `execution_plan` sont des mini-toggles 1 clic (+ sélecteur Auto-Pivot).
-- **Cartes « tweet-like »** : chaque source affiche titre/lien, extrait, jauge de confiance 🎯, et **tous ses tags** (`display_chips` serveur + tags bruts `type:*`/`domain:*`/`qual:*`), chacun avec son **type affiché** (📍 Lieu, 🏷️ CP 68000 — Colmar, @ Pseudo, 🆔 UID…). **Clic sur un tag = l'ajouter aux tags validés** (avec option *auto-complétion au clic*), **clic sur `−` = le refuser à la volée** (zone 🚫 + filtre local immédiat), et **🚫 Refuser** sur la carte exclut toute l'information. Le bouton *Rechercher* pulse pour lancer la vague en une fois.
-- **Bannière « ↑ N nouvelles sources »** lors des enrichissements arrière-plan (Auto-Pivot, archives) : le flux ne saute jamais, cliquez pour intégrer avec un liseré temporaire. Badges **✨ Nouveau** et **✓ Corroboré (+N %)** sur les cartes delta.
-- **Tiroir d'inspection** (Entrée) : lecture hors-ligne, Web-Check, Forensics, graphe sans quitter le flux. **Raccourcis** : `/` focus barre, `J`/`K` navigation carte, `Entrée` inspecter, `A` archiver, `Échap` fermer.
-- **Responsive** : 3 colonnes ≥ 1280 px, rail icônes 72 px en 768–1279 px, bottom bar 56 px + header auto-rétractable en < 768 px. **3 thèmes** : 🌑 Lights Out, 🌗 Dim (défaut), ☀️ Clair (persistés en `localStorage`).
-- **Anti-faux-positifs nominatifs** : variantes d'ordre du nom (Nom Prénom ↔ Prénom Nom), un match en *snippet seul* reste sous le seuil `family:direct` (0.85), aucun pivot automatique sur un seul token du nom, et l'auto-archivage ne scelle que les cibles directes (`S_anchor ≥ 0.85`).
-- **Boucle d'auto-enrichissement des termes** : « 68 000 » est normalisé en `68000`, enrichi statiquement en **Haut-Rhin**, et appris par co-occurrence en **Colmar** (`term_index` SQLite, +1 preuve par occurrence et par confirmation). La barre de saisie propose l'autocomplétion (`GET /api/terms`), l'aperçu affiche les expansions apprises (➕), les chips affichent « CP 68000 — Colmar (Haut-Rhin) », et les requêtes SearXNG s'auto-élargissent (`68 000 colmar haut-rhin`). Le sélecteur **« Organiser par : »** du flux référence les catégories de termes du dossier (📍 Lieux & zones, 🏷️ Codes postaux, 💼 Métiers, 📅 Années, 👤 Noms) : Colmar, puis Mulhouse, puis les zones — **un clic ajoute le terme à la recherche et le confirme** (preuve ★+1) pour le profil recherché.
+1. **Bloc 1 — Recherche & Informations initiales du Profil** :
+   - La barre de recherche ajoute les N informations initiales au **Profil (parent ultime)**, avec possibilité d'associer un **lien source externe** et une **citation** (`+ Source / Citation`).
+   - Sélecteur **Auto-Pivot (`0` à `5` passes)** : si le niveau est réglé sur `4`, chaque information associée découverte sert automatiquement de pivot sur 4 passes successives.
+   - Moteurs & Sources repliables + **Journal en direct** compact en 1 ligne (qui se déplie automatiquement pendant une recherche active).
+2. **Bloc 2 — Arbre Personnel (Triage rapide par rareté + Arbre Validé & Arbre Refusé)** :
+   - **Triage rapide par rareté** : affiche le **1ᵉʳ résultat non validé de chaque niveau de rareté** (`Unique`, `Rare`, `Caractéristique`, `Commun`) avec son type (modifiable au clic), son lien source externe et sa citation. En 1 clic : **`✓ Valider`** (ajoute à l'Arbre Validé), **`✕ Refuser`** (déplace dans l'Arbre Refusé), **`» Passer`**, ou **`✕ Source`** (rejette en lot tous les faux positifs exclusifs d'un domaine bruyant). L'élément suivant du même niveau apparaît instantanément.
+   - **Deux Arbres Personnels** (`✓ Validé` / `✕ Refusé` / `Les deux`) : les informations validées/recherchées s'affichent sous forme de **cartes structurées identiques aux résultats trouvés** (type, rareté, source cliquable, citation, nombre de sources corroborantes, actions Pivoter / Filtrer / Refuser), groupées sous le **Profil (parent ultime)** et persistées localement par dossier. L'Arbre Refusé conserve tous les faux positifs écartés (réversibles en 1 clic via `↺ Valider`).
+3. **Bloc 3 — Arbre d'Information Natif (Ordonné par Rareté & Paginé)** :
+   - Réordonné automatiquement du plus rare au plus commun (`Unique` → `Rare` → `Caractéristique` → `Commun`) à chaque nouveau résultat.
+   - **Filtrage instantané anti-bruit** (recherche plein texte + filtres `Non triés`, `Tous`, `Validés`, `Refusés`, `Signal utile seul`), **pagination par tranches de 20–25** et bascule de vue (`Arbre par Rareté`, `Par Source`, `Arbre Serveur`, `Termes appris`).
+
+La page **Coffre & Archives** exploite désormais toute la largeur disponible (sans colonne droite vide), avec bannière de corrélations résumée/dépliable, facettes Domaines & Types repliables, pagination fluide de la vue liste et filtre instantané des pages archivées hors-ligne.
+
+- **Raccourcis clavier** : `/` focus barre, `J`/`K` navigation, `Entrée` inspecter, `A` archiver, `Échap` fermer. **3 thèmes** : `OLED`, `Dim` (défaut), `Clair`.
 
 ## 3. Explorer les résultats : Profils Probabilistes & Pivot 6 Axes (la fiche auto-résumé « Portrait » a été retirée de l'UI)
 

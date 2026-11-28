@@ -1,0 +1,416 @@
+function savePersonalTree() {
+  if (!HubState.invId) return;
+  try {
+    localStorage.setItem('hub-personal-tree:' + HubState.invId, JSON.stringify({
+      tokens: HubState.tokens,
+      skipped: Array.from(HubState.skippedTokens || []),
+    }));
+  } catch (e) {}
+}
+
+function loadPersonalTree(invId) {
+  if (!invId) return false;
+  try {
+    const raw = localStorage.getItem('hub-personal-tree:' + invId);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.tokens) && parsed.tokens.length) {
+      HubState.tokens = parsed.tokens.map(t => Object.assign({
+        id: 'tk' + (++_fluxTokenSeq),
+        label: t.label || t.token,
+        token: t.token || t.label,
+        tier: _normTier(t.tier),
+        kind: t.kind || fluxInferKind(t.token || ''),
+        mode: t.mode || 'required',
+        sourceUrl: t.sourceUrl || '',
+        sourceHost: t.sourceHost || '',
+        citation: t.citation || '',
+        origin: t.origin || 'initial',
+      }, t));
+      HubState.skippedTokens = new Set(parsed.skipped || []);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+async function seedPersonalTreeFromTarget(target) {
+  target = String(target || '').trim();
+  if (!target) return;
+  try {
+    const r = await api('/api/parse-target?q=' + encodeURIComponent(target) + '&preset=general');
+    const p = r && r.parsed;
+    if (p) {
+      const addSeed = (val, tier, kind, mode) => {
+        val = String(val || '').trim();
+        if (!val || HubState.tokens.some(t => t.token.toLowerCase() === val.toLowerCase())) return;
+        HubState.tokens.push({
+          id: 'tk' + (++_fluxTokenSeq), label: val, token: val,
+          tier: _normTier(tier), kind: kind || fluxInferKind(val), mode: mode || 'required',
+          sourceUrl: '', sourceHost: '', citation: 'Information initiale du dossier', origin: 'initial',
+        });
+      };
+      if (p.core_entity) addSeed(p.core_entity, p.kind === 'person' ? 'rare' : 'unique', p.kind === 'person' ? 'person' : fluxInferKind(p.core_entity), 'required');
+      const tt = p.tiered_tokens || {};
+      (tt.unique || []).forEach(x => addSeed(x.value, 'unique', fluxInferKind(x.value), 'required'));
+      (tt.rare || []).forEach(x => addSeed(x.value, 'rare', fluxInferKind(x.value), 'required'));
+      (p.qualifiers || []).forEach(q => {
+        if (q && q.value) addSeed(q.value, q.weight >= 0.95 ? 'unique' : (q.weight >= 0.8 ? 'rare' : 'common'), fluxQualKind(q.type), 'required');
+      });
+      (p.exclusions || []).forEach(ex => addSeed(ex, 'common', fluxInferKind(ex), 'exclude'));
+    }
+  } catch (e) {}
+  savePersonalTree();
+}
+
+
+// ---- Agrégation des informations (tags) et système de rareté ----
+function _walkLeaves(node) {
+  const out = [];
+  (node.leaves || []).forEach(l => out.push(l));
+  (node.children || []).forEach(c => { _walkLeaves(c).forEach(l => out.push(l)); });
+  return out;
+}
+function _aggregateChips(items) {
+  const map = new Map();
+  const evid = {};
+  Object.values(HubState.termGroups || {}).forEach(arr => (arr || []).forEach(t => { evid[String(t.term || '').toLowerCase()] = t.evidence || 0; }));
+  (items || []).forEach(lf => {
+    const host = (() => { try { return lf.url ? new URL(lf.url).hostname.replace(/^www\./, '') : ''; } catch { return ''; } })();
+    const lfConf = lf.confidence ?? lf.anchor_score ?? 0.5;
+    (lf.display_chips || []).forEach(c => {
+      const key = String(c.token || c.label || '').toLowerCase();
+      if (!key) return;
+      const tier = _normTier(c.tier);
+      const cur = map.get(key) || {
+        token: String(c.token || c.label),
+        label: c.label || String(c.token || ''),
+        icon: c.icon || '',
+        kind: c.kind || fluxInferKind(c.token || ''),
+        tier,
+        count: 0,
+        evidence: evid[key] || 0,
+        maxConf: 0,
+        sources: [],
+        bestSource: null,
+        citation: '',
+      };
+      cur.count++;
+      if ((_TIER_RANK[tier] || 0) > (_TIER_RANK[cur.tier] || 0)) cur.tier = tier;
+      if (c.kind && c.kind !== 'keyword') cur.kind = c.kind;
+      const s = {
+        url: lf.url || '',
+        title: lf.title || '',
+        source: lf.source || '',
+        host: host || lf.source || '',
+        snippet: lf.snippet || lf.title || '',
+        findingId: lf.id || '',
+        confidence: lfConf,
+      };
+      if (!cur.bestSource || lfConf > cur.maxConf) {
+        cur.maxConf = lfConf;
+        cur.bestSource = s;
+        cur.citation = lf.snippet || lf.title || '';
+      }
+      if (cur.sources.length < 4 && (lf.url || lf.source)) {
+        if (!cur.sources.some(x => x.url === s.url && x.host === s.host)) cur.sources.push(s);
+      }
+      map.set(key, cur);
+    });
+  });
+  return Array.from(map.values());
+}
+// Rareté : tier élevé + faible fréquence + preuves ★ = terme discriminant (intéressant) ; fréquent/commun = moins intéressant
+function _rarityScore(c, total) {
+  const tierW = {unique: 4, rare: 3, characteristic: 2, era: 2, common: 1}[_normTier(c.tier)] || 1;
+  const freq = (c.count || 1) / Math.max(1, total || 1);
+  return tierW * 10 - freq * 8 + (c.evidence || 0);
+}
+function _infoSourcesHtml(c) {
+  const srcs = (c.sources || []).slice(0, 2);
+  if (!srcs.length) return '';
+  return `<span class="info-srcs" title="Source(s) de cette information">` + srcs.map(s => s.url
+    ? `<a class="info-src" href="${esc(s.url)}" target="_blank" rel="noreferrer" title="${esc(s.title || s.url)}">${esc(s.host || 'source')} ↗</a>`
+    : `<span class="info-src" title="${esc(s.source || '')}">${esc(s.source || 'src')}</span>`).join('') + '</span>';
+}
+function renderInfoChip(c) {
+  const tier = _normTier(c.tier);
+  return `<button type="button" class="micro-tag tier-${esc(tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(tier)}" data-kind="${esc(c.kind || '')}"
+    title="Valider « ${esc(c.token)} » (${esc(fluxKindLabel(c.kind))}) — ajouter à l'Arbre Personnel Validé">
+    <span class="tag-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${esc(tier)}" data-kind="${esc(c.kind || '')}" title="Changer le type">${esc(fluxKindLabel(c.kind))}</span>
+    <span>${esc(c.label)}</span>${c.count > 1 ? `<span class="cnt">×${c.count}</span>` : ''}${c.evidence ? `<span class="ev">★${c.evidence}</span>` : ''}
+    <span class="tag-act ok" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur cette info">⇄</span>
+    <span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Refuser cette info">✕</span>
+  </button>`;
+}
+
+// ===== BLOC 2 : ARBRE PERSONNEL (Triage Rapide par Rareté + Arbre Validé + Arbre Refusé) =====
+const _RARITY_TIERS = [
+  {key: 'unique', label: 'Unique', desc: 'Identifiants uniques (e-mail, tél., SIREN, domaine, IP, @pseudo)'},
+  {key: 'rare', label: 'Rare', desc: 'Identités, dates, codes postaux, noms complets'},
+  {key: 'characteristic', label: 'Caractéristique', desc: 'Sphères, époques, attributs distinctifs'},
+  {key: 'common', label: 'Commun', desc: 'Lieux, métiers, mots-clés fréquents'},
+];
+let _personalTreeTab = 'validated'; // 'validated' | 'rejected' | 'both'
+let _lastAggregatedInfos = [];
+
+function setPersonalTreeTab(tab) {
+  _personalTreeTab = tab || 'validated';
+  document.querySelectorAll('#pt-view-tabs button').forEach(b => b.classList.toggle('active', b.getAttribute('data-pt') === _personalTreeTab));
+  renderPersonalTree();
+}
+
+function _getPersonalProfileParent() {
+  const active = HubState.tokens.filter(t => t.mode !== 'exclude');
+  const person = active.find(t => t.kind === 'person' || t.kind === 'name' || t.kind === 'handle');
+  if (person) return person.label || person.token;
+  const dom = HubState.treeData && HubState.treeData.stats && HubState.treeData.stats.dominant_profile;
+  if (dom && dom.label) return String(dom.label);
+  if (HubState.invTarget) return String(HubState.invTarget).slice(0, 64) + (String(HubState.invTarget).length > 64 ? '…' : '');
+  return active.length ? active[0].label : 'Profil principal';
+}
+
+function triageValidate(regId) {
+  const info = _actionStore.get(regId);
+  if (!info) return;
+  const bs = info.bestSource || {};
+  fluxAddToken(info.token, info.tier, info.kind, {
+    label: info.label,
+    sourceUrl: bs.url || '',
+    sourceHost: bs.host || '',
+    citation: info.citation || bs.snippet || bs.title || '',
+    origin: 'triaged',
+  });
+}
+
+function triageReject(regId) {
+  const info = _actionStore.get(regId);
+  if (!info) return;
+  const bs = info.bestSource || {};
+  fluxRefuseValue(info.token, info.kind, {
+    label: info.label,
+    tier: info.tier,
+    sourceUrl: bs.url || '',
+    sourceHost: bs.host || '',
+    citation: info.citation || bs.snippet || bs.title || '',
+    origin: 'triaged',
+  });
+}
+
+function triageSkip(token) {
+  const lt = String(token || '').toLowerCase();
+  if (!lt) return;
+  if (!HubState.skippedTokens) HubState.skippedTokens = new Set();
+  HubState.skippedTokens.add(lt);
+  savePersonalTree();
+  renderPersonalTree();
+}
+
+function triageResetSkipped() {
+  HubState.skippedTokens = new Set();
+  savePersonalTree();
+  renderPersonalTree();
+  toast('File de triage réinitialisée : les éléments passés réapparaissent.');
+}
+
+function triageRejectDomain(host) {
+  host = String(host || '').toLowerCase().trim();
+  if (!host) return;
+  const decided = new Set(HubState.tokens.map(t => t.token.toLowerCase()));
+  let n = 0;
+  (_lastAggregatedInfos || []).forEach(c => {
+    const key = String(c.token || '').toLowerCase();
+    if (!key || decided.has(key)) return;
+    const hosts = (c.sources || []).map(s => String(s.host || '').toLowerCase()).filter(Boolean);
+    if (hosts.length && hosts.every(h => h === host)) {
+      const bs = c.bestSource || {};
+      HubState.tokens.push({
+        id: 'tk' + (++_fluxTokenSeq),
+        label: c.label || c.token,
+        token: c.token,
+        tier: _normTier(c.tier),
+        kind: c.kind || fluxInferKind(c.token),
+        mode: 'exclude',
+        sourceUrl: bs.url || '',
+        sourceHost: bs.host || host,
+        citation: `Rejeté en lot (source ${host})`,
+        origin: 'triaged',
+      });
+      decided.add(key);
+      n++;
+    }
+  });
+  if (n > 0) {
+    savePersonalTree();
+    renderPersonalTree();
+    renderFluxFeed();
+    toast(`${n} faux positif(s) exclusifs de « ${host} » déplacés dans l'Arbre Refusé.`);
+  } else {
+    toast(`Aucun autre élément exclusif à « ${host} » à rejeter.`);
+  }
+}
+
+function _renderPersonalInfoCard(t, isRejected, infoMap) {
+  const info = infoMap.get(String(t.token || '').toLowerCase());
+  const tier = _normTier(t.tier || (info && info.tier));
+  const tierObj = _RARITY_TIERS.find(x => x.key === tier) || _RARITY_TIERS[3];
+  const srcUrl = t.sourceUrl || (info && info.bestSource && info.bestSource.url) || '';
+  const srcHost = t.sourceHost || (info && info.bestSource && info.bestSource.host) || '';
+  const citation = t.citation || (info && info.citation) || (t.origin === 'initial' ? 'Information initiale fournie' : '');
+  const count = info ? info.count : 0;
+  const m = _TOKEN_MODE_UI[t.mode] || _TOKEN_MODE_UI.required;
+  return `<div class="pt-card${isRejected ? ' rejected' : ''}">
+    <div class="pt-card-head">
+      <span class="tier-pill tier-${esc(tier)}">${esc(tierObj.label)}</span>
+      <span class="chip-kind" data-action="set-kind" data-id="${esc(t.id)}" data-kind="${esc(t.kind)}" title="Changer le type">${esc(fluxKindLabel(t.kind))}</span>
+      <span class="pt-card-val">${esc(t.label)}</span>
+      ${count > 0 ? `<span class="badge b-info" style="margin-left:auto; font-size:0.68rem;">×${count} src</span>` : ''}
+    </div>
+    ${srcUrl
+      ? `<div class="pt-card-src"><a href="${esc(srcUrl)}" target="_blank" rel="noreferrer" title="${esc(srcUrl)}">${esc(srcHost || srcUrl)} ↗</a></div>`
+      : (srcHost ? `<div class="pt-card-src muted">Source : ${esc(srcHost)}</div>` : '')}
+    ${citation ? `<div class="pt-card-quote" title="${esc(citation)}">« ${esc(citation)} »</div>` : ''}
+    <div class="pt-card-foot">
+      ${!isRejected
+        ? `<button type="button" class="btn-ghost" data-action="cycle-token" data-id="${esc(t.id)}" title="${esc(m.tip)}">${t.mode === 'context' ? '~ Contexte' : '● Noyau'}</button>`
+        : `<span class="badge b-err" style="font-size:0.68rem;">Exclu (−)</span>`}
+      <div class="pt-card-acts">
+        ${!isRejected ? `
+          ${count > 0 ? `<button type="button" class="btn-ghost" data-action="filter-info" data-token="${esc(t.token)}" title="Filtrer les résultats natifs contenant cette info">Filtrer</button>` : ''}
+          <button type="button" class="btn-ghost" data-action="pivot-info" data-token="${esc(t.token)}" data-kind="${esc(t.kind || '')}" title="Pivoter sur cette information">Pivoter</button>
+          <button type="button" class="btn-rej" style="padding:3px 8px; font-size:0.72rem;" data-action="refuse-chip" data-id="${esc(t.id)}" title="Déplacer dans l'Arbre Refusé">✕</button>
+        ` : `
+          <button type="button" class="btn-ok" style="padding:3px 8px; font-size:0.72rem;" data-action="unrefuse-token" data-id="${esc(t.id)}" title="Réintégrer dans l'Arbre Validé">↺ Valider</button>
+        `}
+        <button type="button" class="btn-ghost" data-action="remove-token" data-id="${esc(t.id)}" title="Retirer définitivement">×</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function _renderPersonalTreeList(tokens, isRejected, infoMap) {
+  if (!tokens.length) {
+    return `<div class="muted" style="font-size:0.8rem; padding:8px 4px;">${isRejected
+      ? 'Aucune information refusée pour le moment. Les faux positifs refusés apparaîtront ici (réversibles en 1 clic).'
+      : 'Aucune information validée pour le moment. Ajoutez une information dans la barre de recherche ou validez depuis le triage par rareté ci-dessus.'}</div>`;
+  }
+  return _RARITY_TIERS.map(tierObj => {
+    const group = tokens.filter(t => _normTier(t.tier) === tierObj.key);
+    if (!group.length) return '';
+    return `<div class="pt-tier-group">
+      <div class="pt-tier-hdr">
+        <span class="tier-pill tier-${tierObj.key}">${tierObj.label}</span>
+        <span>${group.length} information(s)</span>
+      </div>
+      <div class="pt-cards-grid">${group.map(t => _renderPersonalInfoCard(t, isRejected, infoMap)).join('')}</div>
+    </div>`;
+  }).join('');
+}
+
+function renderPersonalTree() {
+  const deckEl = document.getElementById('personal-triage-deck');
+  const bodyEl = document.getElementById('personal-tree-body');
+  const cntValEl = document.getElementById('pt-cnt-val');
+  const cntRejEl = document.getElementById('pt-cnt-rej');
+  if (!deckEl || !bodyEl) return;
+
+  const active = HubState.tokens.filter(t => t.mode !== 'exclude');
+  const rejected = HubState.tokens.filter(t => t.mode === 'exclude');
+  if (cntValEl) cntValEl.textContent = active.length;
+  if (cntRejEl) cntRejEl.textContent = rejected.length;
+
+  const totalFindings = Math.max(1, (HubState.feed || []).length);
+  _lastAggregatedInfos = _aggregateChips(HubState.feed || [])
+    .sort((a, b) => _rarityScore(b, totalFindings) - _rarityScore(a, totalFindings));
+  const infoMap = new Map(_lastAggregatedInfos.map(c => [String(c.token).toLowerCase(), c]));
+
+  const decidedSet = new Set(HubState.tokens.map(t => t.token.toLowerCase()));
+  const skippedSet = HubState.skippedTokens || new Set();
+  const pendingAll = _lastAggregatedInfos.filter(c => {
+    const k = String(c.token).toLowerCase();
+    return !decidedSet.has(k) && !skippedSet.has(k);
+  });
+
+  // 1) File de triage rapide : 1er résultat non validé de CHAQUE niveau de rareté
+  if (_lastAggregatedInfos.length > 0) {
+    const cardsHtml = _RARITY_TIERS.map(tierObj => {
+      const queue = pendingAll.filter(c => _normTier(c.tier) === tierObj.key);
+      if (!queue.length) {
+        return `<div class="triage-done">
+          <span><span class="tier-pill tier-${tierObj.key}">${tierObj.label}</span> · ✓ Tout est trié</span>
+          <span style="font-size:0.72rem; opacity:0.8;">0 en attente</span>
+        </div>`;
+      }
+      const first = queue[0];
+      const rk = regData(first);
+      const bs = first.bestSource || {};
+      const quote = first.citation || bs.snippet || bs.title || 'Extrait non disponible';
+      return `<div class="triage-card tier-${tierObj.key}">
+        <div class="triage-card-top">
+          <span class="tier-pill tier-${tierObj.key}">${tierObj.label}</span>
+          <span class="muted">1 / ${queue.length} à trier · ×${first.count} src</span>
+        </div>
+        <div class="triage-val-row">
+          <span class="chip-kind" data-action="set-kind" data-token="${esc(first.token)}" data-tier="${tierObj.key}" data-kind="${esc(first.kind || '')}" title="Changer le type">${esc(fluxKindLabel(first.kind))}</span>
+          <span class="triage-val">${esc(first.label)}</span>
+        </div>
+        ${bs.url
+          ? `<div class="triage-src"><a href="${esc(bs.url)}" target="_blank" rel="noreferrer" title="${esc(bs.title || bs.url)}">${esc(bs.host || bs.url)} ↗</a></div>`
+          : (bs.source ? `<div class="triage-src muted">Source : ${esc(bs.source)}</div>` : '')}
+        <div class="triage-quote" title="${esc(quote)}">« ${esc(quote)} »</div>
+        <div class="triage-actions">
+          <button type="button" class="btn-ok" onclick="triageValidate('${rk}')">✓ Valider</button>
+          <button type="button" class="btn-rej" onclick="triageReject('${rk}')">✕ Refuser</button>
+          <button type="button" class="btn-ghost" onclick="triageSkip('${esc(first.token)}')" title="Passer au suivant sans décider">» Passer</button>
+          ${bs.host ? `<button type="button" class="btn-ghost" onclick="triageRejectDomain('${esc(bs.host)}')" title="Refuser tous les éléments non triés provenant uniquement de ${esc(bs.host)}">✕ Source</button>` : ''}
+        </div>
+      </div>`;
+    }).join('');
+    deckEl.innerHTML = `<div class="triage-deck">
+      <div class="triage-deck-hdr">
+        <span class="triage-deck-title">Triage rapide — 1ᵉʳ résultat non validé par niveau de rareté <span class="badge b-info" style="margin-left:4px;">${pendingAll.length} en attente</span></span>
+        ${skippedSet.size > 0 ? `<button type="button" class="btn-ghost" onclick="triageResetSkipped()">↺ Réafficher ${skippedSet.size} passé(s)</button>` : ''}
+      </div>
+      <div class="triage-grid">${cardsHtml}</div>
+    </div>`;
+  } else {
+    deckEl.innerHTML = '';
+  }
+
+  // 2) Arbre Personnel Validé et/ou Refusé (Parent Ultime -> enfants par rareté)
+  const parentName = _getPersonalProfileParent();
+  const invId = HubState.invId || '';
+  const parentBar = `<div class="pt-parent-node">
+    <div class="row" style="gap:8px;">
+      <span class="badge b-ok">PROFIL (PARENT ULTIME)</span>
+      <strong style="font-size:0.95rem;">${esc(parentName)}</strong>
+    </div>
+    <div class="row" style="gap:6px;">
+      ${invId ? `<a class="btn-ghost" href="/api/investigations/${encodeURIComponent(invId)}/export?format=json">Dossier JSON</a>
+      <a class="btn-ghost" href="/api/investigations/${encodeURIComponent(invId)}/export?format=md">Rapport MD</a>` : ''}
+    </div>
+  </div>`;
+
+  if (_personalTreeTab === 'validated') {
+    bodyEl.innerHTML = parentBar + _renderPersonalTreeList(active, false, infoMap);
+  } else if (_personalTreeTab === 'rejected') {
+    bodyEl.innerHTML = `<div class="pt-parent-node" style="background:rgba(244,33,46,0.08); border-color:rgba(244,33,46,0.35);">
+      <div class="row" style="gap:8px;">
+        <span class="badge b-err">ARBRE REFUSÉ (FAUX POSITIFS)</span>
+        <span class="muted" style="font-size:0.78rem;">Exclus automatiquement des prochaines recherches et masqués du triage.</span>
+      </div>
+    </div>` + _renderPersonalTreeList(rejected, true, infoMap);
+  } else {
+    bodyEl.innerHTML = parentBar +
+      `<div style="font-size:0.76rem; font-weight:800; color:var(--ok); text-transform:uppercase; margin:8px 0 6px;">✓ Arbre Validé (${active.length})</div>` +
+      _renderPersonalTreeList(active, false, infoMap) +
+      `<div style="font-size:0.76rem; font-weight:800; color:var(--err); text-transform:uppercase; margin:14px 0 6px; padding-top:10px; border-top:1px dashed var(--border);">✕ Arbre Refusé (${rejected.length})</div>` +
+      _renderPersonalTreeList(rejected, true, infoMap);
+  }
+}
+
+function renderFluxRarity(findings) {
+  // Remplacé par le Triage par Rareté (Bloc 2) + Arbre Natif par Rareté (Bloc 3)
+  renderPersonalTree();
+}
+

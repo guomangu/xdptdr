@@ -118,6 +118,15 @@ PUBLIC_ARCHIVEBOX_PORT = os.environ.get("ARCHIVEBOX_PORT", "8000")
 PUBLIC_PORTAINER_PORT = os.environ.get("PORTAINER_PORT", "9000")
 
 INDEX_HTML_PATH = Path(__file__).parent / "index.html"
+STATIC_DIR = Path(__file__).parent / "static"
+_STATIC_MIME = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+}
 
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -2389,6 +2398,26 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_bytes(
                 html_bytes,
                 "text/html; charset=utf-8",
+                extra_headers={"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"},
+            )
+            return
+
+        if parsed.path.startswith("/static/"):
+            rel = urllib.parse.unquote(parsed.path[len("/static/"):]).lstrip("/")
+            static_root = STATIC_DIR.resolve()
+            try:
+                target_file = (static_root / rel).resolve()
+                target_file.relative_to(static_root)
+            except (ValueError, OSError):
+                self._send_json({"ok": False, "error": "Chemin statique interdit"}, status=403)
+                return
+            if not target_file.is_file():
+                self._send_json({"ok": False, "error": "Ressource statique introuvable"}, status=404)
+                return
+            mime = _STATIC_MIME.get(target_file.suffix.lower(), "application/octet-stream")
+            self._send_bytes(
+                target_file.read_bytes(),
+                mime,
                 extra_headers={"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"},
             )
             return

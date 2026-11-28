@@ -1,0 +1,202 @@
+// --- Coffre Classé & Archives Hors-Ligne ---
+let _vaultCat = 'all';
+let _activeTreeAxis = 'profiles';
+
+function setVaultCategory(cat) {
+  _vaultCat = cat;
+  loadVault();
+}
+
+function setTreeAxis(axis) {
+  _activeTreeAxis = axis || 'profiles';
+  const bar = document.getElementById('vault-axis-bar');
+  if (bar) {
+    bar.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.getAttribute('data-axis') === _activeTreeAxis));
+  }
+  loadVault();
+}
+
+async function confirmProfileHyp(invId, findingId, profilePath, action) {
+  const res = await api('/api/vault/profiles/confirm', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({inv_id: invId, finding_id: findingId, profile_path: profilePath, action}),
+  });
+  if (res.ok) {
+    toast(action === 'confirm' ? '✓ Hypothèse confirmée dans ce sous-profil' : '✕ Hypothèse écartée');
+    if (document.getElementById('tab-vault').classList.contains('active')) loadVault();
+    if (document.getElementById('tab-flux') && document.getElementById('tab-flux').classList.contains('active') && HubState.invId) loadFluxFeed();
+  } else {
+    toast('❌ ' + (res.error || 'Erreur confirmation'));
+  }
+}
+
+let _vaultFacetsOpen = false;
+let _vaultFindingsCache = [];
+let _vaultFindingsShown = 30;
+let _vaultArchivesCache = [];
+
+function toggleVaultFacets() {
+  _vaultFacetsOpen = !_vaultFacetsOpen;
+  const bar = document.getElementById('vault-tax-bar');
+  if (bar) bar.style.display = (_vaultFacetsOpen && bar.innerHTML.trim()) ? 'flex' : 'none';
+  const btn = document.getElementById('btn-vault-facets');
+  if (btn) btn.classList.toggle('active', _vaultFacetsOpen);
+}
+
+function renderVaultFindingsPage(reset = false) {
+  if (reset) _vaultFindingsShown = 30;
+  const box = document.getElementById('vault-findings-list');
+  if (!box) return;
+  const findings = _vaultFindingsCache || [];
+  if (!findings.length) {
+    box.innerHTML = '<p class="muted">Aucune découverte classée pour ce filtre. Lancez une investigation ou synchronisez un scan SpiderFoot.</p>';
+    return;
+  }
+  const slice = findings.slice(0, _vaultFindingsShown);
+  const more = findings.length - slice.length;
+  box.innerHTML = slice.map(f => {
+    const ak = regData({url: f.url || '', title: f.title || '', invId: f.inv_id || '', target: f.target || ''});
+    const ok = regData({id: f.archive_id || '', title: f.title || f.url || ''});
+    const pk = regData(f.value || f.target || '');
+    const confPct = Math.round((f.confidence ?? 0.85) * 100);
+    const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
+    return `
+      <div class="result-item">
+        <div class="row" style="justify-content:space-between; gap:8px;">
+          <strong style="flex:1; min-width:0; word-break:break-word;">${f.url ? `<a href="${esc(f.url)}" target="_blank" rel="noreferrer">${esc(f.title || f.url)}</a>` : esc(f.title || f.value)}</strong>
+          <div class="row" style="gap:4px; flex-shrink:0;">
+            <span class="badge ${confCls}">${confPct}%</span>
+            <span class="badge b-info">${CAT_LABELS[f.category] || f.category}</span>
+          </div>
+        </div>
+        ${f.url ? `<div class="url">${esc(f.url)}</div>` : `<div class="url">${esc(f.value)}</div>`}
+        ${f.snippet ? `<div class="snippet" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(f.snippet)}</div>` : ''}
+        <div class="meta">
+          <span class="badge b-info">${esc(f.source)}</span>
+          ${f.data_type ? `<span class="tree-tag-mini">${esc(f.data_type)}</span>` : ''}
+          ${f.data_domain ? `<span class="tree-tag-mini">${esc(f.data_domain)}</span>` : ''}
+          <span class="muted">${esc(String(f.observed_at || f.created_at || '').slice(0, 16))}</span>
+          ${f.archive_id
+            ? `<button class="sm" onclick="(function(d){openOfflineArchive(d.id,d.title)})(_actionStore.get('${ok}'))">Lire hors-ligne</button>`
+            : (f.url ? `<button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,false)})(_actionStore.get('${ak}'),this)">Archiver</button>` : '')}
+          ${f.url ? `<button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${ak}'))">Web-Check</button>` : ''}
+          ${(f.category === 'document' && f.url) ? `<button class="sec sm" onclick="(function(d,b){inspectDocumentForensics(d.url,d.invId,d.target,b)})(_actionStore.get('${ak}'),this)">Forensics</button>` : ''}
+          <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivoter</button>
+        </div>
+      </div>
+    `;
+  }).join('') + (more > 0
+    ? `<div class="load-more-bar"><button class="sec sm" onclick="_vaultFindingsShown+=40;renderVaultFindingsPage(false)">Afficher +40 suivants (${more} restant(s) sur ${findings.length})</button></div>`
+    : '');
+}
+
+function renderVaultArchivesFiltered() {
+  const box = document.getElementById('vault-archives-list');
+  if (!box) return;
+  const fq = (document.getElementById('vault-archive-filter') ? document.getElementById('vault-archive-filter').value.trim().toLowerCase() : '');
+  const list = (_vaultArchivesCache || []).filter(a => {
+    if (!fq) return true;
+    const hay = `${a.title || ''} ${a.url || ''} ${a.target || ''} ${a.text_excerpt || ''}`.toLowerCase();
+    return hay.includes(fq);
+  });
+  document.getElementById('vault-a-count').textContent = fq ? `${list.length}/${_vaultArchivesCache.length}` : _vaultArchivesCache.length;
+  box.innerHTML = list.length
+    ? list.map(a => {
+        const ok = regData({id: a.id, title: a.title || a.url || ''});
+        const shortTarget = String(a.target || '').slice(0, 46) + (String(a.target || '').length > 46 ? '…' : '');
+        return `
+        <div class="result-item">
+          <div class="title">${esc(a.title || a.url)}</div>
+          <div class="url">${esc(a.url)}</div>
+          ${a.text_excerpt ? `<div class="snippet" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(a.text_excerpt)}</div>` : ''}
+          <div class="meta">
+            <span class="badge b-info" title="${esc(a.target || '')}">${esc(shortTarget)}</span>
+            <span class="muted">${esc(String(a.captured_at || '').slice(0, 16))} · ${Math.round((a.size_bytes || 0) / 1024)} Ko · <code>${esc((a.sha256 || '').slice(0, 10))}…</code>${a.hmac_seal ? ' · HMAC ✓' : ''}</span>
+            <button class="sm" onclick="(function(d){openOfflineArchive(d.id,d.title)})(_actionStore.get('${ok}'))">Lire hors-ligne</button>
+            <a href="/api/archives/${encodeURIComponent(a.id)}/view?mode=html" target="_blank"><button class="sec sm" type="button">HTML ↗</button></a>
+            ${a.screenshot_path ? `<a href="/api/archives/${encodeURIComponent(a.id)}/view?mode=png" target="_blank"><button class="sec sm" type="button">PNG ↗</button></a>` : ''}
+            <button class="sec sm" onclick="verifyArchiveIntegrity('${esc(a.id)}', this)">Vérifier</button>
+          </div>
+        </div>
+      `;
+      }).join('')
+    : '<p class="muted">Aucune page web archivée pour ce filtre.</p>';
+}
+
+async function loadVault() {
+  const sel = document.getElementById('vault-inv-select');
+  let invId = sel ? sel.value : '';
+  if (sel) {
+    try {
+      const invs = await api('/api/investigations');
+      const items = invs.items || [];
+      sel.innerHTML = '<option value="">Tous les dossiers</option>' +
+        items.map(i => {
+          const nm = String(i.name || i.target || i.id).slice(0, 48);
+          return `<option value="${esc(i.id)}">${esc(nm)}</option>`;
+        }).join('');
+      if (invId) sel.value = invId;
+      invId = sel.value;
+    } catch (e) {}
+  }
+  const q = (document.getElementById('vault-q') ? document.getElementById('vault-q').value.trim() : '');
+  const minSplit = document.getElementById('vault-min-split') ? document.getElementById('vault-min-split').value : '6';
+  const tagsParam = Array.from(_vaultSelectedTags).join(',');
+
+  const qsBase = (invId ? '&inv_id=' + encodeURIComponent(invId) : '') + (tagsParam ? '&tags=' + encodeURIComponent(tagsParam) : '');
+  const [data, treeData, tagsData] = await Promise.all([
+    api('/api/vault/search?q=' + encodeURIComponent(q) + '&category=' + encodeURIComponent(_vaultCat) + qsBase),
+    api('/api/vault/tree?q=' + encodeURIComponent(q) + '&min_split=' + encodeURIComponent(minSplit) + '&axis=' + encodeURIComponent(_activeTreeAxis) + qsBase),
+    api('/api/vault/tags' + (invId ? '?inv_id=' + encodeURIComponent(invId) : '')),
+  ]);
+
+  const stats = data.stats || {findings: 0, archives: 0, by_category: {}};
+  const byCat = stats.by_category || {};
+  renderCorrelationsBanner('vault-correlations-banner', data.correlations || []);
+
+  // Barre bi-axiale Domaines / Types (repliée par défaut sauf si filtres actifs)
+  renderBiaxialFilterBar('vault-tax-bar', tagsData || {}, _vaultSelectedTags, 'toggleVaultTag', 'clearVaultTags');
+  const taxBar = document.getElementById('vault-tax-bar');
+  if (taxBar && !_vaultFacetsOpen && _vaultSelectedTags.size === 0) taxBar.style.display = 'none';
+  const fcnt = document.getElementById('vault-facets-cnt');
+  if (fcnt) fcnt.textContent = _vaultSelectedTags.size ? `(${_vaultSelectedTags.size})` : '';
+
+  renderSignalBar('vault-signal-bar', (treeData && treeData.stats) || {});
+
+  document.getElementById('vault-cat-bar').innerHTML = Object.keys(CAT_LABELS).map(k => {
+    const cnt = k === 'all' ? stats.findings : (byCat[k] || 0);
+    return `<button class="${k === _vaultCat ? '' : 'sec'} sm" onclick="setVaultCategory('${k}')">${CAT_LABELS[k]} (${cnt})</button>`;
+  }).join('');
+
+  // Rendu Arbre Récursif
+  const treeStats = (treeData && treeData.stats) || {};
+  renderRecursiveTree('vault-tree-view', (treeData && treeData.tree) || [], {
+    invId,
+    target: (treeData && treeData.target) || '',
+    context: 'vault',
+  });
+
+  _vaultFindingsCache = data.findings || [];
+  document.getElementById('vault-f-count').textContent = _vaultViewMode === 'tree'
+    ? (treeStats.total_findings ?? _vaultFindingsCache.length)
+    : _vaultFindingsCache.length;
+  renderVaultFindingsPage(true);
+
+  setVaultViewMode(_vaultViewMode);
+
+  _vaultArchivesCache = data.archives || [];
+  renderVaultArchivesFiltered();
+}
+
+async function openOfflineArchive(archId, title) {
+  const card = document.getElementById('offline-viewer-card');
+  card.style.display = 'block';
+  document.getElementById('offline-viewer-title').textContent = '📖 Archive hors-ligne : ' + title;
+  document.getElementById('offline-viewer-html').href = '/api/archives/' + encodeURIComponent(archId) + '/view?mode=html';
+  document.getElementById('offline-viewer-body').textContent = 'Chargement de l\'archive locale...';
+  card.scrollIntoView({behavior: 'smooth'});
+  const r = await fetch('/api/archives/' + encodeURIComponent(archId) + '/view?mode=text');
+  document.getElementById('offline-viewer-body').textContent = await r.text();
+}
+
