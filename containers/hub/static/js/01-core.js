@@ -44,25 +44,208 @@ function syncTopbarHeight() {
 }
 window.addEventListener('resize', syncTopbarHeight, {passive: true});
 
-function switchTab(name, btn) {
-  if (name === 'search') name = 'flux'; // page unique « Investigation » (ex-Recherche fusionnée dans Flux)
+// ---- Registre unique de timers (Lot 1 — évite tout empilement de setInterval) ----
+window.__OSINT_TIMERS__ = window.__OSINT_TIMERS__ || {};
+function registerTimer(key, fn, ms) {
+  clearRegisteredTimer(key);
+  window.__OSINT_TIMERS__[key] = setInterval(fn, ms);
+  return window.__OSINT_TIMERS__[key];
+}
+function clearRegisteredTimer(key) {
+  if (window.__OSINT_TIMERS__ && window.__OSINT_TIMERS__[key]) {
+    clearInterval(window.__OSINT_TIMERS__[key]);
+    delete window.__OSINT_TIMERS__[key];
+  }
+}
+
+// ---- Store de navigation canonique (Lot 1 — anti-saut d'onglet) ----
+const NAV_STORAGE_KEY = 'osint_hub_nav_v1';
+const NAV_VALID_TABS = new Set(['flux', 'vault', 'graph', 'spiderfoot', 'sentinel', 'dossiers', 'tools']);
+const NAV_STATE = {
+  activeTab: 'flux',
+  activeInvId: '',
+  userLockedTab: false,
+  scrollByTab: {},
+  blockSeq: {},
+  activityByTab: {},
+};
+
+function _normalizeTabId(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (n === 'search' || n === 'investigation') return 'flux';
+  return NAV_VALID_TABS.has(n) ? n : 'flux';
+}
+
+function persistNavState() {
+  const tab = _normalizeTabId(NAV_STATE.activeTab);
+  const inv = String(NAV_STATE.activeInvId || HubState.invId || '');
+  NAV_STATE.activeTab = tab;
+  NAV_STATE.activeInvId = inv;
+  try {
+    sessionStorage.setItem(NAV_STORAGE_KEY, JSON.stringify({
+      activeTab: tab,
+      activeInvId: inv,
+      scrollByTab: NAV_STATE.scrollByTab,
+    }));
+  } catch (e) {}
+  try {
+    const hash = '#tab=' + encodeURIComponent(tab) + '&inv=' + encodeURIComponent(inv);
+    if (window.location.hash !== hash) {
+      history.replaceState(null, '', hash);
+    }
+  } catch (e) {}
+}
+
+function _markTabActivity(tabId) {
+  const tab = _normalizeTabId(tabId);
+  NAV_STATE.activityByTab[tab] = (NAV_STATE.activityByTab[tab] || 0) + 1;
+  const cnt = NAV_STATE.activityByTab[tab];
+  document.querySelectorAll(`.rail-btn[data-tab="${tab}"], .tab-btn[data-tab="${tab}"], .bottom-bar button[data-tab="${tab}"]`).forEach(el => {
+    el.classList.add('tab-has-activity');
+    let dot = el.querySelector('.tab-activity-dot');
+    if (!dot) {
+      dot = document.createElement('span');
+      dot.className = 'tab-activity-dot';
+      el.appendChild(dot);
+    }
+    dot.textContent = cnt > 99 ? '99+' : String(cnt);
+  });
+}
+
+function _clearTabActivity(tabId) {
+  const tab = _normalizeTabId(tabId);
+  NAV_STATE.activityByTab[tab] = 0;
+  document.querySelectorAll(`.rail-btn[data-tab="${tab}"], .tab-btn[data-tab="${tab}"], .bottom-bar button[data-tab="${tab}"]`).forEach(el => {
+    el.classList.remove('tab-has-activity');
+    const dot = el.querySelector('.tab-activity-dot');
+    if (dot) dot.remove();
+  });
+}
+
+function renderTopbarRunningBanner() {
+  const el = document.getElementById('topbar-running-banner');
+  if (!el) return;
+  if (HubState.searchRunning && NAV_STATE.activeTab !== 'flux') {
+    const target = String(HubState.searchRunning.target || 'cible').slice(0, 40);
+    el.style.display = 'inline-flex';
+    el.innerHTML = `<span>🔄 Investigation en cours sur « ${esc(target)} »</span> <button type="button" class="sec sm" onclick="switchTab('flux', {explicit: true})">Afficher</button>`;
+  } else {
+    el.style.display = 'none';
+    el.innerHTML = '';
+  }
+}
+
+function captureDomState(rootEl) {
+  if (!rootEl) return null;
+  const active = document.activeElement;
+  const focusId = active && rootEl.contains(active) ? (active.id || '') : '';
+  const focusKey = active && rootEl.contains(active) ? (active.getAttribute('data-focus-key') || '') : '';
+  const openPaths = [];
+  rootEl.querySelectorAll('details[open][data-tree-path]').forEach(d => {
+    openPaths.push(d.getAttribute('data-tree-path'));
+  });
+  return {focusId, focusKey, openPaths, scrollTop: rootEl.scrollTop || 0};
+}
+
+function restoreDomState(rootEl, snap) {
+  if (!rootEl || !snap) return;
+  (snap.openPaths || []).forEach(path => {
+    try {
+      const d = rootEl.querySelector(`details[data-tree-path="${CSS.escape(path)}"]`);
+      if (d) d.open = true;
+    } catch (e) {}
+  });
+  if (typeof snap.scrollTop === 'number') rootEl.scrollTop = snap.scrollTop;
+  try {
+    let target = snap.focusId ? document.getElementById(snap.focusId) : null;
+    if (!target && snap.focusKey) target = rootEl.querySelector(`[data-focus-key="${CSS.escape(snap.focusKey)}"]`);
+    if (target && typeof target.focus === 'function') target.focus({preventScroll: true});
+  } catch (e) {}
+}
+
+function restoreNavStateSync() {
+  let tab = 'flux';
+  let inv = '';
+  const rawHash = String(window.location.hash || '').replace(/^#/, '');
+  if (rawHash) {
+    const params = new URLSearchParams(rawHash);
+    if (params.get('tab')) tab = _normalizeTabId(params.get('tab'));
+    if (params.get('inv')) inv = String(params.get('inv') || '');
+  }
+  if (!rawHash || (!rawHash.includes('tab=') && !rawHash.includes('inv='))) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(NAV_STORAGE_KEY) || 'null');
+      if (saved && typeof saved === 'object') {
+        if (saved.activeTab) tab = _normalizeTabId(saved.activeTab);
+        if (saved.activeInvId) inv = String(saved.activeInvId || '');
+        if (saved.scrollByTab && typeof saved.scrollByTab === 'object') {
+          NAV_STATE.scrollByTab = saved.scrollByTab;
+        }
+      }
+    } catch (e) {}
+  }
+  NAV_STATE.activeTab = tab;
+  NAV_STATE.activeInvId = inv;
+  NAV_STATE.userLockedTab = true;
+  if (inv) HubState.invId = inv;
+  switchTab(tab, {explicit: true, skipPersist: false, isInitialRestore: true});
+}
+
+function switchTab(name, btnOrOpts) {
+  const targetTab = _normalizeTabId(name);
+  let explicit = true;
+  let btn = null;
+  let isInitialRestore = false;
+  if (btnOrOpts && typeof btnOrOpts === 'object' && !(btnOrOpts instanceof Element)) {
+    explicit = btnOrOpts.explicit !== false;
+    btn = btnOrOpts.btn || null;
+    isInitialRestore = !!btnOrOpts.isInitialRestore;
+  } else if (btnOrOpts instanceof Element) {
+    btn = btnOrOpts;
+    explicit = true;
+  }
+
+  // Garde-fou anti-détournement : un appel non explicite ne quitte jamais l'onglet choisi par l'utilisateur
+  if (!explicit && NAV_STATE.activeTab !== targetTab) {
+    _markTabActivity(targetTab);
+    renderTopbarRunningBanner();
+    return false;
+  }
+
+  const prevTab = NAV_STATE.activeTab;
+  if (prevTab && !isInitialRestore) {
+    NAV_STATE.scrollByTab[prevTab] = window.scrollY || document.documentElement.scrollTop || 0;
+  }
+
+  NAV_STATE.activeTab = targetTab;
+  if (explicit) NAV_STATE.userLockedTab = true;
+  _clearTabActivity(targetTab);
+
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn, .rail-btn, .bottom-bar button').forEach(b => b.classList.remove('active'));
-  const panel = document.getElementById('tab-' + name);
+  const panel = document.getElementById('tab-' + targetTab);
   if (panel) panel.classList.add('active');
-  const targetBtn = btn || document.querySelector(`.tab-btn[data-tab="${name}"]`);
+  const targetBtn = btn || document.querySelector(`.tab-btn[data-tab="${targetTab}"]`);
   if (targetBtn) targetBtn.classList.add('active');
-  document.querySelectorAll(`.rail-btn[data-tab="${name}"]`).forEach(b => b.classList.add('active'));
-  document.querySelectorAll(`.bottom-bar button[data-tab="${name}"]`).forEach(b => b.classList.add('active'));
-  document.body.classList.toggle('view-flux', name === 'flux');
-  window.scrollTo({top: 0, behavior: 'instant'});
+  document.querySelectorAll(`.rail-btn[data-tab="${targetTab}"]`).forEach(b => b.classList.add('active'));
+  document.querySelectorAll(`.bottom-bar button[data-tab="${targetTab}"]`).forEach(b => b.classList.add('active'));
+  document.body.classList.toggle('view-flux', targetTab === 'flux');
+  const savedY = Number(NAV_STATE.scrollByTab[targetTab] || 0);
+  window.scrollTo({top: savedY, behavior: 'instant'});
   syncTopbarHeight();
-  if (name === 'flux') fluxRefresh();
-  if (name === 'vault') loadVault();
-  if (name === 'graph') loadGraph();
-  if (name === 'spiderfoot') loadSpiderfootScans();
-  if (name === 'dossiers') loadDossiers();
-  if (name === 'tools') { renderToolsCards(); loadActivityFeed(); }
+  persistNavState();
+  renderTopbarRunningBanner();
+
+  if (targetTab === 'flux' && typeof fluxRefresh === 'function') fluxRefresh();
+  if (targetTab === 'vault' && typeof loadVault === 'function') loadVault();
+  if (targetTab === 'graph' && typeof loadGraph === 'function') loadGraph();
+  if (targetTab === 'spiderfoot' && typeof loadSpiderfootScans === 'function') loadSpiderfootScans();
+  if (targetTab === 'dossiers' && typeof loadDossiers === 'function') loadDossiers();
+  if (targetTab === 'tools') {
+    if (typeof renderToolsCards === 'function') renderToolsCards();
+    if (typeof loadActivityFeed === 'function') loadActivityFeed();
+  }
+  return true;
 }
 
 function pivotTarget(val, preset = 'general') {

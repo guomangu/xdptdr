@@ -93,6 +93,7 @@ function renderFluxFeed() {
   const noiseEl = document.getElementById('flux-noise');
   const miniStats = document.getElementById('flux-inv-stats-mini');
   if (!feedEl) return;
+  const _snapFeed = typeof captureDomState === 'function' ? captureDomState(feedEl) : null;
 
   // Toujours synchroniser l'Arbre Personnel (Bloc 2) avec les dernières découvertes
   renderPersonalTree();
@@ -175,7 +176,7 @@ function renderFluxFeed() {
     // Sources brutes paginées en dessous (pour inspection détaillée)
     const srcShown = filteredFindings.slice(0, _nativeSourcesLimit);
     const srcMore = filteredFindings.length - srcShown.length;
-    html += `<details class="native-branch" style="margin-top:14px;">
+    html += `<details class="native-branch" data-tree-path="native:raw-sources" style="margin-top:14px;">
       <summary>
         <div class="row" style="gap:8px;">
           <strong>Sources &amp; Résultats bruts</strong>
@@ -208,6 +209,7 @@ function renderFluxFeed() {
 
   feedEl.innerHTML = html;
   if (noiseEl) noiseEl.innerHTML = '';
+  if (typeof restoreDomState === 'function') restoreDomState(feedEl, _snapFeed);
 }
 
 function _fluxConfBadge(lf) {

@@ -182,14 +182,17 @@ async function loadRailDossiers() {
   }
 }
 
-async function fluxLoadInv(invId) {
+async function fluxLoadInv(invId, opts) {
   if (!invId) return;
+  const explicit = !(opts && opts.explicit === false);
   try {
     const data = await api('/api/investigations');
     const inv = (data.items || []).find(x => x.id === invId);
-    if (!inv) { toast('Dossier introuvable.'); return; }
+    if (!inv) { if (explicit) toast('Dossier introuvable.'); return; }
     HubState.invId = inv.id;
     HubState.invTarget = inv.target || '';
+    NAV_STATE.activeInvId = inv.id;
+    persistNavState();
     _activeInv = {id: inv.id, target: inv.target || ''};
     HubState.tokens = [];
     HubState.skippedTokens = new Set();
@@ -205,23 +208,23 @@ async function fluxLoadInv(invId) {
     if (nfq) nfq.value = '';
     _nativeFilterQ = '';
     updateFluxInvLabel();
-    switchTab('flux');
+    if (explicit) switchTab('flux', {explicit: true});
     renderPersonalTree();
     await loadFluxFeed();
     loadRailDossiers();
-  } catch (e) { toast('Erreur de chargement du dossier.'); }
+    if (typeof connectSseStream === 'function') connectSseStream(inv.id);
+  } catch (e) { if (explicit) toast('Erreur de chargement du dossier.'); }
 }
 
 
 // ---- Fiabilité : 1 recherche max à la fois, et son état est TOUJOURS affiché ----
-let _searchStatusTimer = null;
-let _reattachTimer = null;
 function renderSearchStatus() {
   const b = document.getElementById('search-status-banner');
   const btn = document.getElementById('btn-flux-complete');
   const badge = document.getElementById('live-scan-badge');
+  clearRegisteredTimer('searchStatus');
+  if (typeof renderTopbarRunningBanner === 'function') renderTopbarRunningBanner();
   if (!b) return;
-  clearInterval(_searchStatusTimer);
   if (HubState.searchRunning) {
     const r = HubState.searchRunning;
     b.style.display = 'flex';
@@ -231,7 +234,7 @@ function renderSearchStatus() {
     };
     b.innerHTML = `<span class="spinner">⏳</span><strong>Recherche en cours</strong><span class="ss-target">« ${esc(r.target)} »</span><span class="badge b-info">1 recherche max à la fois</span><span class="muted">depuis <span id="search-elapsed">0s</span></span>`;
     paint();
-    _searchStatusTimer = setInterval(paint, 1000);
+    registerTimer('searchStatus', paint, 1000);
     if (btn) { btn.disabled = true; btn.textContent = 'Recherche en cours…'; }
     if (badge) { badge.textContent = 'EN COURS'; badge.className = 'badge b-info'; }
     const lc = document.getElementById('live-scan-console');
@@ -246,17 +249,17 @@ function renderSearchStatus() {
 }
 
 function pollInvestigateUntilDone() {
-  clearInterval(_reattachTimer);
-  _reattachTimer = setInterval(async () => {
+  registerTimer('reattachInvestigate', async () => {
     try {
       const res = await api('/api/investigate/status');
       const st = res.status || {};
       if (!st.running) {
-        clearInterval(_reattachTimer);
+        clearRegisteredTimer('reattachInvestigate');
         HubState.searchRunning = null;
         renderSearchStatus();
         refreshHealth();
         if (HubState.invId) await loadFluxFeed();
+        if (NAV_STATE.activeTab !== 'flux') _markTabActivity('flux');
       } else {
         HubState.searchRunning = {target: st.target || '', invId: st.inv_id || HubState.invId, startedAt: Date.parse(st.started_at) || Date.now()};
         renderSearchStatus();
@@ -266,13 +269,17 @@ function pollInvestigateUntilDone() {
 }
 
 async function reattachInvestigation() {
-  // Au rechargement de page : si une recherche tourne encore côté serveur, on la ré-affiche ici
+  // Au rechargement de page : réattache en arrière-plan SANS jamais forcer switchTab
   try {
     const res = await api('/api/investigate/status');
     if (res.status && res.status.running) {
       HubState.searchRunning = {target: res.status.target || '', invId: res.status.inv_id || '', startedAt: Date.parse(res.status.started_at) || Date.now()};
       renderSearchStatus();
-      toast('Une recherche est déjà en cours côté serveur — ré-affichée ici (1 max à la fois).');
+      if (NAV_STATE.activeTab === 'flux') {
+        toast('Une recherche est déjà en cours côté serveur — ré-affichée ici (1 max à la fois).');
+      } else {
+        _markTabActivity('flux');
+      }
       pollInvestigateUntilDone();
     }
   } catch (e) {}

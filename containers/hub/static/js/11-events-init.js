@@ -186,14 +186,14 @@ function fluxScrollHide() {
   _lastScrollY = y;
 }
 
-// Initialisation — résiliente : les écouteurs globaux sont posés EN PREMIER et chaque
-// étape est isolée, pour qu'une erreur ne rende jamais l'UI inutilisable (boutons morts).
+// Initialisation — résiliente : restauration synchrone de la navigation AVANT tout fetch
 window.addEventListener('error', ev => { try { toast('⚠️ ' + (ev.message || 'erreur JS')); } catch (e) {} });
 document.addEventListener('keydown', fluxKeyHandler);
 document.addEventListener('click', fluxDelegatedClick);
 window.addEventListener('scroll', fluxScrollHide, {passive: true});
 function _safeInit(fn) { try { fn(); } catch (e) { try { toast('⚠️ init : ' + (e && e.message ? e.message : e)); } catch (_) {} } }
 _safeInit(() => { try { setTheme(localStorage.getItem('hub-theme') || 'dim'); } catch (e) { setTheme('dim'); } });
+_safeInit(restoreNavStateSync);
 _safeInit(renderTokenChips);
 _safeInit(() => renderEngineToggles(null));
 _safeInit(syncTopbarHeight);
@@ -201,9 +201,12 @@ _safeInit(renderTermBrowserBar);
 _safeInit(updateFluxInvLabel);
 _safeInit(renderPersonalTree);
 _safeInit(renderFluxEmpty);
+if (NAV_STATE.activeInvId) {
+  fluxLoadInv(NAV_STATE.activeInvId, {explicit: false});
+}
 refreshHealth();
 reattachRunningScan();
 reattachInvestigation();
 loadRailDossiers();
-setInterval(refreshHealth, 15000);
-setInterval(fluxWatchTick, 15000);
+registerTimer('health', refreshHealth, 15000);
+registerTimer('fluxWatch', fluxWatchTick, 15000);

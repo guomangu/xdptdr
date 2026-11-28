@@ -181,6 +181,9 @@ function triageValidate(regId) {
     citation: info.citation || bs.snippet || bs.title || '',
     origin: 'triaged',
   });
+  if (HubState.invId && bs.findingId && typeof dispatchAsyncAction === 'function') {
+    dispatchAsyncAction('triage_set', {finding_id: bs.findingId, triage_state: 'validated'}, {targetBlock: 'bloc-2-triage'});
+  }
 }
 
 function triageReject(regId) {
@@ -195,6 +198,9 @@ function triageReject(regId) {
     citation: info.citation || bs.snippet || bs.title || '',
     origin: 'triaged',
   });
+  if (HubState.invId && bs.findingId && typeof dispatchAsyncAction === 'function') {
+    dispatchAsyncAction('triage_set', {finding_id: bs.findingId, triage_state: 'rejected'}, {targetBlock: 'bloc-2-triage'});
+  }
 }
 
 function triageSkip(token) {
@@ -247,6 +253,9 @@ function triageRejectDomain(host) {
     toast(`${n} faux positif(s) exclusifs de « ${host} » déplacés dans l'Arbre Refusé.`);
   } else {
     toast(`Aucun autre élément exclusif à « ${host} » à rejeter.`);
+  }
+  if (HubState.invId && typeof dispatchAsyncAction === 'function') {
+    dispatchAsyncAction('triage_reject_source', {domain: host}, {targetBlock: 'bloc-2-triage'});
   }
 }
 
@@ -313,6 +322,8 @@ function renderPersonalTree() {
   const cntValEl = document.getElementById('pt-cnt-val');
   const cntRejEl = document.getElementById('pt-cnt-rej');
   if (!deckEl || !bodyEl) return;
+  const _snapDeck = typeof captureDomState === 'function' ? captureDomState(deckEl) : null;
+  const _snapBody = typeof captureDomState === 'function' ? captureDomState(bodyEl) : null;
 
   const active = HubState.tokens.filter(t => t.mode !== 'exclude');
   const rejected = HubState.tokens.filter(t => t.mode === 'exclude');
@@ -406,6 +417,10 @@ function renderPersonalTree() {
       _renderPersonalTreeList(active, false, infoMap) +
       `<div style="font-size:0.76rem; font-weight:800; color:var(--err); text-transform:uppercase; margin:14px 0 6px; padding-top:10px; border-top:1px dashed var(--border);">✕ Arbre Refusé (${rejected.length})</div>` +
       _renderPersonalTreeList(rejected, true, infoMap);
+  }
+  if (typeof restoreDomState === 'function') {
+    restoreDomState(deckEl, _snapDeck);
+    restoreDomState(bodyEl, _snapBody);
   }
 }
 

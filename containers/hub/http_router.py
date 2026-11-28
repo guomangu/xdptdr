@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""
+Utilitaires de routage HTTP/REST, SSE et livraison d'actifs statiques (Lot 5).
+100 % bibliothèque standard Python 3.11.
+"""
+
+import re
+from pathlib import Path
+
+import export_service
+import sse_bus
+
+
+_STATIC_MIME = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".json": "application/json; charset=utf-8",
+}
+
+
+def serve_static_asset(handler, raw_path: str, hub_dir: Path) -> bool:
+    """Sert un fichier dans static/ en bloquant strictement toute traversée de répertoire."""
+    if not raw_path.startswith("/static/"):
+        return False
+    static_root = (hub_dir / "static").resolve()
+    rel = raw_path[len("/static/"):]
+    if ".." in rel.split("/") or rel.startswith("/"):
+        handler._send_json({"error": "Forbidden"}, status=403)
+        return True
+    target = (static_root / rel).resolve()
+    try:
+        target.relative_to(static_root)
+    except ValueError:
+        handler._send_json({"error": "Forbidden"}, status=403)
+        return True
+    if not target.is_file():
+        handler._send_json({"error": "Not found"}, status=404)
+        return True
+    ctype = _STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
+    handler._send_bytes(target.read_bytes(), ctype, status=200)
+    return True
+
+
+def handle_sse_stream(handler, inv_id: str, last_event_id_raw: str = "0") -> None:
+    """Établit le flux Server-Sent Events GET /api/stream?inv_id=..."""
+    try:
+        last_id = int(last_event_id_raw or 0)
+    except ValueError:
+        last_id = 0
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "keep-alive")
+    handler.send_header("X-Accel-Buffering", "no")
+    handler.end_headers()
+    try:
+        for chunk in sse_bus.BUS.iter_stream(inv_id, last_event_id=last_id):
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+
+
+def handle_export_investigation(handler, inv_id: str, fmt: str, load_investigations_fn, vault_mod) -> None:
+    """Exporte un dossier scellé au format JSON ou Markdown."""
+    items = load_investigations_fn()
+    found = next((i for i in items if i.get("id") == inv_id), None)
+    if not found:
+        handler._send_json({"ok": False, "error": "Dossier introuvable"}, status=404)
+        return
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", found.get("target", "osint"))[:40]
+    if fmt == "json":
+        raw = export_service.build_sealed_json_export(found, vault_mod)
+        handler._send_bytes(
+            raw,
+            "application/json; charset=utf-8",
+            extra_headers={"Content-Disposition": f'attachment; filename="osint_{slug}.json"'},
+        )
+    else:
+        md = export_service.build_markdown_report(found, vault_mod).encode("utf-8")
+        handler._send_bytes(
+            md,
+            "text/markdown; charset=utf-8",
+            extra_headers={"Content-Disposition": f'attachment; filename="osint_{slug}.md"'},
+        )

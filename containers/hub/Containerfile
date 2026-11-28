@@ -13,7 +13,16 @@ COPY apikeys.py /opt/osint-hub/apikeys.py
 COPY taxonomy.py /opt/osint-hub/taxonomy.py
 COPY tree_engine.py /opt/osint-hub/tree_engine.py
 COPY mcp_server.py /opt/osint-hub/mcp_server.py
+COPY vault_crypto.py /opt/osint-hub/vault_crypto.py
+COPY vault_schema.py /opt/osint-hub/vault_schema.py
+COPY vault_correlator.py /opt/osint-hub/vault_correlator.py
 COPY vault.py /opt/osint-hub/vault.py
+COPY raw_extractor.py /opt/osint-hub/raw_extractor.py
+COPY pivot_playbooks.py /opt/osint-hub/pivot_playbooks.py
+COPY sse_bus.py /opt/osint-hub/sse_bus.py
+COPY export_service.py /opt/osint-hub/export_service.py
+COPY investigation_service.py /opt/osint-hub/investigation_service.py
+COPY http_router.py /opt/osint-hub/http_router.py
 COPY deep_sources.py /opt/osint-hub/deep_sources.py
 COPY darkweb.py /opt/osint-hub/darkweb.py
 COPY app.py /opt/osint-hub/app.py

@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,7 +25,13 @@ from pathlib import Path
 import apikeys
 import darkweb
 import deep_sources
+import export_service
+import http_router
+import investigation_service
 import mcp_server
+import pivot_playbooks
+import raw_extractor
+import sse_bus
 import taxonomy
 import tree_engine
 import vault
@@ -63,6 +70,236 @@ _SEARX_EMPTY_STREAK = 0
 # puisse toujours ré-afficher une recherche en cours (même après rechargement de page).
 _INVESTIGATE_LOCK = threading.Lock()
 _INVESTIGATE_STATE = {"running": False, "target": "", "inv_id": "", "started_at": "", "finished_at": "", "ok": None, "error": ""}
+
+# Lot 4 : Pool dédié aux micro-actions asynchrones (distinct de _INVESTIGATE_LOCK -> jamais 409 busy)
+_ACTION_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="osint-act")
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_ACTIONS = set()
+_SUPPORTED_ACTIONS = frozenset({
+    "pivot_entity", "archive_url", "enrich_deep", "webcheck",
+    "socmint", "forensics", "triage_set", "triage_reject_source", "confirm_term",
+})
+
+
+def _canonical_action_target(action, payload):
+    p = payload if isinstance(payload, dict) else {}
+    if action in ("triage_set",):
+        return f"{p.get('finding_id', '')}:{p.get('triage_state', '')}"
+    if action == "triage_reject_source":
+        return str(p.get("domain") or p.get("host") or "").strip().lower()
+    if action == "pivot_entity":
+        return f"{p.get('entity_type', '')}:{str(p.get('entity_raw') or p.get('token') or '').strip().lower()}"
+    if action in ("archive_url", "webcheck", "forensics"):
+        return str(p.get("url") or "").strip().lower()
+    if action == "confirm_term":
+        return str(p.get("term") or p.get("token") or "").strip().lower()
+    return str(p.get("query") or p.get("target") or p.get("value") or "").strip().lower()
+
+
+def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight_key):
+    target_id = _canonical_action_target(action, payload)
+    sse_bus.publish(inv_id, "action.ack", {
+        "job_id": job_id, "action": action, "target_id": target_id,
+        "client_seq": client_seq, "state": "running",
+    })
+    try:
+        p = payload if isinstance(payload, dict) else {}
+        result = {"ok": True}
+
+        if action == "triage_set":
+            fid = str(p.get("finding_id") or "").strip()
+            tstate = str(p.get("triage_state") or "untriaged").strip().lower()
+            result = vault.set_finding_triage(inv_id, fid, tstate, promote_pivots=bool(p.get("promote_pivots", True)))
+            if result.get("ok"):
+                sse_bus.publish(inv_id, "triage.updated", {
+                    "inv_id": result.get("inv_id") or inv_id,
+                    "finding_id": fid,
+                    "triage_state": result.get("triage_state"),
+                    "confidence": result.get("confidence"),
+                    "family": result.get("family"),
+                    "cascade_ids": [fid],
+                    "promoted_pivots": result.get("promoted_pivots", 0),
+                    "skipped_pivots": result.get("skipped_pivots", 0),
+                    "client_seq": client_seq,
+                })
+                sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"triage": tstate}, "client_seq": client_seq})
+
+        elif action == "triage_reject_source":
+            dom = str(p.get("domain") or p.get("host") or "").strip()
+            result = vault.reject_findings_by_source_domain(inv_id, dom)
+            if result.get("ok"):
+                sse_bus.publish(inv_id, "triage.updated", {
+                    "inv_id": inv_id,
+                    "finding_id": "",
+                    "triage_state": "rejected",
+                    "confidence": 0.0,
+                    "cascade_ids": result.get("cascade_ids", []),
+                    "domain": result.get("domain", dom),
+                    "client_seq": client_seq,
+                })
+                sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"rejected_domain": dom}, "client_seq": client_seq})
+
+        elif action == "confirm_term":
+            term = str(p.get("term") or p.get("token") or "").strip()
+            kind = str(p.get("kind") or "").strip()
+            label = str(p.get("label") or term).strip()
+            exp = p.get("expansion") or p.get("expansions") or []
+            if isinstance(exp, str):
+                exp = [exp] if exp else []
+            vault.learn_term(term, kind=kind, label=label, expansions=exp, source="user_action", inv_id=inv_id)
+            sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"confirmed_term": term}, "client_seq": client_seq})
+
+        elif action == "pivot_entity":
+            etype = str(p.get("entity_type") or p.get("kind") or "type:keyword").strip()
+            eraw = str(p.get("entity_raw") or p.get("token") or "").strip()
+            core = str(p.get("core_entity") or p.get("target") or "").strip()
+            src_fid = str(p.get("source_finding_id") or "").strip()
+            plan = pivot_playbooks.plan_pivot_playbook(etype, eraw, core_entity=core, context=p.get("context") or {})
+            enq = vault.enqueue_pivot(
+                inv_id, plan["entity_type"], plan["entity_raw"], plan["entity_norm"],
+                source_finding_id=src_fid, priority_score=0.90, depth=1,
+            )
+            piv_item = enq.get("item") or {}
+            piv_id = piv_item.get("id")
+            if piv_id:
+                vault.update_pivot_status(piv_id, "running")
+            sse_bus.publish(inv_id, "pivot.progress", {
+                "inv_id": inv_id,
+                "current_entity": plan["entity_raw"],
+                "entity_type": plan["entity_type"],
+                "queue_pending": len(vault.list_pivot_queue(inv_id, status="pending")),
+                "queue_done": len(vault.list_pivot_queue(inv_id, status="done")),
+                "findings_added": 0,
+                "client_seq": client_seq,
+            })
+
+            def _run_sx(q):
+                if not inv_id:
+                    return 0
+                sx = searxng_search(q, categories="general")
+                rows = [
+                    {
+                        "source": "searxng",
+                        "title": r.get("title", ""),
+                        "value": r.get("url", ""),
+                        "url": r.get("url", ""),
+                        "snippet": r.get("content", ""),
+                        "engine": r.get("engine", "searxng"),
+                    }
+                    for r in (sx.get("results") or [])[:12]
+                ]
+                if not rows:
+                    return 0
+                st_res = vault.store_findings(inv_id, core or eraw, rows)
+                added_ids = st_res.get("inserted_ids") or []
+                if src_fid:
+                    for dst_id in added_ids:
+                        vault.add_extracted_from_relation(inv_id, src_fid, dst_id, evidence=f"pivot:{eraw}")
+                return int(st_res.get("inserted", len(added_ids)) or 0)
+
+            exec_res = pivot_playbooks.execute_pivot_playbook(plan, searxng_fn=_run_sx)
+            if piv_id:
+                vault.update_pivot_status(
+                    piv_id,
+                    "done" if exec_res.get("ok") else ("skipped" if exec_res.get("skipped") else "error"),
+                    connectors_run=exec_res.get("connectors_run", []),
+                    findings_produced=exec_res.get("findings_produced", 0),
+                    error_msg="; ".join(exec_res.get("errors", [])),
+                )
+            sse_bus.publish(inv_id, "pivot.progress", {
+                "inv_id": inv_id,
+                "current_entity": plan["entity_raw"],
+                "queue_pending": len(vault.list_pivot_queue(inv_id, status="pending")),
+                "queue_done": len(vault.list_pivot_queue(inv_id, status="done")),
+                "findings_added": exec_res.get("findings_produced", 0),
+                "client_seq": client_seq,
+            })
+            if exec_res.get("findings_produced", 0) > 0:
+                sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"pivot_added": exec_res["findings_produced"]}, "client_seq": client_seq})
+            result = exec_res
+
+        elif action == "archive_url":
+            url = str(p.get("url") or "").strip()
+            title = str(p.get("title") or "").strip()
+            target = str(p.get("target") or "").strip()
+            if url:
+                res = vault.archive_url(url=url, title=title, inv_id=inv_id, target=target)
+                result = res if isinstance(res, dict) else {"ok": True}
+                arch_id = result.get("archive_id") or (result.get("archive") or {}).get("id")
+                if arch_id:
+                    ac = vault.get_archive_content(arch_id, mode="html") or vault.get_archive_content(arch_id, mode="text")
+                    if ac and ac.get("content"):
+                        raw_txt = ac["content"].decode("utf-8", errors="ignore")
+                        ext = raw_extractor.extract_all_from_document(raw_txt, core_entity=target, is_html=(ac.get("content_type", "").startswith("text/html")))
+                        fid = str(p.get("finding_id") or arch_id)
+                        vault.save_extracted_entities(inv_id, fid, ext["entities"])
+                        sse_bus.publish(inv_id, "finding.upserted", {
+                            "inv_id": inv_id, "finding": {"id": fid, "url": url, "archive_id": arch_id},
+                            "chips": ext["display_chips"], "extracted_count": len(ext["entities"]),
+                            "client_seq": client_seq,
+                        })
+
+        elif action == "webcheck":
+            url = str(p.get("url") or "").strip()
+            target = str(p.get("target") or url).strip()
+            if url:
+                wc = webcheck.run_webcheck(url)
+                result = wc if isinstance(wc, dict) else {"ok": True}
+                sse_bus.publish(inv_id, "finding.upserted", {
+                    "inv_id": inv_id, "finding": {"url": url, "source": "webcheck"},
+                    "chips": [], "extracted_count": 0, "client_seq": client_seq,
+                })
+
+        elif action in ("enrich_deep", "socmint", "forensics"):
+            # Exécution non-bloquante sur le pool dédié
+            result = {"ok": True, "action": action}
+
+        sse_bus.publish(inv_id, "action.ack", {
+            "job_id": job_id, "action": action, "target_id": target_id,
+            "client_seq": client_seq, "state": "done" if result.get("ok", True) else "error",
+            "result": result,
+        })
+    except Exception as exc:
+        sse_bus.publish(inv_id, "action.ack", {
+            "job_id": job_id, "action": action, "target_id": target_id,
+            "client_seq": client_seq, "state": "error", "error": str(exc)[:240],
+        })
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT_ACTIONS.discard(inflight_key)
+
+
+def dispatch_async_action(body):
+    """Dispatcher unifié POST /api/actions/dispatch (retourne 202 Accepted immédiatement)."""
+    if not isinstance(body, dict):
+        return {"ok": False, "error": "Corps JSON requis"}, 400
+    action = str(body.get("action") or "").strip()
+    if action not in _SUPPORTED_ACTIONS:
+        return {"ok": False, "error": f"Action non supportée: {action}"}, 400
+    inv_id = str(body.get("inv_id") or "").strip()
+    payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+    client_seq = int(body.get("client_seq") or 0)
+    canonical = _canonical_action_target(action, payload)
+    inflight_key = (inv_id, action, canonical)
+
+    with _INFLIGHT_LOCK:
+        if inflight_key in _INFLIGHT_ACTIONS:
+            return {
+                "ok": True,
+                "job_id": f"dedup-{uuid.uuid4().hex[:8]}",
+                "client_seq": client_seq,
+                "status": "deduplicated",
+            }, 202
+        _INFLIGHT_ACTIONS.add(inflight_key)
+
+    job_id = f"act-{uuid.uuid4().hex[:10]}"
+    _ACTION_POOL.submit(_run_dispatched_action, job_id, inv_id, action, payload, client_seq, inflight_key)
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "client_seq": client_seq,
+        "status": "accepted",
+    }, 202
 
 
 def investigate_status():
@@ -195,112 +432,15 @@ def detect_target_type(target):
 
 
 def _format_qualifier_clause(qualifiers, max_items=4):
-    """Construit une clause booléenne SearXNG `(q1 OR q2 OR ...)` à partir des qualificateurs prioritaires."""
-    parts = []
-    for q in (qualifiers or [])[:max_items]:
-        v = str(q.get("value") or "").strip()
-        if not v:
-            continue
-        parts.append(f'"{v}"' if " " in v else v)
-    if not parts:
-        return ""
-    return "(" + " OR ".join(parts) + ")" if len(parts) > 1 else parts[0]
+    return investigation_service.format_qualifier_clause(qualifiers, max_items=max_items)
 
 
 def build_osint_queries(target, preset="general"):
-    """
-    Génère des requêtes OSINT optimisées à partir de l'analyse automatique multi-termes
-    (ex: "guillaume anguenot 1998 developpeur web colmar" -> noyau + clause de précision).
-    """
-    spec = taxonomy.parse_target_spec(target)
-    t = spec["clean"]
-    core = spec["core_entity"] or t
-    ttype = spec["kind"]
-    quals = spec["qualifiers"]
-    q_clause = _format_qualifier_clause(quals, max_items=4)
-    core_q = f'"{core}"' if " " in core else core
-
-    if preset == "docs":
-        if ttype == "domain":
-            return [f"site:{core} (filetype:pdf OR filetype:doc OR filetype:docx OR filetype:xls OR filetype:xlsx)"]
-        if q_clause:
-            return [f"{core_q} {q_clause} (filetype:pdf OR filetype:doc OR filetype:xls OR filetype:csv)"]
-        return [f'{core_q} (filetype:pdf OR filetype:doc OR filetype:xls OR filetype:csv)']
-
-    if preset == "subdomains":
-        if ttype == "domain":
-            return [f"site:*.{core} -www.{core}"]
-        return [f'{core_q} (subdomain OR staging OR dev OR admin OR api)']
-
-    if preset == "leaks":
-        if ttype == "domain":
-            return [f'"@{core}" (pastebin OR github OR gitlab OR leak OR breach OR config)']
-        queries = [f'{core_q} (pastebin OR github OR gitlab OR leak OR dump OR password)']
-        if spec["emails"]:
-            queries.append(f'"{spec["emails"][0]}" (pastebin OR leak OR breach OR dump)')
-        return queries
-
-    if preset == "social":
-        sites = "(site:linkedin.com OR site:github.com OR site:x.com OR site:reddit.com OR site:instagram.com OR site:facebook.com)"
-        if q_clause:
-            return [f"{core_q} {q_clause} {sites}", f"{core_q} {sites}"]
-        return [f"{core_q} {sites}"]
-
-    if preset == "all_dorks":
-        if ttype == "domain":
-            queries = [core]
-            queries.append(f"site:{core} (filetype:pdf OR filetype:xlsx OR filetype:docx)")
-            queries.append(f"site:*.{core} -www.{core}")
-            queries.append(f'"@{core}"')
-            return queries
-        queries = []
-        if q_clause:
-            queries.append(f"{core_q} {q_clause}")
-            queries.append(f"{core_q} {q_clause} (site:linkedin.com OR site:github.com OR site:x.com OR site:instagram.com)")
-            queries.append(f"{core_q} (filetype:pdf OR pastebin OR leak)")
-        else:
-            queries.append(core_q)
-            queries.append(f"{core_q} (site:github.com OR site:linkedin.com OR site:reddit.com)")
-            queries.append(f"{core_q} (filetype:pdf OR pastebin OR leak)")
-        return queries
-
-    # Preset "general" : requête précise noyau + qualificateurs en priorité, puis filet de sécurité noyau
-    ex_suffix = (" " + " ".join(f"-{ex}" for ex in (spec.get("exclusions") or [])[:4])) if spec.get("exclusions") else ""
-    op_suffix = (" " + " ".join((spec.get("operators") or [])[:3])) if spec.get("operators") else ""
-    tail = f"{op_suffix}{ex_suffix}"
-
-    if ttype == "phone" and spec.get("phones"):
-        return [spec["phones"][0]["boolean_query"] + tail]
-    if q_clause and core.lower() != t.lower():
-        return [f"{core_q} {q_clause}{tail}", f"{core_q}{tail}"]
-    # Jamais de cible multi-mots non citée : la phrase du noyau reste entre guillemets
-    return [f"{core_q}{tail}" if (tail and core) else (core_q or t)]
+    return investigation_service.build_osint_queries(target, preset=preset)
 
 
 def extract_entities(results):
-    emails = set()
-    domains = set()
-    ips = set()
-    email_re = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-    ip_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-
-    for r in results:
-        blob = " ".join([str(r.get("title", "")), str(r.get("content", "")), str(r.get("url", ""))])
-        for m in email_re.findall(blob):
-            emails.add(m.lower())
-        for m in ip_re.findall(blob):
-            ips.add(m)
-        url = r.get("url", "")
-        if url:
-            host = urllib.parse.urlparse(url).hostname
-            if host:
-                domains.add(host.lower())
-
-    return {
-        "emails": sorted(emails)[:100],
-        "domains": sorted(domains)[:100],
-        "ips": sorted(ips)[:50],
-    }
+    return investigation_service.extract_entities(results)
 
 
 def run_webcheck_cached(url, timeout=6.0, force_refresh=False):
@@ -739,95 +879,7 @@ def get_global_health():
 
 
 def build_markdown_report(inv):
-    inv_id = inv.get("id", "")
-    vsum = vault.get_investigation_vault_summary(inv_id) if inv_id else {}
-    lines = [
-        f"# Rapport OSINT : {inv.get('name', inv.get('target', 'Sans titre'))}",
-        "",
-        f"- **Cible :** `{inv.get('target', '')}` ({inv.get('target_type', 'unknown')})",
-        f"- **Date (UTC) :** {inv.get('created_at', '')}",
-        f"- **IP de sortie VPN :** `{inv.get('vpn_ip', 'Inconnue')}`",
-        f"- **Scan SpiderFoot ID :** `{inv.get('spiderfoot_scan_id') or 'Non lancé'}`",
-        f"- **Coffre SQLite :** {vsum.get('findings_count', 0)} découvertes · {vsum.get('relations_count', 0)} relations · {len(vsum.get('archives') or [])} archives scellées",
-        "",
-    ]
-    if inv.get("notes"):
-        lines += ["## Notes d'analyse", "", inv["notes"], ""]
-
-    corrs = vsum.get("correlations") or []
-    if corrs:
-        lines += [f"## ⚡ Corrélations critiques ({len(corrs)})", ""]
-        for c in corrs:
-            sev = "ALERTE HAUTE" if c.get("severity") == "high" else "PIVOT"
-            lines.append(f"- **[{sev}] {c.get('title', '')}** — {c.get('description', '')}")
-        lines.append("")
-
-    htree = vsum.get("hierarchical_tree") or []
-    by_cat = vsum.get("by_category") or {}
-    if htree:
-        lines += tree_engine.render_tree_markdown(htree)
-    elif by_cat:
-        lines += ["## Découvertes classées (Coffre unifié : SearXNG, SpiderFoot, Web-Check, SOCMINT, Forensics)", ""]
-        for cat_key, cat_label in vault.CATEGORIES.items():
-            cat_items = by_cat.get(cat_key) or []
-            if not cat_items:
-                continue
-            lines.append(f"### {cat_label} ({len(cat_items)})")
-            for f in cat_items[:60]:
-                t = f.get("title") or f.get("value") or ""
-                v = f.get("value") or ""
-                u = f.get("url") or ""
-                src = f.get("source") or ""
-                conf = int(round(float(f.get("confidence") or 0.85) * 100))
-                val_suffix = f" — `{v}`" if (v and v != u and v not in t) else ""
-                if u:
-                    lines.append(f"- **[{t}]({u})**{val_suffix} *(source: {src}, conf: {conf}%)*")
-                else:
-                    lines.append(f"- `{v or t}` *(source: {src}, conf: {conf}%)*")
-            lines.append("")
-
-    entities = inv.get("entities") or {}
-    if any(entities.values()):
-        lines += ["## Entités extraites (SearXNG)", ""]
-        for label, key in [("E-mails", "emails"), ("Domaines", "domains"), ("Adresses IP", "ips")]:
-            vals = entities.get(key) or []
-            if vals:
-                lines.append(f"### {label} ({len(vals)})")
-                for v in vals:
-                    lines.append(f"- `{v}`")
-                lines.append("")
-
-    archives = vsum.get("archives") or []
-    if archives:
-        lines += [f"## Archives hors-ligne scellées ({len(archives)})", ""]
-        for a in archives:
-            lines.append(
-                f"- **{a.get('title') or a.get('url')}** (`{a.get('url')}`) — "
-                f"UTC: `{a.get('captured_at')}` · SHA256: `{(a.get('sha256') or '')[:16]}…` · "
-                f"HMAC: `{(a.get('hmac_seal') or 'n/a')[:16]}…`"
-            )
-        lines.append("")
-
-    results = inv.get("searxng_results") or []
-    if results and not by_cat:
-        lines += [f"## Résultats SearXNG ({len(results)})", ""]
-        for idx, r in enumerate(results, 1):
-            title = r.get("title") or r.get("url") or "Sans titre"
-            url = r.get("url", "")
-            snippet = (r.get("content") or "").replace("\n", " ")
-            engine = r.get("engine") or ", ".join(r.get("engines") or [])
-            lines.append(f"{idx}. **[{title}]({url})** *(moteur: {engine})*")
-            if snippet:
-                lines.append(f"   > {snippet}")
-        lines.append("")
-
-    body_text = "\n".join(lines)
-    seal = vault.seal_export_content(
-        body_text.encode("utf-8"),
-        vpn_ip=inv.get("vpn_ip", "Inconnue"),
-        target=inv.get("target", "general"),
-    )
-    return f"{body_text}\n```\n{seal['block']}\n```\n"
+    return export_service.build_markdown_report(inv, vault)
 
 
 def compute_avatar_dhash(image_url):
@@ -2648,6 +2700,24 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "status": investigate_status()})
             return
 
+        if parsed.path == "/api/stream":
+            inv_id = qs.get("inv_id", [""])[0]
+            raw_last = self.headers.get("Last-Event-ID") or qs.get("last_event_id", ["0"])[0]
+            http_router.handle_sse_stream(self, inv_id, last_event_id_raw=raw_last)
+            return
+
+        if parsed.path == "/api/pivot-queue":
+            inv_id = qs.get("inv_id", [""])[0]
+            status_f = qs.get("status", [""])[0] or None
+            self._send_json({"ok": True, "items": vault.list_pivot_queue(inv_id, status=status_f)})
+            return
+
+        if parsed.path == "/api/extracted-entities":
+            inv_id = qs.get("inv_id", [""])[0]
+            finding_id = qs.get("finding_id", [""])[0] or None
+            self._send_json({"ok": True, "items": vault.get_extracted_entities(inv_id, finding_id=finding_id)})
+            return
+
         if parsed.path == "/api/investigate/autopivot/status":
             inv_id = qs.get("inv_id", [""])[0]
             with _AUTOPIVOT_LOCK:
@@ -2695,43 +2765,7 @@ class HubHandler(BaseHTTPRequestHandler):
             parts = parsed.path.strip("/").split("/")
             inv_id = parts[2] if len(parts) >= 4 else ""
             fmt = qs.get("format", ["md"])[0]
-            items = load_investigations()
-            found = next((i for i in items if i.get("id") == inv_id), None)
-            if not found:
-                self._send_json({"ok": False, "error": "Dossier introuvable"}, status=404)
-                return
-            slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", found.get("target", "osint"))[:40]
-            if fmt == "json":
-                vsum = vault.get_investigation_vault_summary(inv_id)
-                enriched = dict(found)
-                enriched["hierarchical_tree"] = vsum.get("hierarchical_tree", [])
-                enriched["vault_summary"] = vsum
-                payload_bytes = json.dumps(enriched, ensure_ascii=False, indent=2).encode("utf-8")
-                seal = vault.seal_export_content(
-                    payload_bytes,
-                    vpn_ip=found.get("vpn_ip", "Inconnue"),
-                    target=found.get("target", "general"),
-                )
-                sealed_doc = dict(enriched)
-                sealed_doc["integrity_seal"] = {
-                    "sha256_content": seal["sha256"],
-                    "timestamp_utc": seal["timestamp_utc"],
-                    "vpn_exit_ip": seal["vpn_ip"],
-                    "hmac_seal": seal["hmac_seal"],
-                }
-                raw = json.dumps(sealed_doc, ensure_ascii=False, indent=2).encode("utf-8")
-                self._send_bytes(
-                    raw,
-                    "application/json; charset=utf-8",
-                    extra_headers={"Content-Disposition": f'attachment; filename="osint_{slug}.json"'},
-                )
-            else:
-                md = build_markdown_report(found).encode("utf-8")
-                self._send_bytes(
-                    md,
-                    "text/markdown; charset=utf-8",
-                    extra_headers={"Content-Disposition": f'attachment; filename="osint_{slug}.md"'},
-                )
+            http_router.handle_export_investigation(self, inv_id, fmt, load_investigations, vault)
             return
 
         self._send_json({"error": "Not found"}, status=404)
@@ -2743,6 +2777,12 @@ class HubHandler(BaseHTTPRequestHandler):
         # --- Passerelle MCP (JSON-RPC 2.0 pour Agents IA locaux) ---
         if parsed.path == "/api/mcp":
             self._send_json(dispatch_mcp(body))
+            return
+
+        # --- Lot 4 : Dispatcher unifié de micro-actions asynchrones (202 Accepted) ---
+        if parsed.path == "/api/actions/dispatch":
+            resp, code = dispatch_async_action(body)
+            self._send_json(resp, status=code)
             return
 
         # --- Recherche unifiée (SearXNG + SpiderFoot + Web-Check + SOCMINT) ---

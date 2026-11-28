@@ -19,7 +19,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 ## 2. Invariants critiques (NE JAMAIS CASSER)
 
 1. **Zéro dépendance `pip` dans `osint-hub` et `sentinel-dvpn/webui.py` & Front-end modulaire (≤ 500 lignes/fichier)** :
-   - Tous les modules de `containers/hub/` (`app.py`, `vault.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `deep_sources.py`, `darkweb.py`, `apikeys.py`, `mcp_server.py`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
+   - Tous les modules de `containers/hub/` (`app.py`, `http_router.py`, `investigation_service.py`, `export_service.py`, `vault.py`, `vault_schema.py`, `vault_crypto.py`, `vault_correlator.py`, `raw_extractor.py`, `pivot_playbooks.py`, `sse_bus.py`, `taxonomy.py`, `tree_engine.py`, `webcheck.py`, `deep_sources.py`, `darkweb.py`, `apikeys.py`, `mcp_server.py`) reposent **exclusivement sur la bibliothèque standard Python 3.11**.
    - Tout nouveau fichier `.py` ajouté dans `containers/hub/` **DOIT** être ajouté via une directive `COPY` explicite dans `containers/hub/Containerfile`.
    - L'interface graphique centrale est **strictement modulaire orientée composants** (`containers/hub/index.html` + `containers/hub/static/css/*.css` + `containers/hub/static/js/*.js`), **sans bundler**, live-mounted dans `compose.yml`, et **chaque fichier front-end doit rester ≤ 500 lignes** (vérifié automatiquement par `tests/test_modular_ui.py`).
 2. **Portabilité totale par copier-coller** :
@@ -52,7 +52,10 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `POST` | `/api/terms/confirm` | `{term, expansion?, kind?, label?, inv_id?}` | Confirmation opérateur d'un terme : **+1 preuve** dans `term_index` (`source=user_confirm`) — fiabilisation progressive. Retourne la ligne à jour. |
 | `GET` | `/api/parse-target` | `q`, `preset?` | Compilateur d'Entropie (`taxonomy.parse_target_spec`) → `{ok, parsed: {kind, is_raw_dump, core_entity, sf_target, qualifiers, resolvability, tiered_tokens, execution_plan, queries_preview}}`. |
 | `POST` | `/api/investigate` | `{target, name?, run_searxng?, run_spiderfoot?, auto_archive?, auto_forensics?, dork_preset?, categories?, sf_usecase?, autopivot_depth?: 2, inv_id?, append_tokens?}` | Parse la cible composée, lance SearXNG (dorks ciblés), classe & trie par pertinence probabiliste, stocke en SQLite/FTS5, lance SpiderFoot sur `sf_target`, Web-Check, SOCMINT, GitHub API, Auto-Archive Top 5 (uniquement `S_anchor >= 0.85`), Auto-Forensics Top 3 PDF et **Auto-Pivot récursif multi-niveaux** si `autopivot_depth > 0`. Retourne `{ok, investigation, searxng, spiderfoot, correlations, tree, autopivot, auto_archiving}`. **Mode incrémental (Spec 06 §6.1)** : si `inv_id` existe dans `investigations.json` et `append_tokens` est fourni, le dossier est **réutilisé** (pas de nouveau dossier), seules les requêtes delta inédites sont lancées (cache `external_call_cache` anti-doublon), les nouvelles entrées sont marquées `qual:delta_new`, la cible racine évolue (`vault.extend_investigation_root_target`) et `reclassify_investigation` met à jour `S_graph`/`S_corr` ; la réponse contient en plus `incremental: true` et `delta: {inv_id, append_tokens, new_findings, queries, reclassified}`. |
-| `GET` | `/api/investigate/status` | — | **Une seule recherche à la fois** : état exposé de la recherche en cours (`running`, `target`, `inv_id`, `started_at`, `finished_at`, `ok`, `error`) pour que l'UI la ré-affiche toujours (même après rechargement). `POST /api/investigate` répond **409 `{ok:false, busy:true, running:{...}}`** si une recherche est déjà en cours (verrou non bloquant `_INVESTIGATE_LOCK`, toujours libéré). |
+| `GET` | `/api/investigate/status` | — | **Une seule recherche à la fois** : état exposé de la recherche en cours (`running`, `target`, `inv_id`, `started_at`, `finished_at`, `ok`, `error`) pour que l'UI la ré-affiche toujours (même après rechargement, sans jamais forcer de changement d'onglet grâce à `NAV_STATE`). `POST /api/investigate` répond **409 `{ok:false, busy:true, running:{...}}`** si une recherche est déjà en cours (verrou non bloquant `_INVESTIGATE_LOCK`, toujours libéré). |
+| `GET` | `/api/stream` | `inv_id`, header `Last-Event-ID?` | **Lot 4 — Bus Server-Sent Events (SSE)** (`sse_bus.py`, `deque(maxlen=256)` par `inv_id`, `: ping` toutes les 15 s) : diffuse `action.ack`, `finding.upserted`, `triage.updated`, `pivot.progress`, `tree.invalidated` vers `07c-async-actions.js`. |
+| `POST` | `/api/actions/dispatch` | `{inv_id, action, payload, client_seq}` | **Lot 4 — Dispatcher unifié de micro-actions asynchrones (`202 Accepted`)** sur `ThreadPoolExecutor(max_workers=4)` indépendant de `_INVESTIGATE_LOCK` (jamais 409 busy) avec déduplication en vol (`_INFLIGHT_ACTIONS`). Actions : `pivot_entity`, `archive_url`, `enrich_deep`, `webcheck`, `socmint`, `forensics`, `triage_set`, `triage_reject_source`, `confirm_term`. |
+| `GET` | `/api/pivot-queue` / `/api/extracted-entities` | `inv_id`, `status?` / `finding_id?` | Lecture de la file persistante `pivot_queue` (Lot 3) et des entités extraites des textes bruts `extracted_entities` (Lot 2). |
 | `POST` | `/api/investigate/autopivot` | `{inv_id, max_depth?: 2, max_pivots?: 5, min_confidence?: 0.55}` | Auto-pivot récursif multi-niveaux (1..5) classé du plus probable au moins probable, dédupliqué via `autopivot_history` et croisant SearXNG + SOCMINT + Web-Check + BFS entre chaque niveau. |
 | `POST` | `/api/investigate/autopivot/stop` | `{inv_id}` | Demande l'arrêt gracieux d'un auto-pivot récursif en cours. |
 | `GET` | `/api/investigate/autopivot/status` | `inv_id` | État détaillé (`current_level`, `max_depth`, `current_entity`, `pivots`, `findings_added`, `correlations_count`, `log`). |
@@ -118,6 +121,27 @@ findings(
   specificity_score    REAL DEFAULT 0.40,
   art_domain           TEXT DEFAULT 'art:general',
   temporal_era         TEXT DEFAULT 'era:date_inconnue',
+  triage_state         TEXT DEFAULT 'untriaged', -- untriaged | validated | rejected (Lot 4)
+
+-- Lot 2 : entités structurées et mots-clés extraits des textes bruts (raw_extractor.py)
+extracted_entities(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, inv_id TEXT NOT NULL, finding_id TEXT NOT NULL,
+  entity_type TEXT NOT NULL, value_raw TEXT NOT NULL, value_norm TEXT NOT NULL,
+  tier TEXT DEFAULT 'tier:characteristic', context_score REAL DEFAULT 0.50,
+  snippet_ctx TEXT DEFAULT '', promoted_to_pivot INTEGER DEFAULT 0, created_at TEXT NOT NULL,
+  UNIQUE(inv_id, finding_id, entity_type, value_norm)
+);
+
+-- Lot 3 : file persistante de pivots multi-connecteurs (pivot_playbooks.py)
+pivot_queue(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, inv_id TEXT NOT NULL,
+  entity_type TEXT NOT NULL, entity_raw TEXT NOT NULL, entity_norm TEXT NOT NULL,
+  source_finding_id TEXT DEFAULT '', priority_score REAL DEFAULT 0.50,
+  depth INTEGER DEFAULT 1, status TEXT DEFAULT 'pending',
+  connectors_run TEXT DEFAULT '[]', findings_produced INTEGER DEFAULT 0,
+  error_msg TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  UNIQUE(inv_id, entity_type, entity_norm)
+);
   vitality_state       TEXT DEFAULT 'vitality:date_inconnue',
   characteristics      TEXT DEFAULT '[]',
   primary_profile_path TEXT DEFAULT '',

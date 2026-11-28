@@ -72,6 +72,28 @@ class TestModularUI(unittest.TestCase):
         _FakeHandler("/static/js/does-not-exist.js").do_GET()
         self.assertEqual(sent.get("status"), 404)
 
+    def test_nav_state_guardrail_prevents_forced_tab_jump(self):
+        core_js = (HUB_DIR / "static" / "js" / "01-core.js").read_text(encoding="utf-8")
+        init_js = (HUB_DIR / "static" / "js" / "11-events-init.js").read_text(encoding="utf-8")
+        runner_js = (HUB_DIR / "static" / "js" / "07b-search-runner.js").read_text(encoding="utf-8")
+
+        self.assertIn("NAV_STATE", core_js)
+        self.assertIn("osint_hub_nav_v1", core_js)
+        self.assertIn("userLockedTab", core_js)
+        self.assertIn("__OSINT_TIMERS__", core_js)
+        self.assertIn("restoreNavStateSync", init_js)
+        # restoreNavStateSync must run before refreshHealth / reattachInvestigation
+        self.assertLess(init_js.index("restoreNavStateSync"), init_js.index("refreshHealth"))
+        self.assertLess(init_js.index("restoreNavStateSync"), init_js.index("reattachInvestigation"))
+
+        # Aucun switchTab forcé dans les callbacks de statut asynchrones
+        m_poll = re.search(r"function pollInvestigateUntilDone\b[\s\S]*?^\}", runner_js, re.M)
+        self.assertIsNotNone(m_poll)
+        self.assertNotIn("switchTab(", m_poll.group(0))
+        m_reattach = re.search(r"async function reattachInvestigation\b[\s\S]*?^\}", runner_js, re.M)
+        self.assertIsNotNone(m_reattach)
+        self.assertNotIn("switchTab(", m_reattach.group(0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,7 +85,7 @@ let _liveScanTimer = null;
 let _liveScanStartMs = null;
 
 function stopLiveScanMonitor() {
-  clearInterval(_liveScanTimer);
+  clearRegisteredTimer('liveScan');
   _liveScanTimer = null;
 }
 
@@ -93,9 +93,9 @@ function startLiveScanMonitor(scanId, target) {
   stopLiveScanMonitor();
   _liveScanStartMs = Date.now();
   const stopBtn = document.getElementById('btn-stop-live-scan');
-  stopBtn.disabled = false;
+  if (stopBtn) stopBtn.disabled = false;
   pollLiveScan(scanId);
-  _liveScanTimer = setInterval(() => pollLiveScan(scanId), 2500);
+  _liveScanTimer = registerTimer('liveScan', () => pollLiveScan(scanId), 2500);
 }
 
 async function pollLiveScan(scanId) {

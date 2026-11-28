@@ -30,8 +30,17 @@ osint/
 ├── containers/                                # Sources des 6 images construites localement
 │   ├── hub/                                   # [SERVICE #5] OSINT Command Center (:8090) — Python 3.11 stdlib pur
 │   │   ├── Containerfile                      # Image python:3.11-alpine (zéro dépendance pip, mem_limit: 128m)
-│   │   ├── app.py                             # Serveur HTTP ThreadingHTTPServer, orchestrateur OSINT, API REST & exports
-│   │   ├── vault.py                           # Coffre SQLite WAL + FTS5, migrations idempotentes, graphe, archives & HMAC
+│   │   ├── app.py                             # Serveur HTTP ThreadingHTTPServer, dispatcher async (/api/actions/dispatch), orchestrateur OSINT & API REST
+│   │   ├── http_router.py                     # Routage HTTP/REST modulaire, flux SSE (/api/stream) & livraison /static/
+│   │   ├── investigation_service.py           # Construction des requêtes OSINT multi-termes & extraction d'entités d'investigation
+│   │   ├── export_service.py                  # Génération des exports scellés HMAC-SHA256 (Markdown & JSON hiérarchique)
+│   │   ├── vault.py                           # Façade CRUD du Coffre SQLite WAL + FTS5, triage serveur & file pivot_queue
+│   │   ├── vault_schema.py                    # Schéma SQLite complet & migrations idempotentes (findings, extracted_entities, pivot_queue, term_index)
+│   │   ├── vault_crypto.py                    # Scellement cryptographique SHA-256 / HMAC-SHA256
+│   │   ├── vault_correlator.py                # Corrélations graphe (dHash, SSH/PGP/UID) & détection d'alertes critiques
+│   │   ├── raw_extractor.py                   # Extraction profonde sur textes bruts (HTML clean, Luhn SIREN/SIRET, mod97 IBAN, RNA, PGP/SSH, GPS, RAKE, S_ctx)
+│   │   ├── pivot_playbooks.py                 # Playbooks multi-connecteurs déterministes par type d'entité (email, username, domain, siren, phone, person)
+│   │   ├── sse_bus.py                         # Bus événementiel Server-Sent Events borné en mémoire (deque maxlen=256 par inv_id, Last-Event-ID, ping 15 s)
 │   │   ├── taxonomy.py                        # Taxonomie multi-axes (type:*, domain:*, qual:*, src:*), parsing multi-termes & S_anchor
 │   │   ├── tree_engine.py                     # Scoring graphe BFS (S_graph), DSU Union-Find P1, arbre récursif H_norm, Radix & cache LRU
 │   │   ├── webcheck.py                        # Audit passif TLS/X.509 SAN, HTTP headers, technologies, analytics IDs, rel="me", external_uid
@@ -42,7 +51,7 @@ osint/
 │   │   ├── index.html                         # Coque HTML modulaire (≤ 500 lignes) : Topbar, Rail gauche, Investigation 3 blocs, Coffre & Archives, Rail droit
 │   │   └── static/                            # Interface orientée composants (zéro bundler, live-mounted, ≤ 500 lignes par fichier)
 │   │       ├── css/                           # 01-base.css, 02-layout.css, 03-investigation.css, 04-vault-graph.css
-│   │       └── js/                            # 00-templates.js, 01-core.js, 02-health-sentinel.js, 03-dossiers-tools.js, 03b-quick-tools.js, 04-vault-tree.js, 05-vault-page.js, 06-graph-timeline.js, 07-search-bar.js, 07b-search-runner.js, 08-personal-tree.js, 09-native-tree.js, 10-native-feed.js, 11-events-init.js
+│   │       └── js/                            # 00-templates.js, 01-core.js (NAV_STATE), 02-health-sentinel.js, 03-dossiers-tools.js, 03b-quick-tools.js, 04-vault-tree.js, 05-vault-page.js, 06-graph-timeline.js, 07-search-bar.js, 07b-search-runner.js, 07c-async-actions.js (SSE & actions async), 08-personal-tree.js, 09-native-tree.js, 10-native-feed.js, 11-events-init.js
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
 │   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
@@ -66,7 +75,7 @@ osint/
 │   └── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
 │       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
-├── tests/                                     # 10 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
+├── tests/                                     # 13 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
 │   ├── test_taxonomy.py
 │   ├── test_tree_engine.py
 │   ├── test_vault_integrity.py
@@ -75,8 +84,11 @@ osint/
 │   ├── test_entropy_and_axes.py               # Tests Spec 06 (Compilateur d'Entropie, Profils Probabilistes, Pivot 6 axes & Portrait)
 │   ├── test_flux_chips_and_delta.py           # Spec 06 UX : display_chips, mode incrémental inv_id/append_tokens, anti-faux-positifs nominatifs
 │   ├── test_investigate_single_flight.py      # Verrou non bloquant 1 recherche max à la fois (409 busy)
-│   ├── test_modular_ui.py                     # Contrat front-end modulaire (≤ 500 lignes/fichier, intégrité /static/ & anti-traversée)
-│   └── test_term_index_loop.py                # Spec 06 boucle de termes : « 68 000 » -> 68000 -> Colmar/Haut-Rhin, term_index, expansion des requêtes
+│   ├── test_modular_ui.py                     # Contrat front-end modulaire (≤ 500 lignes/fichier, NAV_STATE anti-saut d'onglet, intégrité /static/)
+│   ├── test_term_index_loop.py                # Spec 06 boucle de termes : « 68 000 » -> 68000 -> Colmar/Haut-Rhin, term_index, expansion des requêtes
+│   ├── test_raw_extractor.py                  # Lot 2 : nettoyage HTML, validation Luhn/mod97, entités composées & score contextuel S_ctx
+│   ├── test_pivot_playbooks.py                # Lot 3 : matrice des playbooks multi-connecteurs & déduplication pivot_queue
+│   └── test_async_actions_sse.py              # Lot 4 : POST /api/actions/dispatch (jamais 409), triage serveur & bus SSE borné (maxlen=256)
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations

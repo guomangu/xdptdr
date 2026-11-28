@@ -28,6 +28,9 @@ from pathlib import Path
 
 import taxonomy
 import tree_engine
+import vault_correlator
+import vault_crypto
+import vault_schema
 import webcheck
 
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
@@ -132,66 +135,32 @@ def _connect():
 
 
 # ==============================================================================
-# Scellement Cryptographique HMAC-SHA256
+# Scellement Cryptographique HMAC-SHA256 (délégué à vault_crypto.py)
 # ==============================================================================
 def get_or_create_secret_key():
     """Génère ou lit la clé secrète HMAC 32 octets dans hub-data/vault_secret.key (0600)."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if SECRET_KEY_PATH.exists():
-        raw = SECRET_KEY_PATH.read_text(encoding="utf-8").strip()
-        if len(raw) >= 32:
-            return raw.encode("utf-8")
-    new_hex = os.urandom(32).hex()
-    SECRET_KEY_PATH.write_text(new_hex + "\n", encoding="utf-8")
-    try:
-        os.chmod(SECRET_KEY_PATH, 0o600)
-    except OSError:
-        pass
-    return new_hex.encode("utf-8")
+    return vault_crypto.get_or_create_secret_key(DATA_DIR, SECRET_KEY_PATH)
 
 
 def compute_hmac_seal(sha256_content, utc_timestamp, vpn_ip, target):
     """Calcule le scellement HMAC-SHA256 sur (sha256_contenu + utc_timestamp + vpn_ip + target)."""
-    key = get_or_create_secret_key()
-    msg = f"{sha256_content}|{utc_timestamp}|{vpn_ip}|{target}".encode("utf-8")
-    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+    return vault_crypto.compute_hmac_seal(sha256_content, utc_timestamp, vpn_ip, target, get_or_create_secret_key())
 
 
 def format_integrity_block(sha256_content, utc_timestamp, vpn_ip, hmac_seal):
-    return (
-        "=== PREUVE D'INTÉGRITÉ OSINT HUB ===\n"
-        f"SHA256-CONTENT : {sha256_content}\n"
-        f"TIMESTAMP-UTC  : {utc_timestamp}\n"
-        f"VPN-EXIT-IP    : {vpn_ip}\n"
-        f"HMAC-SEAL      : {hmac_seal}\n"
-        "===================================="
-    )
+    return vault_crypto.format_integrity_block(sha256_content, utc_timestamp, vpn_ip, hmac_seal)
 
 
 def seal_export_content(raw_bytes, vpn_ip="Inconnue", target="general"):
     """Calcule l'empreinte SHA-256 et le scellement HMAC-SHA256 pour un export (.md ou .json)."""
-    sha_hex = hashlib.sha256(raw_bytes).hexdigest()
-    ts = _utc_now_iso()
-    seal = compute_hmac_seal(sha_hex, ts, vpn_ip, target)
-    return {
-        "sha256": sha_hex,
-        "timestamp_utc": ts,
-        "vpn_ip": vpn_ip,
-        "hmac_seal": seal,
-        "block": format_integrity_block(sha_hex, ts, vpn_ip, seal),
-    }
+    return vault_crypto.seal_export_content(raw_bytes, vpn_ip, target, get_or_create_secret_key(), ts=_utc_now_iso())
 
 
 # ==============================================================================
-# Initialisation & Migrations Idempotentes SQLite
+# Initialisation & Migrations Idempotentes SQLite (déléguées à vault_schema.py)
 # ==============================================================================
 def _ensure_column(conn, table_name, column_name, column_def):
-    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
-    if column_name not in cols:
-        try:
-            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def}")
-        except sqlite3.OperationalError:
-            pass
+    vault_schema.ensure_column(conn, table_name, column_name, column_def)
 
 
 def init_db():
@@ -199,161 +168,7 @@ def init_db():
     with _DB_LOCK:
         conn = _connect()
         try:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS findings (
-                    id TEXT PRIMARY KEY,
-                    inv_id TEXT,
-                    target TEXT,
-                    source TEXT,
-                    category TEXT,
-                    tags TEXT,
-                    title TEXT,
-                    value TEXT,
-                    url TEXT,
-                    snippet TEXT,
-                    engine TEXT,
-                    created_at TEXT,
-                    archive_id TEXT,
-                    dedup_key TEXT UNIQUE,
-                    confidence REAL DEFAULT 0.85,
-                    observed_at TEXT,
-                    family TEXT DEFAULT 'family:ecosystem',
-                    cluster_id TEXT DEFAULT '',
-                    data_type TEXT DEFAULT 'type:web_page',
-                    data_domain TEXT DEFAULT 'domain:web_presence',
-                    anchor_score REAL DEFAULT 0.50,
-                    avatar_dhash TEXT DEFAULT '',
-                    created_at_ext TEXT DEFAULT '',
-                    updated_at_ext TEXT DEFAULT '',
-                    closed_at_ext TEXT DEFAULT '',
-                    external_uid TEXT DEFAULT '',
-                    specificity_tier TEXT DEFAULT 'tier:common',
-                    specificity_score REAL DEFAULT 0.40,
-                    art_domain TEXT DEFAULT 'art:general',
-                    temporal_era TEXT DEFAULT 'era:date_inconnue',
-                    vitality_state TEXT DEFAULT 'vitality:date_inconnue',
-                    characteristics TEXT DEFAULT '[]',
-                    primary_profile_path TEXT DEFAULT '',
-                    profile_hypotheses TEXT DEFAULT '[]'
-                );
-                CREATE INDEX IF NOT EXISTS idx_findings_cat ON findings(category);
-                CREATE INDEX IF NOT EXISTS idx_findings_inv ON findings(inv_id);
-                CREATE INDEX IF NOT EXISTS idx_findings_target ON findings(target);
-
-                CREATE TABLE IF NOT EXISTS archives (
-                    id TEXT PRIMARY KEY,
-                    inv_id TEXT,
-                    target TEXT,
-                    url TEXT,
-                    title TEXT,
-                    sha256 TEXT,
-                    vpn_ip TEXT,
-                    captured_at TEXT,
-                    html_path TEXT,
-                    text_path TEXT,
-                    text_excerpt TEXT,
-                    size_bytes INTEGER,
-                    archivebox_sent INTEGER DEFAULT 0,
-                    hmac_seal TEXT DEFAULT '',
-                    screenshot_path TEXT DEFAULT ''
-                );
-                CREATE INDEX IF NOT EXISTS idx_archives_url ON archives(url);
-                CREATE INDEX IF NOT EXISTS idx_archives_target ON archives(target);
-
-                CREATE TABLE IF NOT EXISTS relations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    inv_id TEXT NOT NULL,
-                    src_finding_id TEXT NOT NULL,
-                    relation_type TEXT NOT NULL,
-                    dst_finding_id TEXT NOT NULL,
-                    confidence REAL DEFAULT 0.85,
-                    evidence TEXT DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    UNIQUE(inv_id, src_finding_id, relation_type, dst_finding_id)
-                );
-                CREATE INDEX IF NOT EXISTS idx_relations_inv ON relations(inv_id);
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS vault_fts USING fts5(
-                    ref_type,
-                    ref_id,
-                    target,
-                    category,
-                    title,
-                    content
-                );
-
-                CREATE TABLE IF NOT EXISTS autopivot_history (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    inv_id TEXT NOT NULL,
-                    entity_norm TEXT NOT NULL,
-                    entity_raw TEXT NOT NULL,
-                    entity_type TEXT NOT NULL,
-                    depth INTEGER DEFAULT 1,
-                    score REAL DEFAULT 0.0,
-                    findings_added INTEGER DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    UNIQUE(inv_id, entity_norm)
-                );
-                CREATE INDEX IF NOT EXISTS idx_autopivot_inv ON autopivot_history(inv_id);
-
-                CREATE TABLE IF NOT EXISTS external_call_cache (
-                    call_key TEXT PRIMARY KEY,
-                    engine TEXT NOT NULL,
-                    query_norm TEXT NOT NULL,
-                    response_json TEXT NOT NULL,
-                    result_count INTEGER DEFAULT 0,
-                    created_at TEXT NOT NULL,
-                    hit_count INTEGER DEFAULT 0,
-                    last_hit_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_call_cache_engine ON external_call_cache(engine, created_at DESC);
-
-                -- Spec 06 : index des termes auto-enrichi (boucle CP <-> ville <-> département, etc.)
-                CREATE TABLE IF NOT EXISTS term_index (
-                    term_norm TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL DEFAULT '',
-                    label TEXT NOT NULL DEFAULT '',
-                    expansions TEXT NOT NULL DEFAULT '[]',
-                    evidence INTEGER NOT NULL DEFAULT 1,
-                    sources TEXT NOT NULL DEFAULT '',
-                    inv_id TEXT NOT NULL DEFAULT '',
-                    first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_term_index_kind ON term_index(kind, evidence DESC, last_seen DESC);
-            """)
-            # Migrations idempotentes pour bases existantes
-            _ensure_column(conn, "findings", "confidence", "REAL DEFAULT 0.85")
-            _ensure_column(conn, "findings", "observed_at", "TEXT")
-            _ensure_column(conn, "findings", "family", "TEXT DEFAULT 'family:ecosystem'")
-            _ensure_column(conn, "findings", "cluster_id", "TEXT DEFAULT ''")
-            _ensure_column(conn, "findings", "data_type", "TEXT DEFAULT 'type:web_page'")
-            _ensure_column(conn, "findings", "data_domain", "TEXT DEFAULT 'domain:web_presence'")
-            _ensure_column(conn, "findings", "anchor_score", "REAL DEFAULT 0.50")
-            _ensure_column(conn, "findings", "avatar_dhash", "TEXT DEFAULT ''")
-            _ensure_column(conn, "findings", "created_at_ext", "TEXT DEFAULT ''")
-            _ensure_column(conn, "findings", "updated_at_ext", "TEXT DEFAULT ''")
-            _ensure_column(conn, "findings", "closed_at_ext", "TEXT DEFAULT ''")
-            _ensure_column(conn, "findings", "external_uid", "TEXT DEFAULT ''")
-            _ensure_column(conn, "findings", "specificity_tier", "TEXT DEFAULT 'tier:common'")
-            _ensure_column(conn, "findings", "specificity_score", "REAL DEFAULT 0.40")
-            _ensure_column(conn, "findings", "art_domain", "TEXT DEFAULT 'art:general'")
-            _ensure_column(conn, "findings", "temporal_era", "TEXT DEFAULT 'era:date_inconnue'")
-            _ensure_column(conn, "findings", "vitality_state", "TEXT DEFAULT 'vitality:date_inconnue'")
-            _ensure_column(conn, "findings", "characteristics", "TEXT DEFAULT '[]'")
-            _ensure_column(conn, "findings", "primary_profile_path", "TEXT DEFAULT ''")
-            _ensure_column(conn, "findings", "profile_hypotheses", "TEXT DEFAULT '[]'")
-            _ensure_column(conn, "findings", "validated_count", "INTEGER DEFAULT 0")
-            _ensure_column(conn, "archives", "hmac_seal", "TEXT DEFAULT ''")
-            _ensure_column(conn, "archives", "screenshot_path", "TEXT DEFAULT ''")
-
-            # Index secondaires multi-axes (créés après les migrations de colonnes)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_family ON findings(inv_id, family, confidence DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_cluster ON findings(inv_id, cluster_id)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_art ON findings(inv_id, art_domain, confidence DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_tier ON findings(inv_id, specificity_tier, confidence DESC)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_inv_profile ON findings(inv_id, primary_profile_path, confidence DESC)")
-            conn.commit()
+            vault_schema.apply_schema_and_migrations(conn)
         finally:
             conn.close()
 
@@ -364,14 +179,7 @@ def slugify(text):
 
 
 def _detect_value_kind(val):
-    v = (val or "").strip()
-    if re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", v):
-        return "email"
-    if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", v):
-        return "ip"
-    if re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", v) and " " not in v:
-        return "domain"
-    return "entity"
+    return vault_correlator.detect_value_kind(val)
 
 
 def classify_finding(title="", value="", url="", snippet="", sf_type="", source="searxng", target=""):
@@ -421,126 +229,19 @@ def _ensure_root_finding(conn, inv_id, target, now):
 
 
 def _infer_relation_type(target, category, value, custom_rel=""):
-    if custom_rel:
-        return custom_rel
-    t_kind = _detect_value_kind(target)
-    v_kind = _detect_value_kind(value)
-    if category == "infra":
-        if v_kind == "ip" and t_kind in ("domain", "ip"):
-            return "RESOLVES_TO"
-        if t_kind == "domain":
-            return "HAS_SUBDOMAIN"
-        return "LINKED_INFRA"
-    if category == "identity":
-        return "HAS_PROFILE"
-    if category == "leak":
-        return "EXPOSED_IN_LEAK"
-    if category == "document":
-        return "MENTIONED_IN_DOC"
-    if category == "contact":
-        return "HAS_CONTACT"
-    return "RELATED_SOURCE"
+    return vault_correlator.infer_relation_type(target, category, value, custom_rel=custom_rel)
 
 
 def hamming_distance_hex(h1, h2):
-    """Distance de Hamming entre deux empreintes dHash hexadécimales 64-bit."""
-    try:
-        v1 = int(str(h1).strip(), 16)
-        v2 = int(str(h2).strip(), 16)
-    except (ValueError, TypeError):
-        return 64
-    return (v1 ^ v2).bit_count()
+    return vault_correlator.hamming_distance_hex(h1, h2)
 
 
 def _correlate_avatar_dhash_in_conn(conn, inv_id, fid, dhash_hex, now):
-    """Crée automatiquement des arêtes SHARES_AVATAR lorsque d_H(h1, h2) <= 6 (similarité > 90%)."""
-    dh = str(dhash_hex or "").strip().lower()
-    if len(dh) != 16:
-        return 0
-    rows = conn.execute(
-        "SELECT id, inv_id, avatar_dhash FROM findings WHERE id != ? AND avatar_dhash != '' AND avatar_dhash IS NOT NULL",
-        (fid,),
-    ).fetchall()
-    linked = 0
-    rel_inv = inv_id or "global"
-    for r in rows:
-        dist = hamming_distance_hex(dh, r["avatar_dhash"])
-        if dist <= 6:
-            conf = round(1.0 - dist / 64.0, 3)
-            ev = f"dHash Hamming={dist} ({dh} ~ {r['avatar_dhash']})"
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO relations
-                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
-                VALUES (?, ?, 'SHARES_AVATAR', ?, ?, ?, ?)
-                """,
-                (rel_inv, fid, r["id"], conf, ev, now),
-            )
-            linked += 1
-    return linked
+    return vault_correlator.correlate_avatar_dhash_in_conn(conn, inv_id, fid, dhash_hex, now)
 
 
 def _correlate_crypto_and_uid_in_conn(conn, inv_id, fid, data_type, value, external_uid, now):
-    """
-    V2 — Corrèle automatiquement les pivots à certitude quasi absolue :
-      - `SHARES_SSH_KEY` (w = 0.99) : même empreinte de clé SSH publique (`type:ssh_key`)
-      - `SHARES_PGP_KEY` (w = 0.98) : même empreinte PGP (`type:pgp_key`)
-      - `SAME_PLATFORM_UID` (w = 0.98) : même identifiant numérique immuable (`external_uid`)
-    """
-    linked = 0
-    rel_inv = inv_id or "global"
-    val_clean = str(value or "").strip().lower()
-    uid_clean = str(external_uid or "").strip().lower()
-
-    if data_type == "type:ssh_key" and len(val_clean) >= 16:
-        rows = conn.execute(
-            "SELECT id FROM findings WHERE id != ? AND data_type = 'type:ssh_key' AND LOWER(value) = ?",
-            (fid, val_clean),
-        ).fetchall()
-        for r in rows:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO relations
-                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
-                VALUES (?, ?, 'SHARES_SSH_KEY', ?, 0.99, ?, ?)
-                """,
-                (rel_inv, fid, r["id"], f"Clé SSH identique : {val_clean[:48]}", now),
-            )
-            linked += 1
-
-    if data_type == "type:pgp_key" and len(val_clean) >= 16:
-        rows = conn.execute(
-            "SELECT id FROM findings WHERE id != ? AND data_type = 'type:pgp_key' AND LOWER(value) = ?",
-            (fid, val_clean),
-        ).fetchall()
-        for r in rows:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO relations
-                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
-                VALUES (?, ?, 'SHARES_PGP_KEY', ?, 0.98, ?, ?)
-                """,
-                (rel_inv, fid, r["id"], f"Empreinte PGP identique : {val_clean[:48]}", now),
-            )
-            linked += 1
-
-    if uid_clean:
-        rows = conn.execute(
-            "SELECT id FROM findings WHERE id != ? AND LOWER(external_uid) = ?",
-            (fid, uid_clean),
-        ).fetchall()
-        for r in rows:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO relations
-                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
-                VALUES (?, ?, 'SAME_PLATFORM_UID', ?, 0.98, ?, ?)
-                """,
-                (rel_inv, fid, r["id"], f"Identifiant immuable : {uid_clean[:64]}", now),
-            )
-            linked += 1
-
-    return linked
+    return vault_correlator.correlate_crypto_and_uid_in_conn(conn, inv_id, fid, data_type, value, external_uid, now)
 
 
 def link_avatar_dhash(finding_id, dhash_hex):
@@ -1038,99 +739,15 @@ def merge_findings(keep_id, merge_id):
 
 
 # ==============================================================================
-# Détection des Corrélations Critiques
+# Détection des Corrélations Critiques (déléguée à vault_correlator.py)
 # ==============================================================================
 def get_critical_correlations(inv_id=""):
     """Détecte les alertes hautes (valeur exposée dans leak + identity/infra) et pivots cross-domaines."""
     init_db()
-    alerts = []
     with _DB_LOCK:
         conn = _connect()
         try:
-            if inv_id:
-                rows = conn.execute(
-                    "SELECT id, inv_id, target, source, category, tags, title, value, url, engine FROM findings WHERE inv_id = ? OR category = 'leak'",
-                    (inv_id,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT id, inv_id, target, source, category, tags, title, value, url, engine FROM findings"
-                ).fetchall()
-
-            # Index par valeur normalisée (e-mail, IP, domaine, pseudo, analytics ID)
-            by_indicator = {}
-            email_re = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
-            analytics_re = re.compile(r"\b(?:UA-\d{4,10}-\d{1,4}|G-[A-Z0-9]{6,12}|GTM-[A-Z0-9]{5,10})\b")
-            ip_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-
-            for r in rows:
-                d = dict(r)
-                if d.get("source") == "target_root":
-                    continue
-                blob = f"{d.get('value', '')} {d.get('title', '')}"
-                indicators = set()
-
-                for em in email_re.findall(blob):
-                    indicators.add(("email", em.lower()))
-                for aid in analytics_re.findall(blob):
-                    indicators.add(("analytics", aid))
-                for ip in ip_re.findall(blob):
-                    indicators.add(("ip", ip))
-
-                val_clean = (d.get("value") or "").strip().lower()
-                if val_clean and not val_clean.startswith(("http://", "https://")) and len(val_clean) <= 120:
-                    if _detect_value_kind(val_clean) == "domain":
-                        indicators.add(("domain", val_clean))
-                    elif d.get("category") in ("identity", "leak") and " " not in val_clean and len(val_clean) >= 3:
-                        indicators.add(("username", val_clean))
-
-                for kind, ind in indicators:
-                    slot = by_indicator.setdefault((kind, ind), {"cats": set(), "targets": set(), "fids": [], "invs": set()})
-                    slot["cats"].add(d["category"])
-                    if d.get("target"):
-                        slot["targets"].add(d["target"].lower())
-                    if d.get("inv_id"):
-                        slot["invs"].add(d["inv_id"])
-                    if len(slot["fids"]) < 10:
-                        slot["fids"].append(d["id"])
-
-            for (kind, ind), info in by_indicator.items():
-                if inv_id and inv_id not in info["invs"]:
-                    continue
-                cats = info["cats"]
-                targets = sorted(info["targets"])
-
-                # Alerte Haute : même valeur dans leak ET dans identity/infra/contact
-                if "leak" in cats and (cats & {"identity", "infra", "contact"}):
-                    alerts.append({
-                        "severity": "high",
-                        "type": "leak_exposure",
-                        "kind": kind,
-                        "indicator": ind,
-                        "title": f"Exposition critique : {ind}",
-                        "description": f"L'entité ({kind}) apparaît à la fois dans des fuites/sécurité (leak) et dans {', '.join(sorted(cats - {'leak'}))}.",
-                        "categories": sorted(cats),
-                        "targets": targets,
-                        "finding_ids": info["fids"],
-                    })
-
-                # Alerte Pivot : même analytics ID, SAN/domaine ou e-mail reliant 2 cibles/domaines distincts
-                if len(targets) >= 2 and kind in ("analytics", "email", "domain", "ip"):
-                    alerts.append({
-                        "severity": "pivot",
-                        "type": "cross_target_pivot",
-                        "kind": kind,
-                        "indicator": ind,
-                        "title": f"Pivot multi-cibles ({kind}) : {ind}",
-                        "description": f"Relie {len(targets)} cibles distinctes : {', '.join(targets[:5])}.",
-                        "categories": sorted(cats),
-                        "targets": targets,
-                        "finding_ids": info["fids"],
-                    })
-
-            # Trier : alertes hautes d'abord
-            alerts.sort(key=lambda a: (0 if a["severity"] == "high" else 1, a["indicator"]))
-            return alerts[:40]
+            return vault_correlator.get_critical_correlations_in_conn(conn, inv_id=inv_id)
         finally:
             conn.close()
 
@@ -2592,4 +2209,363 @@ def get_archive_content(arch_id, mode="text"):
         "meta": info,
         "content": fp.read_bytes(),
         "content_type": "text/html; charset=utf-8" if mode == "html" else "text/plain; charset=utf-8",
+    }
+
+
+# ==============================================================================
+# Lot 2, 3 & 4 : Entités extraites, File de Pivots (pivot_queue) & Triage serveur
+# ==============================================================================
+def save_extracted_entities(inv_id, finding_id, entities, promote_to_queue=True):
+    """Persiste les entités extraites (Niveau 1), alimente term_index et promeut en pivot_queue (Niveau 2)."""
+    init_db()
+    if not inv_id or not finding_id or not entities:
+        return {"saved": 0, "promoted": 0}
+    now = _utc_now_iso()
+    saved = 0
+    promoted = 0
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            for ent in entities:
+                etype = str(ent.get("entity_type") or "type:keyword").strip()
+                raw = str(ent.get("value_raw") or "").strip()
+                norm = str(ent.get("value_norm") or raw.lower()).strip().lower()
+                if not raw or not norm:
+                    continue
+                tier = str(ent.get("tier") or "tier:characteristic")
+                ctx_score = float(ent.get("context_score", 0.50) or 0.50)
+                snippet = str(ent.get("snippet_ctx") or "")[:240]
+                is_prom = 1 if ent.get("promoted_to_pivot") else 0
+                conn.execute(
+                    """
+                    INSERT INTO extracted_entities
+                    (inv_id, finding_id, entity_type, value_raw, value_norm, tier, context_score, snippet_ctx, promoted_to_pivot, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(inv_id, finding_id, entity_type, value_norm) DO UPDATE SET
+                        context_score = MAX(extracted_entities.context_score, excluded.context_score),
+                        promoted_to_pivot = MAX(extracted_entities.promoted_to_pivot, excluded.promoted_to_pivot),
+                        snippet_ctx = CASE WHEN length(excluded.snippet_ctx) > length(extracted_entities.snippet_ctx)
+                                           THEN excluded.snippet_ctx ELSE extracted_entities.snippet_ctx END
+                    """,
+                    (inv_id, finding_id, etype, raw, norm, tier, ctx_score, snippet, is_prom, now),
+                )
+                saved += 1
+                if promote_to_queue and is_prom:
+                    prio = min(1.0, (0.95 if tier == "tier:unique" else 0.65) * 0.6 + ctx_score * 0.4)
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO pivot_queue
+                        (inv_id, entity_type, entity_raw, entity_norm, source_finding_id, priority_score, depth, status, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
+                        """,
+                        (inv_id, etype, raw, norm, finding_id, round(prio, 3), now, now),
+                    )
+                    if cur.rowcount > 0:
+                        promoted += 1
+            conn.commit()
+        finally:
+            conn.close()
+
+    # Alimenter term_index en Niveau 1 (hors lock principal pour éviter toute contention)
+    for ent in entities[:20]:
+        raw = str(ent.get("value_raw") or "").strip()
+        if raw and len(raw) >= 3:
+            kind = str(ent.get("entity_type") or "").replace("type:", "")
+            try:
+                learn_term(raw, kind=kind, label=raw[:48], source="raw_extractor", inv_id=inv_id)
+            except Exception:
+                pass
+    return {"saved": saved, "promoted": promoted}
+
+
+def get_extracted_entities(inv_id, finding_id=None, limit=200):
+    init_db()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if finding_id:
+                rows = conn.execute(
+                    "SELECT * FROM extracted_entities WHERE inv_id = ? AND finding_id = ? ORDER BY promoted_to_pivot DESC, context_score DESC LIMIT ?",
+                    (inv_id, finding_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM extracted_entities WHERE inv_id = ? ORDER BY promoted_to_pivot DESC, context_score DESC LIMIT ?",
+                    (inv_id, int(limit)),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def enqueue_pivot(inv_id, entity_type, entity_raw, entity_norm="", source_finding_id="", priority_score=0.50, depth=1):
+    init_db()
+    norm = (entity_norm or str(entity_raw or "")).strip().lower()
+    if not inv_id or not entity_type or not norm:
+        return {"ok": False, "enqueued": False}
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO pivot_queue
+                (inv_id, entity_type, entity_raw, entity_norm, source_finding_id, priority_score, depth, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (inv_id, str(entity_type), str(entity_raw), norm, str(source_finding_id or ""), float(priority_score), int(depth), now, now),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM pivot_queue WHERE inv_id = ? AND entity_type = ? AND entity_norm = ?",
+                (inv_id, str(entity_type), norm),
+            ).fetchone()
+            return {"ok": True, "enqueued": cur.rowcount > 0, "item": dict(row) if row else None}
+        finally:
+            conn.close()
+
+
+def list_pivot_queue(inv_id, status=None, limit=100):
+    init_db()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM pivot_queue WHERE inv_id = ? AND status = ? ORDER BY priority_score DESC, id ASC LIMIT ?",
+                    (inv_id, str(status), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM pivot_queue WHERE inv_id = ? ORDER BY priority_score DESC, id ASC LIMIT ?",
+                    (inv_id, int(limit)),
+                ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def update_pivot_status(pivot_id, status, connectors_run=None, findings_produced=0, error_msg=""):
+    init_db()
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                UPDATE pivot_queue
+                SET status = ?, connectors_run = ?, findings_produced = ?, error_msg = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    str(status),
+                    json.dumps(connectors_run or [], ensure_ascii=False),
+                    int(findings_produced or 0),
+                    str(error_msg or "")[:300],
+                    now,
+                    int(pivot_id),
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def skip_pivots_for_finding(inv_id, finding_id):
+    """Passe en status='skipped' les entrées pending de pivot_queue issues exclusivement de finding_id."""
+    init_db()
+    if not inv_id or not finding_id:
+        return 0
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                """
+                UPDATE pivot_queue
+                SET status = 'skipped', updated_at = ?
+                WHERE inv_id = ? AND source_finding_id = ? AND status = 'pending'
+                """,
+                (now, inv_id, finding_id),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
+
+def add_extracted_from_relation(inv_id, src_finding_id, dst_finding_id, evidence="", confidence=0.85):
+    """Crée une relation EXTRACTED_FROM lorsqu'une entité extraite génère un nouveau finding via pivot."""
+    init_db()
+    if not inv_id or not src_finding_id or not dst_finding_id or src_finding_id == dst_finding_id:
+        return False
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO relations
+                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                VALUES (?, ?, 'EXTRACTED_FROM', ?, ?, ?, ?)
+                """,
+                (inv_id, src_finding_id, dst_finding_id, float(confidence), str(evidence or "")[:240], now),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+        finally:
+            conn.close()
+
+
+def _merge_tag(tags_str, add_tag="", remove_tag=""):
+    parts = [t for t in str(tags_str or "").split() if t]
+    if remove_tag:
+        parts = [t for t in parts if t != remove_tag]
+    if add_tag and add_tag not in parts:
+        parts.append(add_tag)
+    return " ".join(parts)
+
+
+def set_finding_triage(inv_id, finding_id, triage_state, promote_pivots=True):
+    """
+    Lot 4 §4.4 : Synchronisation serveur du Triage Bloc 2 (validated / rejected / untriaged).
+    """
+    init_db()
+    state = str(triage_state or "untriaged").strip().lower()
+    if state not in ("validated", "rejected", "untriaged"):
+        return {"ok": False, "error": f"triage_state invalide: {state}"}
+
+    promoted_pivots = 0
+    skipped_pivots = 0
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM findings WHERE id = ? AND (? = '' OR inv_id = ?)",
+                (finding_id, inv_id or "", inv_id or ""),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": "finding introuvable"}
+            f = dict(row)
+            actual_inv = f.get("inv_id") or inv_id or ""
+            tags = f.get("tags") or ""
+            conf = float(f.get("confidence") or 0.5)
+            fam = f.get("family") or "family:ecosystem"
+            val_cnt = int(f.get("validated_count") or 0)
+
+            if state == "validated":
+                conf = 1.00
+                tags = _merge_tag(tags, add_tag="qual:human_validated", remove_tag="qual:human_rejected")
+                val_cnt += 1
+                if fam == "family:noise":
+                    fam = "family:ecosystem"
+                conn.execute(
+                    "UPDATE findings SET triage_state = ?, confidence = ?, tags = ?, family = ?, validated_count = ? WHERE id = ?",
+                    (state, conf, tags, fam, val_cnt, finding_id),
+                )
+                if promote_pivots:
+                    ents = conn.execute(
+                        "SELECT entity_type, value_raw, value_norm, tier, context_score FROM extracted_entities WHERE inv_id = ? AND finding_id = ?",
+                        (actual_inv, finding_id),
+                    ).fetchall()
+                    for e in ents:
+                        prio = 0.95 if e["tier"] == "tier:unique" else max(0.75, float(e["context_score"] or 0.75))
+                        cur = conn.execute(
+                            """
+                            INSERT OR IGNORE INTO pivot_queue
+                            (inv_id, entity_type, entity_raw, entity_norm, source_finding_id, priority_score, depth, status, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, 1, 'pending', ?, ?)
+                            """,
+                            (actual_inv, e["entity_type"], e["value_raw"], e["value_norm"], finding_id, round(prio, 3), now, now),
+                        )
+                        if cur.rowcount > 0:
+                            promoted_pivots += 1
+            elif state == "rejected":
+                conf = 0.0
+                fam = "family:noise"
+                tags = _merge_tag(tags, add_tag="qual:human_rejected", remove_tag="qual:human_validated")
+                conn.execute(
+                    "UPDATE findings SET triage_state = ?, confidence = ?, tags = ?, family = ? WHERE id = ?",
+                    (state, conf, tags, fam, finding_id),
+                )
+                cur = conn.execute(
+                    "UPDATE pivot_queue SET status = 'skipped', updated_at = ? WHERE inv_id = ? AND source_finding_id = ? AND status = 'pending'",
+                    (now, actual_inv, finding_id),
+                )
+                skipped_pivots = cur.rowcount
+            else:
+                tags = _merge_tag(tags, remove_tag="qual:human_rejected")
+                tags = _merge_tag(tags, remove_tag="qual:human_validated")
+                conn.execute(
+                    "UPDATE findings SET triage_state = 'untriaged', tags = ? WHERE id = ?",
+                    (tags, finding_id),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    tree_engine.invalidate_tree_cache()
+    return {
+        "ok": True,
+        "inv_id": actual_inv,
+        "finding_id": finding_id,
+        "triage_state": state,
+        "confidence": conf,
+        "family": fam,
+        "promoted_pivots": promoted_pivots,
+        "skipped_pivots": skipped_pivots,
+    }
+
+
+def reject_findings_by_source_domain(inv_id, domain):
+    """Marque triage_state='rejected' en lot tous les findings untriaged partageant le même domaine hôte."""
+    init_db()
+    dom = re.sub(r"^https?://", "", str(domain or "").strip().lower()).split("/")[0]
+    if dom.startswith("www."):
+        dom = dom[4:]
+    if not inv_id or not dom:
+        return {"ok": False, "error": "inv_id et domain requis", "cascade_ids": []}
+
+    cascade_ids = []
+    skipped_pivots = 0
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, url, tags FROM findings WHERE inv_id = ? AND COALESCE(triage_state, 'untriaged') = 'untriaged'",
+                (inv_id,),
+            ).fetchall()
+            for r in rows:
+                u = str(r["url"] or "").lower()
+                host = re.sub(r"^https?://", "", u).split("/")[0].split(":")[0]
+                if host.startswith("www."):
+                    host = host[4:]
+                if host == dom or host.endswith("." + dom):
+                    fid = r["id"]
+                    new_tags = _merge_tag(r["tags"] or "", add_tag="qual:human_rejected", remove_tag="qual:human_validated")
+                    conn.execute(
+                        "UPDATE findings SET triage_state = 'rejected', family = 'family:noise', confidence = 0.0, tags = ? WHERE id = ?",
+                        (new_tags, fid),
+                    )
+                    cur = conn.execute(
+                        "UPDATE pivot_queue SET status = 'skipped', updated_at = ? WHERE inv_id = ? AND source_finding_id = ? AND status = 'pending'",
+                        (now, inv_id, fid),
+                    )
+                    skipped_pivots += cur.rowcount
+                    cascade_ids.append(fid)
+            conn.commit()
+        finally:
+            conn.close()
+
+    if cascade_ids:
+        tree_engine.invalidate_tree_cache()
+    return {
+        "ok": True,
+        "inv_id": inv_id,
+        "domain": dom,
+        "cascade_ids": cascade_ids,
+        "rejected_count": len(cascade_ids),
+        "skipped_pivots": skipped_pivots,
     }

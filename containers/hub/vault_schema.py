@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""
+Schéma SQLite & migrations idempotentes du Coffre OSINT (Lot 5).
+Toute nouvelle table ou colonne est créée de manière idempotente avant les index secondaires.
+100 % bibliothèque standard Python 3.11.
+"""
+
+import sqlite3
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS findings (
+    id TEXT PRIMARY KEY,
+    inv_id TEXT,
+    target TEXT,
+    source TEXT,
+    category TEXT,
+    tags TEXT,
+    title TEXT,
+    value TEXT,
+    url TEXT,
+    snippet TEXT,
+    engine TEXT,
+    created_at TEXT,
+    archive_id TEXT,
+    dedup_key TEXT UNIQUE,
+    confidence REAL DEFAULT 0.85,
+    observed_at TEXT,
+    family TEXT DEFAULT 'family:ecosystem',
+    cluster_id TEXT DEFAULT '',
+    data_type TEXT DEFAULT 'type:web_page',
+    data_domain TEXT DEFAULT 'domain:web_presence',
+    anchor_score REAL DEFAULT 0.50,
+    avatar_dhash TEXT DEFAULT '',
+    created_at_ext TEXT DEFAULT '',
+    updated_at_ext TEXT DEFAULT '',
+    closed_at_ext TEXT DEFAULT '',
+    external_uid TEXT DEFAULT '',
+    specificity_tier TEXT DEFAULT 'tier:common',
+    specificity_score REAL DEFAULT 0.40,
+    art_domain TEXT DEFAULT 'art:general',
+    temporal_era TEXT DEFAULT 'era:date_inconnue',
+    vitality_state TEXT DEFAULT 'vitality:date_inconnue',
+    characteristics TEXT DEFAULT '[]',
+    primary_profile_path TEXT DEFAULT '',
+    profile_hypotheses TEXT DEFAULT '[]',
+    validated_count INTEGER DEFAULT 0,
+    triage_state TEXT DEFAULT 'untriaged'
+);
+CREATE INDEX IF NOT EXISTS idx_findings_cat ON findings(category);
+CREATE INDEX IF NOT EXISTS idx_findings_inv ON findings(inv_id);
+CREATE INDEX IF NOT EXISTS idx_findings_target ON findings(target);
+
+CREATE TABLE IF NOT EXISTS archives (
+    id TEXT PRIMARY KEY,
+    inv_id TEXT,
+    target TEXT,
+    url TEXT,
+    title TEXT,
+    sha256 TEXT,
+    vpn_ip TEXT,
+    captured_at TEXT,
+    html_path TEXT,
+    text_path TEXT,
+    text_excerpt TEXT,
+    size_bytes INTEGER,
+    archivebox_sent INTEGER DEFAULT 0,
+    hmac_seal TEXT DEFAULT '',
+    screenshot_path TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_archives_url ON archives(url);
+CREATE INDEX IF NOT EXISTS idx_archives_target ON archives(target);
+
+CREATE TABLE IF NOT EXISTS relations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inv_id TEXT NOT NULL,
+    src_finding_id TEXT NOT NULL,
+    relation_type TEXT NOT NULL,
+    dst_finding_id TEXT NOT NULL,
+    confidence REAL DEFAULT 0.85,
+    evidence TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(inv_id, src_finding_id, relation_type, dst_finding_id)
+);
+CREATE INDEX IF NOT EXISTS idx_relations_inv ON relations(inv_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS vault_fts USING fts5(
+    ref_type,
+    ref_id,
+    target,
+    category,
+    title,
+    content
+);
+
+CREATE TABLE IF NOT EXISTS autopivot_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inv_id TEXT NOT NULL,
+    entity_norm TEXT NOT NULL,
+    entity_raw TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    depth INTEGER DEFAULT 1,
+    score REAL DEFAULT 0.0,
+    findings_added INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(inv_id, entity_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_autopivot_inv ON autopivot_history(inv_id);
+
+CREATE TABLE IF NOT EXISTS external_call_cache (
+    call_key TEXT PRIMARY KEY,
+    engine TEXT NOT NULL,
+    query_norm TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    result_count INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    hit_count INTEGER DEFAULT 0,
+    last_hit_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_call_cache_engine ON external_call_cache(engine, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS term_index (
+    term_norm TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    expansions TEXT NOT NULL DEFAULT '[]',
+    evidence INTEGER NOT NULL DEFAULT 1,
+    sources TEXT NOT NULL DEFAULT '',
+    inv_id TEXT NOT NULL DEFAULT '',
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_term_index_kind ON term_index(kind, evidence DESC, last_seen DESC);
+
+CREATE TABLE IF NOT EXISTS extracted_entities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inv_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    value_raw TEXT NOT NULL,
+    value_norm TEXT NOT NULL,
+    tier TEXT DEFAULT 'tier:characteristic',
+    context_score REAL DEFAULT 0.50,
+    snippet_ctx TEXT DEFAULT '',
+    promoted_to_pivot INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(inv_id, finding_id, entity_type, value_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_extracted_inv_norm ON extracted_entities(inv_id, value_norm);
+CREATE INDEX IF NOT EXISTS idx_extracted_finding ON extracted_entities(finding_id);
+
+CREATE TABLE IF NOT EXISTS pivot_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inv_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL,
+    entity_raw TEXT NOT NULL,
+    entity_norm TEXT NOT NULL,
+    source_finding_id TEXT DEFAULT '',
+    priority_score REAL DEFAULT 0.50,
+    depth INTEGER DEFAULT 1,
+    status TEXT DEFAULT 'pending',
+    connectors_run TEXT DEFAULT '[]',
+    findings_produced INTEGER DEFAULT 0,
+    error_msg TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(inv_id, entity_type, entity_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_pivot_queue_inv_status ON pivot_queue(inv_id, status, priority_score DESC);
+"""
+
+MIGRATION_COLUMNS = (
+    ("findings", "confidence", "REAL DEFAULT 0.85"),
+    ("findings", "observed_at", "TEXT"),
+    ("findings", "family", "TEXT DEFAULT 'family:ecosystem'"),
+    ("findings", "cluster_id", "TEXT DEFAULT ''"),
+    ("findings", "data_type", "TEXT DEFAULT 'type:web_page'"),
+    ("findings", "data_domain", "TEXT DEFAULT 'domain:web_presence'"),
+    ("findings", "anchor_score", "REAL DEFAULT 0.50"),
+    ("findings", "avatar_dhash", "TEXT DEFAULT ''"),
+    ("findings", "created_at_ext", "TEXT DEFAULT ''"),
+    ("findings", "updated_at_ext", "TEXT DEFAULT ''"),
+    ("findings", "closed_at_ext", "TEXT DEFAULT ''"),
+    ("findings", "external_uid", "TEXT DEFAULT ''"),
+    ("findings", "specificity_tier", "TEXT DEFAULT 'tier:common'"),
+    ("findings", "specificity_score", "REAL DEFAULT 0.40"),
+    ("findings", "art_domain", "TEXT DEFAULT 'art:general'"),
+    ("findings", "temporal_era", "TEXT DEFAULT 'era:date_inconnue'"),
+    ("findings", "vitality_state", "TEXT DEFAULT 'vitality:date_inconnue'"),
+    ("findings", "characteristics", "TEXT DEFAULT '[]'"),
+    ("findings", "primary_profile_path", "TEXT DEFAULT ''"),
+    ("findings", "profile_hypotheses", "TEXT DEFAULT '[]'"),
+    ("findings", "validated_count", "INTEGER DEFAULT 0"),
+    ("findings", "triage_state", "TEXT DEFAULT 'untriaged'"),
+    ("archives", "hmac_seal", "TEXT DEFAULT ''"),
+    ("archives", "screenshot_path", "TEXT DEFAULT ''"),
+)
+
+SECONDARY_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_findings_inv_family ON findings(inv_id, family, confidence DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_inv_cluster ON findings(inv_id, cluster_id)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_inv_art ON findings(inv_id, art_domain, confidence DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_inv_tier ON findings(inv_id, specificity_tier, confidence DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_inv_profile ON findings(inv_id, primary_profile_path, confidence DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_inv_triage ON findings(inv_id, triage_state)",
+)
+
+
+def ensure_column(conn, table_name: str, column_name: str, column_def: str) -> None:
+    cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+    if column_name not in cols:
+        try:
+            conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def}")
+        except sqlite3.OperationalError:
+            pass
+
+
+def apply_schema_and_migrations(conn) -> None:
+    conn.executescript(SCHEMA_SQL)
+    for table_name, col_name, col_def in MIGRATION_COLUMNS:
+        ensure_column(conn, table_name, col_name, col_def)
+    for idx_sql in SECONDARY_INDEXES:
+        conn.execute(idx_sql)
+    conn.commit()
