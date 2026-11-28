@@ -24,6 +24,15 @@ Le Hub est intégralement pilotable par un agent IA via une couche de services u
 
 Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree_engine.py` restent des façades de ré-exportation ; la logique est éclatée dans `routes/`, `vault_entities.py` / `vault_timeline.py` / `vault_graph.py`, `tree_scoring.py` / `tree_builder.py` et `data/taxonomy_rules.json`. Pivots récursifs bornés par entropie (`pivot_engine.py`, τ_H=0.65, profondeur/budget/single-flight), preuve forensique scellée en chaîne de garde (`evidence_sealer.py`, `custody_chain.jsonl`), routeur OPSEC centralisé (`opsec_router.py`, fail-closed `.onion`, auto-NEWNYM sur 403/429) et 5 adaptateurs `BaseConnector` pour les micro-services workers.
 
+## Améliorations V2 — collecte passive zero-key, triage binaire & corrélation déterministe
+
+- **Listes d'alerte avant insertion** : `warning_matcher.py` + `data/warning_lists.json` (CDN/ASN, résolveurs DNS publics, boîtes génériques `contact@`, hébergeurs mutualisés, favicons mmh3 par défaut, émetteurs TLS génériques) → chaque finding reçoit `shared_infrastructure` + `warning_reason` + tag `qual:shared_infra` dès `store_findings`.
+- **Triage binaire strict** : `triage_service.py` (`pending` / `validated` / `rejected`, compat `untriaged`), routes `GET /api/vault/triage/queue|stats`, `POST /api/vault/triage/set|relation`, SSE `triage.item_queued` / `triage.item_resolved` / `triage.pipeline_done`, boutons ✓/✗ dans la carte Coffre. Validation → pivots autorisés + archivage forensique ; rejet → exclusion locale (`rejected_items`).
+- **Pipeline réseau passif déterministe** sur domaine validé (`connectors/keyless_net.py::passive_network_pipeline`) : CT crt.sh avec circuit-breaker → certspotter, DoH (A/AAAA, TXT SPF/plages/prestataires + jetons SaaS, MX fournisseur), Wayback CDX + fichiers oubliés (`raw_extractor.filter_forgotten_files`) et diff d'identité institutionnelle (`diff_institutional_identity`, SIREN/SIRET Luhn), RIPEstat prefix-overview (ASN + warning), RDAP, registres légaux sans clé avec UA `xdptdr-osint-workbench/2.0`, dorks SearXNG en JSON local.
+- **Corrélation par artefact** (`vault_correlator.py` §10.1) : arêtes bidirectionnelles `CORRELATED_BY_ARTIFACT` sur empreinte PGP (0.99), adresse crypto BTC/XMR/ETH (0.99), dHash avatar dH≤4 (0.95), favicon mmh3 non générique (0.90), `rel=me` bidirectionnel (0.92) ; darkweb : extraction ETH, `favicon_mmh3` (MurmurHash3 pur Python), vérification PGP sur keys.openpgp.org.
+- **MCP validated-only** (§10.2) : `osint_search_vault` / `osint_get_tree` ne propagent par défaut que les preuves validées (stats globales conservées), bypass `include_unvalidated=true`.
+- **Socmint zero_touch** (§7) : `signatures_lite.json` marqué `zero_touch: true`, URLs à risque (reset/OTP/mot de passe) formellement interdites, dhash64 + double hash d'avatar + histogramme horaire (fuseau estimé).
+
 ## Démarrage rapide (1 seule commande)
 
 ```bash

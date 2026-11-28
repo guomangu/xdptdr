@@ -2448,22 +2448,66 @@ def explain_investigation(inv_id=""):
 
 
 def dispatch_mcp(payload):
-    """Connecte les 7 outils MCP aux fonctions réelles du Hub."""
+    """Connecte les outils MCP aux fonctions réelles du Hub."""
+
+    def _is_validated(f) -> bool:
+        # Spec V2 §10.2 : seules les preuves validées sont propagées par défaut
+        return str((f or {}).get("triage_status") or (f or {}).get("triage_state") or "").strip().lower() in ("validated",)
+
+    def _validated_only(args) -> bool:
+        # défaut True (spec V2 §10.2) ; include_unvalidated=true pour tout voir (usage interne)
+        if args.get("include_unvalidated"):
+            return False
+        return bool(args.get("validated_only", True))
+
+    def _filter_tree_validated(nodes):
+        out = []
+        for nd in nodes or []:
+            if not isinstance(nd, dict):
+                continue
+            kept_children = _filter_tree_validated(nd.get("children"))
+            leaves = [lf for lf in (nd.get("leaves") or []) if _is_validated(lf)]
+            if leaves or kept_children:
+                nd = dict(nd)
+                nd["leaves"] = leaves
+                nd["children"] = kept_children
+                out.append(nd)
+        return out
+
     def _tool_search(args):
-        return vault.search_vault(
+        res = vault.search_vault(
             query=str(args.get("query", "")),
             category=str(args.get("category", "all")),
             tags=str(args.get("tags", "")),
         )
+        if _validated_only(args) and isinstance(res, dict):
+            total = len(res.get("findings", []) or [])
+            res = dict(res)
+            res["findings"] = [f for f in res.get("findings", []) if _is_validated(f)]
+            res["total_findings"] = total
+            res["validated_only"] = True
+        return res
 
     def _tool_get_tree(args):
-        return vault.get_vault_tree(
+        res = vault.get_vault_tree(
             inv_id=str(args.get("inv_id", "")),
             family=str(args.get("family", "")),
             tags=str(args.get("tags", "")),
             max_depth=int(args.get("max_depth", 7) or 7),
             min_split=int(args.get("min_split", 6) or 6),
         )
+        if _validated_only(args) and isinstance(res, dict):
+            res = dict(res)
+            res["tree"] = _filter_tree_validated(res.get("tree"))
+            prof = res.get("profiles")
+            if isinstance(prof, dict) and prof.get("root"):
+                kept = _filter_tree_validated([prof["root"]])
+                if kept:
+                    prof = dict(prof)
+                    prof["root"] = kept[0]
+                    res["profiles"] = prof
+            res["validated_only"] = True
+        return res
 
     def _tool_investigate(args):
         return perform_investigation(

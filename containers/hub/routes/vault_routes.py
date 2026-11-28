@@ -135,6 +135,20 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
             return True
         handler._send_bytes(data["content"], data["content_type"])
         return True
+    if parsed.path == "/api/vault/triage/queue":
+        import urllib.parse as _up
+        _qs = _up.parse_qs(parsed.query)
+        import triage_service
+        inv_id = _qs.get("inv_id", [""])[0]
+        status = _qs.get("status", ["pending"])[0]
+        handler._send_json(triage_service.queue(inv_id, status=status))
+        return True
+    if parsed.path == "/api/vault/triage/stats":
+        import urllib.parse as _up
+        _qs = _up.parse_qs(parsed.query)
+        import triage_service
+        handler._send_json(triage_service.stats(_qs.get("inv_id", [""])[0]))
+        return True
     return False
 
 
@@ -208,6 +222,23 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         if inserted > 0 and inv_id:
             vault.reclassify_investigation(inv_id=inv_id)
         handler._send_json({"ok": True, "synced": inserted, "total_events": len(rows), "stats": vault.get_vault_stats()})
+        return True
+    if parsed.path == "/api/vault/triage/set":
+        import triage_service
+        inv_id = str(body.get("inv_id", "")).strip()
+        finding_id = str(body.get("finding_id", "")).strip()
+        status = str(body.get("status", "pending")).strip()
+        if not finding_id:
+            handler._send_json({"ok": False, "error": "finding_id requis."}, status=400)
+            return True
+        res = triage_service.set_triage(inv_id, finding_id, status, actor=str(body.get("actor", "human")))
+        handler._send_json(res, status=200 if res.get("ok") else 400)
+        return True
+    if parsed.path == "/api/vault/triage/relation":
+        import triage_service
+        res = triage_service.set_relation_triage(
+            str(body.get("inv_id", "")), int(body.get("relation_id", 0) or 0), str(body.get("status", "pending")))
+        handler._send_json(res, status=200 if res.get("ok") else 400)
         return True
     return False
 

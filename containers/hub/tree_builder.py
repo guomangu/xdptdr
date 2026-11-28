@@ -214,6 +214,8 @@ def _format_leaf(item):
         "anchor_score": round(float(item.get("anchor_score") or 0.0), 4),
         "graph_score": round(float(item.get("graph_score") or 0.0), 4),
         "validated_count": int(item.get("validated_count") or 0),
+        "triage_state": item.get("triage_state", ""),
+        "triage_status": item.get("triage_status", ""),
         "created_at_ext": item.get("created_at_ext", ""),
         "updated_at_ext": item.get("updated_at_ext", ""),
         "closed_at_ext": item.get("closed_at_ext", ""),

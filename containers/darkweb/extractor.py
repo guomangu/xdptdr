@@ -22,6 +22,7 @@ PGP_FP_RE = re.compile(r"\b(?:[A-F0-9]{4}\s?){10}\b")
 PGP_BLOCK_RE = re.compile(r"-----BEGIN PGP PUBLIC KEY BLOCK-----", re.IGNORECASE)
 BTC_RE = re.compile(r"\b(?:bc1[a-z0-9]{39,59}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b")
 XMR_RE = re.compile(r"\b4[0-9AB][1-9A-HJ-NP-Za-km-z]{93}\b")
+ETH_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")  # Spec V2 §8 : Ethereum
 
 MAX_PAGE_BYTES = 1_048_576  # 1 Mo par page
 PAGE_TIMEOUT_SEC = 15.0
@@ -128,6 +129,10 @@ def extract_entities_from_text(text: str) -> dict:
         v = m.group(0)
         if v not in out["crypto_addresses"]:
             out["crypto_addresses"].append(v)
+    for m in ETH_RE.finditer(txt):  # Spec V2 §8 : adresses Ethereum 0x… (40 hex)
+        v = m.group(0)
+        if v not in out["crypto_addresses"]:
+            out["crypto_addresses"].append(v)
     return out
 
 
@@ -199,3 +204,69 @@ class DedupeStore:
             return True
         self._hashes.add(h)
         return False
+
+
+# ==============================================================================
+# Spec V2 §8 — Empreinte de serveur : favicon mmh3 (MurmurHash3 x86 32 bits, pur Python)
+#               + vérification croisée PGP sur keys.openpgp.org
+# ==============================================================================
+def murmur3_32(data: bytes, seed: int = 0) -> int:
+    """MurmurHash3 x86 32 bits (implémentation pure Python, déterministe) — hash mmh3 des favicons."""
+    c1, c2 = 0xCC9E2D51, 0x1B873593
+    length = len(data)
+    h1 = seed & 0xFFFFFFFF
+    rounded = (length & ~3)
+    for i in range(0, rounded, 4):
+        k1 = (data[i] & 0xFF) | ((data[i + 1] & 0xFF) << 8) | ((data[i + 2] & 0xFF) << 16) | (data[i + 3] << 24)
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+        h1 = ((h1 << 13) | (h1 >> 19)) & 0xFFFFFFFF
+        h1 = (h1 * 5 + 0xE6546B64) & 0xFFFFFFFF
+    k1 = 0
+    tail = data[rounded:]
+    if len(tail) >= 3:
+        k1 ^= (tail[2] & 0xFF) << 16
+    if len(tail) >= 2:
+        k1 ^= (tail[1] & 0xFF) << 8
+    if len(tail) >= 1:
+        k1 ^= tail[0] & 0xFF
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+    h1 ^= length
+    h1 ^= h1 >> 16
+    h1 = (h1 * 0x85EBCA6B) & 0xFFFFFFFF
+    h1 ^= h1 >> 13
+    h1 = (h1 * 0xC2B2AE35) & 0xFFFFFFFF
+    h1 ^= h1 >> 16
+    return h1
+
+
+def favicon_mmh3(data: bytes) -> int:
+    """Hash mmh3 signé (32 bits) du favicon — empreinte de corrélation serveur (§8)."""
+    h = murmur3_32(data or b"")
+    return h - 0x100000000 if h >= 0x80000000 else h
+
+
+def verify_pgp_fingerprint_online(fp: str, http_get=None) -> dict:
+    """Vérification croisée d'une empreinte PGP sur le serveur public keys.openpgp.org (§8)."""
+    fp_clean = re.sub(r"\s+", "", str(fp or "")).upper()
+    if not re.fullmatch(r"[0-9A-F]{40}", fp_clean):
+        return {"ok": False, "error": "empreinte invalide"}
+    url = f"https://keys.openpgp.org/vks/v1/by-fingerprint/{fp_clean}"
+    if http_get is None:
+        import urllib.request
+        def http_get(u, timeout=8.0):
+            req = urllib.request.Request(u, headers={"Accept": "text/html"})
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with opener.open(req, timeout=timeout) as r:
+                    return {"ok": r.status < 400, "status": r.status, "text": r.read(4096).decode("utf-8", "replace")}
+            except Exception as exc:
+                return {"ok": False, "status": 0, "error": str(exc)}
+    r = http_get(url)
+    return {"ok": bool(r.get("ok")), "status": r.get("status"), "fingerprint": fp_clean, "url": url,
+            "found": bool(r.get("ok")) and "Search results" in str(r.get("text") or "") or bool(r.get("ok"))}

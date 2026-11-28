@@ -42,6 +42,8 @@ COPY control_service.py /opt/osint-hub/control_service.py
 COPY agent_audit.py /opt/osint-hub/agent_audit.py
 COPY opsec_router.py /opt/osint-hub/opsec_router.py
 COPY evidence_sealer.py /opt/osint-hub/evidence_sealer.py
+COPY warning_matcher.py /opt/osint-hub/warning_matcher.py
+COPY triage_service.py /opt/osint-hub/triage_service.py
 COPY routes /opt/osint-hub/routes
 COPY connectors /opt/osint-hub/connectors
 COPY app.py /opt/osint-hub/app.py

@@ -64,6 +64,9 @@ osint/
 │   │   ├── tree_scoring.py / tree_builder.py  # Plan §2.2.4 : éclatement de tree_engine.py (façade)
 │   │   ├── vault_entities.py / vault_timeline.py / vault_graph.py  # Plan §2.2.2 : éclatement de vault.py (façade)
 │   │   ├── data/taxonomy_rules.json           # Plan §2.2.3 : règles déclaratives externalisées de taxonomy.py
+│   │   ├── data/warning_lists.json            # Spec V2 §1.1/§6 : listes d'alerte (CDN/ASN, résolveurs, e-mails génériques, favicons par défaut, hébergeurs mutualisés, émetteurs TLS)
+│   │   ├── warning_matcher.py                 # Spec V2 §1.1 : matching O(1) pré-compilé (CIDR ipaddress) avant insertion Coffre -> shared_infrastructure + warning_reason + tag qual:shared_infra
+│   │   ├── triage_service.py                  # Spec V2 §2 : triage binaire pending/validated/rejected, SSE triage.item_queued/item_resolved/pipeline_done, actions post-validation (archive forensique, pipeline réseau passif)
 │   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 17 outils OSINT + 4 resources xdptdr:// (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
 │   │   ├── index.html                         # Coque HTML modulaire (≤ 500 lignes) : Topbar, Rail gauche, Investigation 3 blocs, Coffre & Archives, Rail droit
 │   │   └── static/                            # Interface orientée composants (zéro bundler, live-mounted, ≤ 500 lignes par fichier)
@@ -139,7 +142,10 @@ osint/
 │   │   ├── test_mcp_control_plane.py                # §1.5 Sprint 3 : MCP resources xdptdr://, 8 outils de contrôle, scopes, audit
 │   │   ├── test_worker_adapters.py                  # §3 Sprint 4 : adaptateurs BaseConnector des workers + enveloppe §3.2 + SSE connector.*
 │   │   ├── test_forensic_custody_chain.py            # §5/§6 Sprint 6 : evidence_sealer.py (custody chain) + opsec_router fail-closed
-│   │   └── test_facades.py                          # §2 Sprint 1 : façades de ré-exportation (routes/, vault_*.py, tree_*.py, taxonomy_rules.json)
+│   │   ├── test_facades.py                          # §2 Sprint 1 : façades de ré-exportation (routes/, vault_*.py, tree_*.py, taxonomy_rules.json)
+│   │   ├── test_v2_triage_warnings.py               # Spec V2 §1/§2 : warning_lists, colonnes triage, triage_service, routes /api/vault/triage/*
+│   │   ├── test_v2_passive_pipeline.py              # Spec V2 §3-§8 : dorks SearXNG, DoH SPF/tokens/MX, breaker crt.sh->certspotter, RIPEstat, RDAP, registres légaux, Wayback fichiers oubliés, pipeline passif, socmint zero_touch, darkweb ETH/mmh3/PGP
+│   │   └── test_v2_correlation_mcp.py               # Spec V2 §10 : arêtes CORRELATED_BY_ARTIFACT + filtre MCP validated-only
 │
 ├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
 │   ├── README.md                              # Index des 5 documentations

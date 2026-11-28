@@ -20,6 +20,7 @@ import vault_correlator
 import vault_crypto
 import vault_schema
 import vault_storage
+import warning_matcher
 import webcheck
 import vault as A
 
@@ -47,6 +48,9 @@ def store_findings(inv_id, target, items):
                 custom_cat = str(item.get("category", "")).strip().lower()
                 custom_tags = item.get("tags")
                 custom_rel = str(item.get("relation_type", "")).strip()
+                # Spec V2 §1.1 : vérification warning_lists AVANT insertion dans le coffre
+                item = warning_matcher.enrich_item(item)
+                custom_tags = item.get("tags")
                 observed_at = str(item.get("observed_at", "") or "").strip() or now
                 _learn_blobs.append(f"{title} {snippet} {value}")
 
@@ -108,8 +112,8 @@ def store_findings(inv_id, target, items):
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO findings
-                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score, avatar_dhash, created_at_ext, updated_at_ext, closed_at_ext, external_uid, specificity_tier, specificity_score, art_domain, temporal_era, vitality_state, characteristics, primary_profile_path, profile_hypotheses)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score, avatar_dhash, created_at_ext, updated_at_ext, closed_at_ext, external_uid, specificity_tier, specificity_score, art_domain, temporal_era, vitality_state, characteristics, primary_profile_path, profile_hypotheses, shared_infrastructure, warning_reason, triage_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         fid, inv_id, target, source, cat, tags_serialized, title, value, url, snippet,
@@ -118,6 +122,9 @@ def store_findings(inv_id, target, items):
                         created_at_ext, updated_at_ext, closed_at_ext, external_uid,
                         specificity_tier, specificity_score, art_domain, temporal_era,
                         vitality_state, chars_json, "", "[]",
+                        1 if item.get("shared_infrastructure") else 0,
+                        str(item.get("warning_reason", "") or ""),
+                        str(item.get("triage_status", "pending") or "pending"),
                     ),
                 )
                 if cur.rowcount > 0:
@@ -1094,3 +1101,42 @@ def record_autopivot_entity(inv_id, entity_raw, entity_type, depth=1, score=0.0,
             conn.close()
 
 
+
+
+# --- Spec V2 §2.1 : statut de triage binaire (pending/validated/rejected) ---
+def set_triage_status(inv_id, finding_id, status):
+    """Pose le champ `triage_status` (pending|validated|rejected) sur un finding."""
+    status = str(status or "pending").strip().lower()
+    if status not in ("pending", "validated", "rejected"):
+        return {"ok": False, "error": f"triage_status invalide: {status}"}
+    A.init_db()
+    with A._DB_LOCK:
+        conn = A._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE findings SET triage_status = ? WHERE id = ? AND (inv_id = ? OR ? = '')",
+                (status, str(finding_id), str(inv_id or ""), str(inv_id or "")),
+            )
+            conn.commit()
+            return {"ok": cur.rowcount > 0, "finding_id": finding_id, "triage_status": status, "updated": cur.rowcount}
+        finally:
+            conn.close()
+
+
+def set_relation_triage_status(inv_id, relation_id, status):
+    """Pose le champ `triage_status` sur une relation du graphe."""
+    status = str(status or "pending").strip().lower()
+    if status not in ("pending", "validated", "rejected"):
+        return {"ok": False, "error": f"triage_status invalide: {status}"}
+    A.init_db()
+    with A._DB_LOCK:
+        conn = A._connect()
+        try:
+            cur = conn.execute(
+                "UPDATE relations SET triage_status = ? WHERE id = ? AND (inv_id = ? OR ? = '')",
+                (status, int(relation_id), str(inv_id or ""), str(inv_id or "")),
+            )
+            conn.commit()
+            return {"ok": cur.rowcount > 0, "relation_id": int(relation_id), "triage_status": status, "updated": cur.rowcount}
+        finally:
+            conn.close()

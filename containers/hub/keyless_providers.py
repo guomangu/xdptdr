@@ -193,7 +193,10 @@ def query_crtsh(domain, http_get=None, cache=None, force_refresh=False, limit=25
         return []
     url = f"https://crt.sh/?q=%25.{urllib.parse.quote(dom)}&output=json"
     r = _fetch_cached("crtsh", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["crtsh"])
+    # Spec V2 §5.1 : circuit-breaker crt.sh -> certspotter (HTTP 502/503/504 ou délai dépassé -> status 0)
     if not r["ok"] or not isinstance(r["json"], list):
+        if r.get("status") in (502, 503, 504, 0):
+            return query_certspotter(dom, http_get=http_get, cache=cache, force_refresh=force_refresh, limit=limit)
         return []
     subs, seen = [], set()
     for entry in r["json"][:200]:
@@ -445,3 +448,369 @@ async def enrich_many_async(observables, inv_id="", target="", **kwargs):
         for otype, val in observables
     ]
     return await asyncio.gather(*tasks, return_exceptions=True)
+
+
+# ==============================================================================
+# Spec V2 §3/§5/§8 — Collecte passive zero-key complétée
+# ==============================================================================
+
+# --- §5.1 : CertSpotter (repli circuit-breaker de crt.sh) ---
+def query_certspotter(domain, http_get=None, cache=None, force_refresh=False, limit=25):
+    dom = _root_domain(domain)
+    if not dom:
+        return []
+    url = (
+        "https://api.certspotter.com/v1/issuances?domain="
+        + urllib.parse.quote(dom)
+        + "&include_subdomains=true&expand=dns_names"
+    )
+    r = _fetch_cached("certspotter", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    if not r["ok"] or not isinstance(r["json"], list):
+        return []
+    subs, seen = [], set()
+    for entry in r["json"][:200]:
+        if not isinstance(entry, dict):
+            continue
+        for name in entry.get("dns_names") or []:
+            n = str(name).strip().lower().lstrip("*.")
+            if n and n not in seen and _DOMAIN_RE.match(n):
+                seen.add(n)
+                subs.append(_result(
+                    "keyless_certspotter", "domain", n, dom,
+                    f"Sous-domaine CT (certspotter) : {n}",
+                    f"not_before={entry.get('not_before','')} issuer={str(entry.get('issuer',{}).get('name',''))[:80]}",
+                    0.85, "CertSpotter", url,
+                ))
+        if len(subs) >= limit:
+            break
+    return [x for x in subs if x]
+
+
+# --- §3.2 : Gabarits de requêtes dorks déterministes par type d'entité (SearXNG local, format JSON) ---
+DORK_TEMPLATES = {
+    "domain": [
+        "site:{target} (filetype:pdf OR filetype:docx OR filetype:xlsx OR filetype:csv)",
+        "site:*.{target} -www",
+        "site:{target} (inurl:admin OR inurl:login OR inurl:api OR inurl:config)",
+    ],
+    "username": [
+        '"{target}" (site:github.com OR site:gitlab.com OR site:pastebin.com)',
+        '"{target}" (site:linkedin.com/in/ OR site:viadeo.journaldunet.com)',
+    ],
+    "email": [
+        '"{target}" (site:github.com OR site:gitlab.com OR site:pastebin.com)',
+        '"{target}" (site:linkedin.com/in/ OR site:viadeo.journaldunet.com)',
+    ],
+    "person": [
+        '"{target}" (filetype:pdf OR inurl:communique OR inurl:equipe OR inurl:mentions-legales)',
+    ],
+    "organization": [
+        '"{target}" (filetype:pdf OR inurl:communique OR inurl:equipe OR inurl:mentions-legales)',
+    ],
+}
+
+SEARXNG_URL = os.environ.get("SEARXNG_INTERNAL_URL", "http://127.0.0.1:8080")
+
+
+def build_dork_queries(entity_type: str, target: str) -> list:
+    """Retourne les gabarits de dorks déterministes pour un type d'entité (§3.2)."""
+    et = str(entity_type or "").strip().lower().replace("type:", "")
+    tpls = DORK_TEMPLATES.get(et) or DORK_TEMPLATES.get("person") or []
+    t = str(target or "").strip()
+    return [tpl.format(target=t) for tpl in tpls if t]
+
+
+def query_searxng_dorks(entity_type, target, searxng_url=None, http_get=None, cache=None, force_refresh=False, limit=20):
+    """Exécute les dorks via l'API JSON locale de SearXNG (§3.1, réseau interne uniquement)."""
+    base = (searxng_url or SEARXNG_URL).rstrip("/")
+    queries = build_dork_queries(entity_type, target)
+    out = []
+    for q in queries:
+        url = f"{base}/search?q={urllib.parse.quote(q)}&format=json"
+        r = _fetch_cached("searxng_dorks", q.lower(), url, headers={"Accept": "application/json"}, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=1800)
+        if not r["ok"] or not isinstance(r["json"], dict):
+            continue
+        for item in (r["json"].get("results") or [])[:limit]:
+            if not isinstance(item, dict):
+                continue
+            u = str(item.get("url") or "")
+            if not u:
+                continue
+            out.append(_result(
+                "keyless_searxng_dorks", "url", u, target,
+                str(item.get("title") or u)[:200],
+                f"dork={q[:80]} | {str(item.get('content') or '')[:300]}",
+                0.8, "SearXNG dorks", u,
+            ))
+    seen, dedup = set(), []
+    for x in out:
+        k = x["value"]
+        if x and k not in seen:
+            seen.add(k)
+            dedup.append(x)
+    return dedup
+
+
+# --- §5.2 : DoH TXT — SPF (plages IP / prestataires) + jetons de vérification SaaS ---
+SPF_INCLUDE_RE = re.compile(r"(?:^|\s)(?:include|v=spf1[^\s]*\s+)?([a-z0-9.-]+\.[a-z]{2,})", re.IGNORECASE)
+SPF_IP_RE = re.compile(r"\b(?:ip4:|ip6:)([0-9a-fA-F:./]+)")
+VERIFICATION_TOKEN_RE = re.compile(
+    r"\b(google-site-verification|atlassian-domain-verification|docusign=|stripe-verification|"
+    r"slack-domain-verification|facebook-domain-verification|apple-domain-verification|"
+    r"ms|github-domain-verification|hubspot-|onetrust-|yandex-verification)[:=][^\s\"']+",
+    re.IGNORECASE,
+)
+_MX_PROVIDER_MAP = {
+    "google": "Google Workspace", "aspmx.l.google": "Google Workspace",
+    "outlook.com": "Microsoft 365", "protection.outlook": "Microsoft 365",
+    "protonmail": "Proton Mail", "proton.me": "Proton Mail",
+    "zoho": "Zoho Mail", "zohomail": "Zoho Mail",
+    "gmx": "GMX", "yahoo": "Yahoo Mail", "orange": "Orange Mail", "free.fr": "Free Mail",
+}
+
+
+def parse_spf_record(txt: str) -> dict:
+    """Extrait d'un enregistrement SPF : plages IP autorisées + prestataires + mécanismes."""
+    txt = str(txt or "")
+    out = {"ips": [], "includes": [], "providers": [], "all": ""}
+    if "v=spf1" not in txt.lower():
+        return out
+    for m in SPF_IP_RE.finditer(txt):
+        out["ips"].append(m.group(1))
+    for token in txt.split():
+        low = token.lower()
+        if low.startswith("include:"):
+            inc = token.split(":", 1)[1].lower()
+            out["includes"].append(inc)
+            for key, label in _MX_PROVIDER_MAP.items():
+                if key in inc:
+                    out["providers"].append(label)
+        elif low.startswith("redirect="):
+            out["includes"].append(low.split("=", 1)[1])
+        elif low.endswith("all") and low[0] in "+-~?":
+            out["all"] = low
+    out["providers"] = sorted(set(out["providers"]))
+    return out
+
+
+def extract_verification_tokens(txt: str) -> list:
+    """Jetons de vérification SaaS présents dans les TXT (google-site-verification, etc.)."""
+    return [m.group(0) for m in VERIFICATION_TOKEN_RE.finditer(str(txt or ""))]
+
+
+def query_doh_txt_analysis(domain, http_get=None, cache=None, force_refresh=False):
+    """DoH TXT analysés : MX provider, SPF (IP/plages/prestataires), jetons de vérification SaaS."""
+    dom = _root_domain(domain)
+    if not dom:
+        return []
+    out = []
+    url = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(dom)}&type=TXT"
+    headers = {"Accept": "application/dns-json"}
+    r = _fetch_cached("doh_txt", dom, url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["doh"])
+    if not r["ok"] or not isinstance(r["json"], dict):
+        return []
+    txts = [str(a.get("data") or "").strip() for a in (r["json"].get("Answer") or []) if isinstance(a, dict)]
+    spf = next((t for t in txts if t.lower().startswith("v=spf1")), "")
+    tokens = []
+    for t in txts:
+        tokens.extend(extract_verification_tokens(t))
+    if spf:
+        parsed = parse_spf_record(spf)
+        snippet = f"SPF: ips={parsed['ips']} prestataires={parsed['providers']} includes={parsed['includes'][:6]} all={parsed['all']}"
+        out.append(_result("keyless_doh_txt", "domain", dom, dom, f"SPF {dom}", snippet, 0.9, "DoH Cloudflare", url))
+    if tokens:
+        out.append(_result("keyless_doh_txt", "domain", dom, dom, f"Jetons de vérification SaaS ({dom})", " | ".join(sorted(set(tokens))[:12]), 0.85, "DoH Cloudflare", url))
+    url_mx = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(dom)}&type=MX"
+    r2 = _fetch_cached("doh_txt", f"{dom}:MX", url_mx, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["doh"])
+    if r2["ok"] and isinstance(r2["json"], dict):
+        for ans in (r2["json"].get("Answer") or [])[:10]:
+            if isinstance(ans, dict):
+                exch = str(ans.get("data") or "").split()[-1].lower().rstrip(".")
+                provider = next((label for key, label in _MX_PROVIDER_MAP.items() if key in exch), "serveur auto-hébergé/autre")
+                if _DOMAIN_RE.match(exch):
+                    out.append(_result("keyless_doh_txt", "domain", exch, dom, f"MX {dom} -> {exch}", f"Fournisseur de messagerie : {provider}", 0.85, "DoH Cloudflare", url_mx))
+    return [x for x in out if x]
+
+
+# --- §5.4 : RIPEstat prefix-overview (ASN + détenteur officiel) ---
+def query_ripestat_prefix(ip, http_get=None, cache=None, force_refresh=False):
+    ip = str(ip or "").strip()
+    if not _IPV4_RE.match(ip):
+        return []
+    url = f"https://stat.ripe.net/data/prefix-overview/data.json?resource={urllib.parse.quote(ip)}"
+    r = _fetch_cached("ripestat_prefix", ip, url, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    if not r["ok"] or not isinstance(r["json"], dict):
+        return []
+    d = r["json"].get("data") or {}
+    asn = str(d.get("asn") or "")
+    holder = str(d.get("holder") or "")
+    prefix = str(d.get("prefix") or "")
+    out = [_result("keyless_ripestat_prefix", "asn" if asn else "ip", asn or ip, ip, f"ASN {asn} ({holder})", f"prefix={prefix} holder={holder} resource={d.get('resource','')}", 0.9, "RIPEstat prefix-overview", url)]
+    import warning_matcher
+    if asn:
+        hit = warning_matcher.check("asn", asn)
+        if hit.get("shared_infrastructure"):
+            out[0]["shared_infrastructure"] = True
+            out[0]["warning_reason"] = hit.get("warning_reason", "")
+    return [x for x in out if x]
+
+
+# --- §5.5 : RDAP (IANA bootstrap public) — registrar, dates, NS ---
+def query_rdap(domain, http_get=None, cache=None, force_refresh=False):
+    dom = _root_domain(domain)
+    if not dom:
+        return []
+    url = f"https://rdap.org/domain/{urllib.parse.quote(dom)}"
+    r = _fetch_cached("rdap", dom, url, headers={"Accept": "application/rdap+json, application/json"}, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    if not r["ok"] or not isinstance(r["json"], dict):
+        return []
+    d = r["json"]
+    out = []
+    registrar = ""
+    dates = {}
+    ns = []
+    entities = d.get("entities") or []
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        roles = ent.get("roles") or []
+        if "registrar" in roles and not registrar:
+            vcard = ent.get("vcardArray")
+            if isinstance(vcard, list) and len(vcard) > 1:
+                for item in vcard[1]:
+                    if isinstance(item, (list, tuple)) and item and str(item[0]).lower() == "fn" and len(item) > 3:
+                        registrar = str(item[3]).strip()
+                        break
+    for ev in d.get("events") or []:
+        if isinstance(ev, dict):
+            dates[str(ev.get("eventAction") or "")] = str(ev.get("eventDate") or "")
+    for n in d.get("nameservers") or []:
+        if isinstance(n, dict) and n.get("ldhName"):
+            ns.append(str(n["ldhName"]).lower())
+    snippet = f"registrar={registrar or '?'} creation={dates.get('registration','?')} expiration={dates.get('expiration','?')} update={dates.get('last changed','?')} ns={ns[:6]}"
+    out.append(_result("keyless_rdap", "domain", dom, dom, f"RDAP {dom}", snippet, 0.9, "RDAP (rdap.org)", url))
+    if registrar:
+        out.append(_result("keyless_rdap", "domain", registrar.lower(), dom, f"Registrar de {dom}", f"Registrar : {registrar}", 0.8, "RDAP", url))
+    for n in ns[:6]:
+        out.append(_result("keyless_rdap", "domain", n, dom, f"NS {dom}", f"Serveur de noms : {n}", 0.85, "RDAP", url))
+    return [x for x in out if x]
+
+
+# --- §8 : Registres légaux & financiers sans clé (UA conforme Open Data) ---
+LEGAL_UA = "xdptdr-osint-workbench/2.0"
+LEGAL_REGISTRIES = ("gouv_entreprises", "bodacc", "gleif", "zefix", "sec_edgar")
+
+
+def _legal_headers():
+    return {"User-Agent": LEGAL_UA, "Accept": "application/json"}
+
+
+def query_legal_registry(registry, query, http_get=None, cache=None, force_refresh=False):
+    """Interroge un registre public sans clé API (header UA `xdptdr-osint-workbench/2.0`)."""
+    reg = str(registry or "").strip().lower()
+    q = str(query or "").strip()
+    if not q:
+        return []
+    if reg == "gouv_entreprises":
+        url = f"https://recherche-entreprises.api.gouv.fr/search?q={urllib.parse.quote(q)}"
+        r = _fetch_cached("legal_gouv", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        if not r["ok"] or not isinstance(r["json"], dict):
+            return []
+        out = []
+        for ent in (r["json"].get("results") or [])[:10]:
+            if not isinstance(ent, dict):
+                continue
+            nom = str(ent.get("nom_complet") or ent.get("denomination") or q)
+            siren = str((ent.get("siren") or ""))
+            siege = ent.get("siege") or {}
+            adr = ", ".join(str(x) for x in [siege.get("adresse"), siege.get("code_postal"), siege.get("libelle_commune")] if x)
+            dirigeants = []
+            for d in (ent.get("dirigeants") or [])[:10]:
+                if isinstance(d, dict):
+                    dirigeants.append(f"{d.get('nom','')} {d.get('prenoms','')} ({d.get('qualite','')})")
+            naf = str(ent.get("activite_principale") or "")
+            snippet = f"SIREN={siren} NAF={naf} adresse={adr} dirigeants={'; '.join(dirigeants)[:200]}"
+            out.append(_result("legal_gouv_entreprises", "siren", siren or nom, q, f"{nom} (SIREN {siren})", snippet, 0.95, "API Recherche Entreprises", url))
+        return [x for x in out if x]
+    if reg == "bodacc":
+        url = (
+            "https://bodacc-datadila.opendatasoft.com/api/explore/v2.1/catalog/datasets/annonces-commerciales/records?"
+            + urllib.parse.urlencode({"where": f'search(registre,"{q}")', "limit": "20"})
+        )
+        r = _fetch_cached("legal_bodacc", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        if not r["ok"] or not isinstance(r["json"], dict):
+            return []
+        out = []
+        for rec in (r["json"].get("results") or [])[:20]:
+            if not isinstance(rec, dict):
+                continue
+            pub = str(rec.get("publication") or rec.get("datepub") or "")
+            nature = str(rec.get("nature") or rec.get("type_annonce") or "")
+            tribunal = str(rec.get("tribunal") or "")
+            out.append(_result("legal_bodacc", "siren", q, q, f"BODACC {q} : {nature}", f"publication={pub} tribunal={tribunal} nature={nature}", 0.9, "BODACC (OpenDataSoft)", url))
+        return [x for x in out if x]
+    if reg == "gleif":
+        url = f"https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]={urllib.parse.quote(q)}"
+        r = _fetch_cached("legal_gleif", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        if not r["ok"] or not isinstance(r["json"], dict):
+            return []
+        out = []
+        for rec in (r["json"].get("data") or [])[:10]:
+            if not isinstance(rec, dict):
+                continue
+            lei = str((rec.get("attributes") or {}).get("lei") or "")
+            name = str((rec.get("attributes") or {}).get("entity", {}).get("legalName") or q)
+            juris = str((rec.get("attributes") or {}).get("jurisdiction") or "")
+            status = str((rec.get("attributes") or {}).get("status") or "")
+            rel = (rec.get("relationships") or {})
+            parent = ""
+            for kind in ("direct-parent", "ultimate-parent"):
+                rels = ((rel.get(kind) or {}).get("data") or [])
+                if rels:
+                    parent = f"{kind}={rels[0].get('id','')}"
+                    break
+            out.append(_result("legal_gleif", "lei", lei or name, q, f"LEI {name}", f"LEI={lei} juridiction={juris} statut={status} {parent}", 0.95, "GLEIF", url))
+        return [x for x in out if x]
+    if reg == "zefix":
+        url = "https://www.zefix.admin.ch/ZefixPublicREST/api/v1/firm/search.json"
+        r = _fetch_cached("legal_zefix", q.lower(), url + "?" + urllib.parse.urlencode({"name": q}), headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        if not r["ok"] or not isinstance(r["json"], list):
+            return []
+        out = []
+        for firm in r["json"][:10]:
+            if not isinstance(firm, dict):
+                continue
+            uid = str(firm.get("uid") or firm.get("ide") or "")
+            name = str(firm.get("name") or q)
+            canton = str(firm.get("canton") or "")
+            legal = str(firm.get("legalForm") or "")
+            purpose = str(firm.get("purpose") or "")[:200]
+            out.append(_result("legal_zefix", "ide", uid or name, q, f"{name} (UID {uid})", f"canton={canton} forme={legal} objet={purpose}", 0.95, "Zefix (CH)", url))
+        return [x for x in out if x]
+    if reg == "sec_edgar":
+        # company_tickers.json (mapping nom -> CIK) puis submissions/CIK##########.json
+        tickers_url = "https://www.sec.gov/files/company_tickers.json"
+        headers = _legal_headers()
+        r = _fetch_cached("legal_sec", "tickers", tickers_url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh)
+        if not r["ok"] or not isinstance(r["json"], dict):
+            return []
+        cik = ""
+        ql = q.lower()
+        for item in r["json"].values():
+            if isinstance(item, dict) and ql in str(item.get("title", "")).lower():
+                cik = str(item.get("cik_str", "")).zfill(10)
+                break
+        if not cik:
+            return []
+        url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+        r2 = _fetch_cached("legal_sec", f"cik:{cik}", url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh)
+        if not r2["ok"] or not isinstance(r2["json"], dict):
+            return []
+        d = r2["json"]
+        out = [_result("legal_sec_edgar", "cik", cik, q, f"SEC EDGAR CIK {cik} — {d.get('name','')}", f"forme={d.get('form')} adresse={str(d.get('addresses',{}))[:200]}", 0.95, "SEC EDGAR", url)]
+        filings = ((d.get("filings") or {}).get("recent") or {})
+        forms = list((filings.get("form") or [])[:10])
+        if forms:
+            out.append(_result("legal_sec_edgar", "cik", cik, q, f"Déclarations récentes CIK {cik}", f"forms={forms}", 0.85, "SEC EDGAR", url))
+        return [x for x in out if x]
+    return []

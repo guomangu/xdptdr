@@ -13,7 +13,7 @@ import time
 
 import vault
 
-OBSERVABLE_TYPES = ("onion", "domain", "ip", "url", "email", "username", "hash", "pgp_key")
+OBSERVABLE_TYPES = ("onion", "domain", "ip", "url", "email", "username", "hash", "pgp_key", "asn", "siren")
 SNIPPET_MAX_LEN = 500
 
 _CATEGORY_BY_TYPE = {
@@ -25,6 +25,8 @@ _CATEGORY_BY_TYPE = {
     "username": ("identity", ["type:username", "domain:identity"]),
     "hash": ("leak", ["type:hash", "domain:leak"]),
     "pgp_key": ("leak", ["type:pgp_key", "domain:leak"]),
+    "asn": ("infra", ["type:asn", "domain:infra"]),
+    "siren": ("identity", ["type:siren", "domain:legal"]),
 }
 
 

@@ -367,3 +367,105 @@ def classify_edge_label(confidence) -> str:
     if c >= EDGE_PROBABLE_THRESHOLD:
         return "probable"
     return "hypothesis"
+
+
+# ==============================================================================
+# Spec V2 §10.1 — Corrélation déterministe par artefact (CORRELATED_BY_ARTIFACT)
+# ==============================================================================
+CORRELATED_BY_ARTIFACT = "CORRELATED_BY_ARTIFACT"
+
+PGP_FP_RE = re.compile(r"\b([0-9A-Fa-f]{40})\b")
+BTC_ADDR_RE = re.compile(r"\b(?:bc1[a-z0-9]{39,59}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})\b")
+XMR_ADDR_RE = re.compile(r"\b[48][0-9AB][a-zA-Z0-9]{92,104}\b")
+ETH_ADDR_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
+CRYPTO_RE = re.compile(r"(?:bc1[a-z0-9]{39,59}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|[48][0-9AB][a-zA-Z0-9]{92,104}|0x[a-fA-F0-9]{40})")
+REL_ME_RE = re.compile(r'<link[^>]+rel=["\']me["\'][^>]+href=["\']([^"\']+)', re.IGNORECASE)
+
+
+def extract_artifact_keys(finding: dict) -> dict:
+    """Extrait les clés d'artefact comparables d'un finding (empreintes, adresses, avatar…)."""
+    value = str((finding or {}).get("value") or "")
+    blob = " ".join(str((finding or {}).get(k) or "") for k in ("value", "url", "title", "snippet"))
+    keys = {"pgp_fps": set(), "crypto": set(), "dhash": "", "favicon_mmh3": "", "rel_me": set()}
+    for m in PGP_FP_RE.finditer(value + " " + blob):
+        keys["pgp_fps"].add(m.group(1).upper())
+    for m in CRYPTO_RE.finditer(value + " " + blob):
+        keys["crypto"].add(m.group(0))
+    keys["dhash"] = str((finding or {}).get("avatar_dhash") or "").strip().lower()
+    keys["favicon_mmh3"] = str((finding or {}).get("favicon_mmh3") or (finding or {}).get("external_uid") or "")
+    for m in REL_ME_RE.finditer(blob):
+        keys["rel_me"].add(m.group(1).strip().rstrip("/").lower())
+    return keys
+
+
+def _artifact_match(new_keys: dict, other_keys: dict, other_url: str = "", new_url: str = "") -> tuple:
+    """Retourne (rule, evidence, confidence) si un artefact correspond, sinon (None, '', 0)."""
+    for fp in new_keys["pgp_fps"] & other_keys["pgp_fps"]:
+        return "pgp_fingerprint", f"Même empreinte PGP {fp[:8]}…{fp[-4:]}", 0.99
+    for ca in new_keys["crypto"] & other_keys["crypto"]:
+        return "crypto_address", f"Même adresse crypto {ca[:10]}…", 0.99
+    if new_keys["dhash"] and other_keys["dhash"] and new_keys["dhash"] != other_keys["dhash"]:
+        if hamming_distance_hex(new_keys["dhash"], other_keys["dhash"]) <= 4:
+            return "avatar_dhash", f"dHash proche (dH<=4) : {new_keys['dhash'][:8]} vs {other_keys['dhash'][:8]}", 0.95
+    if new_keys["favicon_mmh3"] and new_keys["favicon_mmh3"] == other_keys["favicon_mmh3"]:
+        import warning_matcher
+        if not warning_matcher.get_matcher().match_favicon_mmh3(new_keys["favicon_mmh3"]):
+            return "favicon_mmh3", f"Même favicon mmh3 {new_keys['favicon_mmh3']} (non générique)", 0.90
+    if new_url and other_url:
+        n, o = new_url.strip().rstrip("/").lower(), other_url.strip().rstrip("/").lower()
+        if n and o and n != o and n in other_keys["rel_me"] and o in new_keys["rel_me"]:
+            return "rel_me_bidirectional", f"rel=me bidirectionnel {n} <-> {o}", 0.92
+    return None, "", 0.0
+
+
+def find_artifact_correlations(inv_id: str, new_finding: dict) -> list:
+    """
+    Évalue un nouvel artefact contre les nœuds existants du coffre et crée des
+    arêtes typées CORRELATED_BY_ARTIFACT (règles §10.1). Retourne les corrélations.
+    """
+    import vault  # import tardif (évite le cycle)
+    inv_id = str(inv_id or "")
+    if not inv_id or not isinstance(new_finding, dict):
+        return []
+    new_keys = extract_artifact_keys(new_finding)
+    if not (new_keys["pgp_fps"] or new_keys["crypto"] or new_keys["dhash"] or new_keys["favicon_mmh3"] or new_keys["rel_me"]):
+        return []
+    out = []
+    try:
+        res = vault.search_vault(query="", inv_id=inv_id, limit=500)
+        candidates = res.get("findings", [])
+    except Exception:
+        return []
+    new_id = str(new_finding.get("id") or "")
+    new_url = str(new_finding.get("url") or "")
+    vault.init_db()
+    with vault._DB_LOCK:
+        conn = vault._connect()
+        try:
+            now = vault._utc_now_iso()
+            for f in candidates:
+                fid = str(f.get("id") or "")
+                if not fid or fid == new_id:
+                    continue
+                other_keys = extract_artifact_keys(f)
+                rule, evidence, conf = _artifact_match(new_keys, other_keys, other_url=str(f.get("url") or ""), new_url=new_url)
+                if not rule:
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO relations
+                       (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (inv_id, new_id or fid, CORRELATED_BY_ARTIFACT, fid, conf, evidence, now),
+                )
+                conn.execute(
+                    """INSERT OR IGNORE INTO relations
+                       (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (inv_id, fid, CORRELATED_BY_ARTIFACT, new_id or fid, conf, evidence, now),
+                )
+                out.append({"finding_id": fid, "rule": rule, "evidence": evidence, "confidence": conf,
+                            "edge": CORRELATED_BY_ARTIFACT})
+            conn.commit()
+        finally:
+            conn.close()
+    return out

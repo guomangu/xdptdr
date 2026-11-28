@@ -661,3 +661,111 @@ def extract_all_from_document(raw_content: str, core_entity: str = "", is_html: 
         "promoted": promoted,
         "display_chips": chips,
     }
+
+
+# ==============================================================================
+# Spec V2 §4 — Wayback CDX : fichiers oubliés & analyse différentielle d'identité
+# ==============================================================================
+
+# Extensions de fichiers sensibles / oubliés et chemins suspects (§4.1)
+FORGOTTEN_FILE_EXTS = (
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".json",
+    ".xml", ".sql", ".bak", ".zip", ".tar", ".gz", ".7z", ".rar", ".env", ".cfg", ".ini", ".log",
+)
+FORGOTTEN_PATH_MARKERS = ("/backup", "/old", "/dev", "/staging", "/test", "/tmp", "/admin", "/config", "/.git", "/.env")
+
+# Pages institutionnelles pour la diff d'identité ancien vs récent (§4.2)
+INSTITUTIONAL_PATH_RE = re.compile(
+    r"/(mentions-legales|legal|about|a-propos|team|contact|dirigeants?|equipe|qui-sommes-nous|organigramme)",
+    re.IGNORECASE,
+)
+
+
+def filter_forgotten_files(urls) -> list:
+    """Filtre les URLs historiques d'archives/fichiers oubliés (§4.1)."""
+    out = []
+    for u in urls or []:
+        low = str(u or "").lower()
+        path = low.split("?")[0]
+        if path.endswith(FORGOTTEN_FILE_EXTS) or any(m in low for m in FORGOTTEN_PATH_MARKERS):
+            out.append(str(u))
+    return out
+
+
+def is_institutional_url(url: str) -> bool:
+    return bool(INSTITUTIONAL_PATH_RE.search(str(url or "")))
+
+
+def _extract_identity_facts(html_text: str) -> dict:
+    """Extrait emails, téléphones, noms de dirigeants et identifiants légaux d'une page HTML."""
+    # nettoyage léger local (évite la dépendance circulaire)
+    txt = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ", str(html_text or ""), flags=re.IGNORECASE)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(txt)
+    facts = {"emails": [], "phones": [], "siren": [], "siret": [], "names": []}
+    for m in re.finditer(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", txt):
+        e = m.group(0).lower()
+        if e not in facts["emails"]:
+            facts["emails"].append(e)
+    for m in re.finditer(r"(?:\+33|0)[\s.-]?[1-9](?:[\s.-]?\d{2}){4}", txt):
+        p = re.sub(r"\D", "", m.group(0))
+        if p not in facts["phones"]:
+            facts["phones"].append(p)
+    for m in re.finditer(r"\b\d{9}\b", txt):
+        v = m.group(0)
+        if _luhn_ok(v):
+            if v not in facts["siren"]:
+                facts["siren"].append(v)
+    for m in re.finditer(r"\b\d{14}\b", txt):
+        v = m.group(0)
+        if _luhn_ok(v[:9]) and _luhn_ok(v):
+            if v not in facts["siret"]:
+                facts["siret"].append(v)
+    for m in re.finditer(r"\b([A-Z][a-zàâäéèêëîïôöùûüç]+)\s+([A-Z][a-zàâäéèê Natureïôöùûüç'-]+)\b", txt):
+        n = f"{m.group(1)} {m.group(2)}"
+        if len(n) > 6 and n not in facts["names"]:
+            facts["names"].append(n)
+    facts["names"] = facts["names"][:15]
+    return facts
+
+
+def _luhn_ok(num: str) -> bool:
+    try:
+        digits = [int(c) for c in str(num)]
+    except ValueError:
+        return False
+    if len(digits) < 9:
+        return False
+    s = 0
+    parity = len(digits) % 2
+    for i, d in enumerate(digits):
+        if i % 2 == parity:
+            d *= 2
+            if d > 9:
+                d -= 9
+        s += d
+    return s % 10 == 0
+
+
+def diff_institutional_identity(old_html: str, new_html: str) -> dict:
+    """
+    Analyse différentielle d'identité entre la capture la plus ancienne et la
+    plus récente d'une page institutionnelle (§4.2) : changements d'emails,
+    téléphones, dirigeants et identifiants légaux (SIREN/SIRET).
+    """
+    old = _extract_identity_facts(old_html)
+    new = _extract_identity_facts(new_html)
+
+    def _diff(a, b):
+        sa, sb = set(a), set(b)
+        return {"added": sorted(sb - sa), "removed": sorted(sa - sb), "unchanged": sorted(sa & sb)}
+
+    return {
+        "ok": True,
+        "emails": _diff(old["emails"], new["emails"]),
+        "phones": _diff(old["phones"], new["phones"]),
+        "siren": _diff(old["siren"], new["siren"]),
+        "siret": _diff(old["siret"], new["siret"]),
+        "names": _diff(old["names"], new["names"]),
+        "owner_changed": bool(set(old["siren"] + old["siret"]) != set(new["siren"] + new["siret"])),
+    }

@@ -154,6 +154,24 @@ function _handleSseEvent(eventType, data, lastEventId) {
       _markTabActivity('flux');
     }
   }
+
+  // Spec V2 §1.2 : file de triage binaire en temps réel
+  if (eventType === 'triage.item_queued') {
+    if (NAV_STATE.activeTab !== 'flux') _markTabActivity('flux');
+    if (data.shared_infrastructure) toast('⚠️ Élément en attente de triage : infrastructure partagée' + (data.warning_reason ? ' — ' + data.warning_reason : ''));
+    return;
+  }
+  if (eventType === 'triage.item_resolved') {
+    if (NAV_STATE.activeTab !== 'flux') _markTabActivity('flux');
+    if (typeof renderPersonalTree === 'function') renderPersonalTree();
+    if (NAV_STATE.activeTab === 'vault' && typeof loadVault === 'function') loadVault();
+    toast(data.status === 'validated' ? '✓ Validé' : (data.status === 'rejected' ? '✕ Refusé' : '⏳ Mis en attente'));
+    return;
+  }
+  if (eventType === 'triage.pipeline_done') {
+    toast('🌐 Pipeline réseau passif terminé pour ' + String(data.domain || '').slice(0, 40) + ' (+' + (data.count || 0) + ' artefacts)');
+    return;
+  }
 }
 
 function disconnectSseStream() {
@@ -183,6 +201,7 @@ function connectSseStream(invId) {
     const es = new EventSource('/api/stream?inv_id=' + encodeURIComponent(id));
     _sseSource = es;
     const events = ['action.ack', 'finding.upserted', 'triage.updated', 'pivot.progress', 'tree.invalidated',
+      'triage.item_queued', 'triage.item_resolved', 'triage.pipeline_done',
       'control.ui.navigate', 'control.ui.focus_node', 'control.ui.insight', 'control.ui.notify',
       'control.ui.set_search_query', 'control.ui.apply_filter', 'control.ui.open_modal', 'control.state.sync',
       'job.started', 'job.progress', 'job.completed', 'job.failed', 'job.cancelled',

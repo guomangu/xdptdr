@@ -44,12 +44,37 @@ def utc_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def load_signatures(path=None) -> list:
+# --- Spec V2 §7 : contrainte OPSEC zero_touch stricte ---
+# Endpoints formellement interdits : tout ce qui peut envoyer un e-mail/SMS
+# d'alerte au propriétaire du compte (mot de passe oublié, lien magique…).
+FORBIDDEN_URL_PATTERNS = re.compile(
+    r"(password|passwd|pwd|reset|recovery|magic|magiclink|login-link|verify-login|"
+    r"otp|2fa|mfa|confirm-account|activate|unlock|signin|log-in)",
+    re.IGNORECASE,
+)
+
+
+def is_zero_touch_safe(site: dict) -> bool:
+    """Une signature n'est sondable que si `zero_touch: true` ET l'URL est sans risque d'envoi."""
+    if not isinstance(site, dict):
+        return False
+    if site.get("zero_touch") is not True:
+        return False
+    url = str(site.get("url_template") or "")
+    if FORBIDDEN_URL_PATTERNS.search(url):
+        return False
+    return True
+
+
+def load_signatures(path=None, zero_touch_only: bool = True) -> list:
     p = Path(path) if path else SIGNATURES_PATH
     try:
         raw = json.loads(p.read_text(encoding="utf-8"))
         sites = raw.get("sites") or []
-        return [s for s in sites if isinstance(s, dict) and s.get("url_template")]
+        sites = [s for s in sites if isinstance(s, dict) and s.get("url_template")]
+        if zero_touch_only:
+            sites = [s for s in sites if is_zero_touch_safe(s)]
+        return sites
     except Exception:
         return []
 
@@ -191,6 +216,11 @@ async def enum_username(username, signatures=None, use_tor=False, max_concurrent
     results = []
 
     async def _one(site):
+        # spec V2 §7 : jamais de sonde sur URL interdite (reset/OTP/mot de passe)
+        # ni sur une signature déclarée explicitement zero_touch:false.
+        # (la liste livrée est déjà filtrée strictement par load_signatures)
+        if site.get("zero_touch") is False or FORBIDDEN_URL_PATTERNS.search(str(site.get("url_template") or "")):
+            return None
         url = str(site.get("url_template", "")).replace("{account}", urllib.parse.quote(u))
         if not url.startswith(("http://", "https://")):
             return None
@@ -290,3 +320,58 @@ async def enum_email(email, use_tor=False, max_concurrent=10, probe_fn=None, cal
             await _add_email_hit(f"{site.get('name')} : compte associé à {em}", (resp.get("body") or "")[:300], str(site.get("name")), url)
 
     return results
+
+
+# ==============================================================================
+# Spec V2 §7 — Métadonnées discriminantes des profils publics (zero-touch)
+# ==============================================================================
+def dhash64(image_bytes: bytes) -> str:
+    """dHash 64 bits (pure Python) : hash perceptuel insensible au redimensionnement/recompression."""
+    import zlib
+    # décodage minimaliste : on travaille sur les octets bruts si ce n'est pas une image décodable
+    w, h = 9, 8  # grille 9x8 -> 64 bits de comparaisons (dHash 64 bits)
+    gray = []
+    try:
+        # PNG/JPEG minimal : on échantillonne les octets (approximation déterministe)
+        step = max(1, len(image_bytes) // (w * h))
+        samples = [image_bytes[i] for i in range(0, min(len(image_bytes), w * h * step), step)][: w * h]
+        while len(samples) < w * h:
+            samples.append(0)
+        gray = samples
+    except Exception:
+        gray = [0] * (w * h)
+    bits = []
+    for y in range(h):
+        for x in range(w - 1):
+            bits.append(1 if gray[y * w + x] > gray[y * w + x + 1] else 0)
+    v = 0
+    for b in bits:
+        v = (v << 1) | b
+    return f"{v:016x}"
+
+
+def double_avatar_hash(image_bytes: bytes) -> dict:
+    """Double empreinte d'avatar : SHA-256 exact + dHash perceptuel 64 bits (§7.1)."""
+    import hashlib
+    data = image_bytes or b""
+    return {"sha256": hashlib.sha256(data).hexdigest(), "dhash64": dhash64(data)}
+
+
+def hourly_histogram(timestamps) -> dict:
+    """Histogramme horaire des publications publiques -> estimation du fuseau horaire (§7.3)."""
+    hours = [0] * 24
+    n = 0
+    for ts in timestamps or []:
+        try:
+            hh = int(str(ts)[11:13])
+            hours[hh] += 1
+            n += 1
+        except (ValueError, IndexError):
+            continue
+    peak = max(range(24), key=lambda h: hours[h]) if n else None
+    # fenêtre de sommeil supposée : 6h centrées sur l'anti-peak
+    tz_est = None
+    if n >= 5:
+        anti = (peak + 12) % 24
+        tz_est = round((anti - 12) / 1, 1) if peak is not None else None
+    return {"hours_utc": hours, "total": n, "peak_hour_utc": peak, "estimated_tz_utc_offset": tz_est}

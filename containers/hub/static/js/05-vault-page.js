@@ -72,6 +72,8 @@ function renderVaultFindingsPage(reset = false) {
         </div>
         ${f.url ? `<div class="url">${esc(f.url)}</div>` : `<div class="url">${esc(f.value)}</div>`}
         ${f.snippet ? `<div class="snippet" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(f.snippet)}</div>` : ''}
+        ${f.shared_infrastructure ? `<div style="margin:4px 0;padding:4px 8px;border:1px solid var(--warn,#b58900);border-radius:6px;color:var(--warn,#b58900);font-size:0.8rem;">⚠️ Infrastructure partagée/générique${f.warning_reason ? ' — ' + esc(f.warning_reason) : ''}</div>` : ''}
+        ${Array.isArray(f.correlations) && f.correlations.length ? `<div style="margin:4px 0;padding:4px 8px;border:1px solid var(--ok,#2ea043);border-radius:6px;font-size:0.8rem;">🔗 Corrélation déterministe : ${f.correlations.map(c => esc(c.evidence || c.rule || '')).join(' · ')}</div>` : ''}
         <div class="meta">
           <span class="badge b-info">${esc(f.source)}</span>
           ${f.data_type ? `<span class="tree-tag-mini">${esc(f.data_type)}</span>` : ''}
@@ -83,6 +85,8 @@ function renderVaultFindingsPage(reset = false) {
           ${f.url ? `<button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${ak}'))">Web-Check</button>` : ''}
           ${(f.category === 'document' && f.url) ? `<button class="sec sm" onclick="(function(d,b){inspectDocumentForensics(d.url,d.invId,d.target,b)})(_actionStore.get('${ak}'),this)">Forensics</button>` : ''}
           <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivoter</button>
+          <button class="sec sm" style="color:var(--ok,#2ea043);border-color:var(--ok,#2ea043);" onclick="setTriageV2('${esc(f.inv_id || '')}','${esc(f.id || '')}','validated',this)">✓ Valider</button>
+          <button class="sec sm" style="color:var(--bad,#f85149);border-color:var(--bad,#f85149);" onclick="setTriageV2('${esc(f.inv_id || '')}','${esc(f.id || '')}','rejected',this)">✕ Refuser</button>
         </div>
       </div>
     `;
@@ -200,3 +204,30 @@ async function openOfflineArchive(archId, title) {
   document.getElementById('offline-viewer-body').textContent = await r.text();
 }
 
+
+// --- Spec V2 §2 : triage binaire strict (pending/validated/rejected) via triage_service ---
+async function setTriageV2(invId, findingId, status, btn) {
+  if (!findingId) { toast('⚠️ Nœud sans id'); return null; }
+  if (btn && btn.classList) btn.classList.add('is-loading');
+  try {
+    const res = await api('/api/vault/triage/set', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({inv_id: invId, finding_id: findingId, status}),
+    });
+    if (res && res.ok) {
+      toast(status === 'validated' ? '✓ Validé — pivots débloqués' : (status === 'rejected' ? '✕ Refusé — exclu de la file' : '⏳ En attente'));
+      if (typeof renderPersonalTree === 'function') renderPersonalTree();
+      if (document.getElementById('tab-vault') && document.getElementById('tab-vault').classList.contains('active')) loadVault();
+      if (document.getElementById('tab-flux') && document.getElementById('tab-flux').classList.contains('active') && HubState.invId) loadFluxFeed();
+    } else {
+      toast('❌ ' + (res && res.error ? res.error : 'triage impossible'));
+    }
+    return res;
+  } catch (err) {
+    toast('❌ triage : ' + (err && err.message ? err.message : err));
+    return null;
+  } finally {
+    if (btn && btn.classList) btn.classList.remove('is-loading');
+  }
+}

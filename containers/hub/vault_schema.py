@@ -215,6 +215,10 @@ MIGRATION_COLUMNS = (
     ("findings", "profile_hypotheses", "TEXT DEFAULT '[]'"),
     ("findings", "validated_count", "INTEGER DEFAULT 0"),
     ("findings", "triage_state", "TEXT DEFAULT 'untriaged'"),
+    ("findings", "triage_status", "TEXT DEFAULT 'pending'"),
+    ("findings", "shared_infrastructure", "INTEGER DEFAULT 0"),
+    ("findings", "warning_reason", "TEXT DEFAULT ''"),
+    ("relations", "triage_status", "TEXT DEFAULT 'pending'"),
     ("archives", "hmac_seal", "TEXT DEFAULT ''"),
     ("archives", "screenshot_path", "TEXT DEFAULT ''"),
 )
@@ -226,6 +230,7 @@ SECONDARY_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_findings_inv_tier ON findings(inv_id, specificity_tier, confidence DESC)",
     "CREATE INDEX IF NOT EXISTS idx_findings_inv_profile ON findings(inv_id, primary_profile_path, confidence DESC)",
     "CREATE INDEX IF NOT EXISTS idx_findings_inv_triage ON findings(inv_id, triage_state)",
+    "CREATE INDEX IF NOT EXISTS idx_findings_inv_triage_status ON findings(inv_id, triage_status)",
 )
 
 

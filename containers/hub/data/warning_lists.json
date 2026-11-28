@@ -1,0 +1,21 @@
+{
+  "version": "2.0.0",
+  "description": "Référentiel statique d'infrastructures partagées / génériques (spec V2 §6). Toute correspondance -> shared_infrastructure: true + warning_reason sur le nœud de triage. Taille cible < 50 Ko.",
+  "lists": {
+    "shared_cdn_asn": ["AS13335", "AS16509", "AS20940", "AS54113", "AS15169", "AS8075", "AS14618", "AS396982"],
+    "shared_cdn_cidrs": ["104.16.0.0/12", "172.64.0.0/13", "13.32.0.0/15", "52.84.0.0/15", "99.86.0.0/16", "18.64.0.0/10"],
+    "public_dns_resolvers": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "208.67.222.222", "208.67.220.220", "64.6.64.6"],
+    "public_email_providers": ["gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "hotmail.fr", "live.com", "msn.com", "yahoo.com", "yahoo.fr", "proton.me", "protonmail.com", "pm.me", "icloud.com", "me.com", "mac.com", "gmx.com", "gmx.fr", "aol.com", "orange.fr", "wanadoo.fr", "free.fr", "sfr.fr", "laposte.net", "wanadoo.com"],
+    "generic_email_prefixes": ["contact", "admin", "administrator", "info", "support", "noreply", "no-reply", "webmaster", "postmaster", "abuse", "security", "hello", "sales", "marketing", "communication", "presse", "recrutement", "jobs", "compta", "comptabilite", "direction", "dg", "ceo", "owner", "root", "team", "equipe", "staff", "service", "mail", "email", "hi", "bonjour"],
+    "default_favicon_mmh3": {
+      "-247388890": "Nginx Default Page",
+      "116323821": "Apache HTTP Server Default",
+      "-1293291114": "cPanel Default Page",
+      "-305179312": "Cloudflare Error / Default",
+      "-1750766082": "IIS Default Page",
+      "1273184271": "Tomcat Default Page"
+    },
+    "shared_hosting_markers": ["cloudflare", "amazonaws", "googleusercontent", "azurewebsites", "herokuapp", "github.io", "vercel.app", "netlify.app", "pages.dev", "workers.dev", "onrender.com", "railway.app", "firebaseapp", "web.app", "wordpress.com", "blogspot", "wixsite", "1and1", "ovh", "gandi"],
+    "generic_tls_issuers": ["R3", "R10", "R11", "E1", "E5", "E6", "WE1", "Google Trust Services", "Sectigo Limited", "Let's Encrypt"]
+  }
+}
