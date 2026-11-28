@@ -1002,6 +1002,11 @@ def classify_and_tag(
     qual_tags = list(details["qual_tags"])
     matched_qualifiers = list(details["matched_qualifiers"])
 
+    # Garde-fou anti-faux positifs pour les pseudonymes dérivés (P1)
+    parsed_custom = parse_tags_field(custom_tags) if custom_tags else []
+    if "qual:derived_variant" in parsed_custom and not matched_qualifiers:
+        anchor_score = min(anchor_score, 0.74)
+
     # Pénalité annuaire générique pour les cibles non-annuaire (réduit le bruit)
     host = extract_host(url)
     if host and any(dh in host for dh in DIRECTORY_NOISE_HOSTS) and anchor_score < 0.85:
@@ -1042,6 +1047,72 @@ def classify_and_tag(
         "matched_qualifiers": matched_qualifiers,
         "tags": sorted(all_tags),
     }
+
+
+def generate_identity_variants(target_spec, max_variants=8):
+    """
+    P1 — Générateur déterministe de permutations d'identifiants à partir d'une cible nominative
+    (100 % stdlib, sans appel externe).
+    Actif uniquement si `kind == "person"` et qu'aucun `@pseudo` explicite n'a été fourni.
+    """
+    if not isinstance(target_spec, dict):
+        return []
+    if target_spec.get("kind") != "person":
+        return []
+    if target_spec.get("usernames"):
+        return []
+
+    core_tokens = [t for t in (target_spec.get("core_tokens") or []) if len(t) >= 2]
+    if len(core_tokens) < 2:
+        return []
+
+    first = core_tokens[0]
+    last = "".join(core_tokens[1:])  # compacte un éventuel nom composé
+    max_v = max(1, min(16, int(max_variants or 8)))
+
+    raw_candidates = [
+        # Rang 1 : formats professionnels / standards
+        (f"{first}.{last}", "first_dot_last", 0.78),
+        (f"{first}{last}", "first_last", 0.76),
+        (f"{first[0]}{last}", "initial_last", 0.74),
+        (f"{first}_{last}", "first_underscore_last", 0.72),
+        # Rang 2 : formats inversés
+        (f"{last}.{first}", "last_dot_first", 0.68),
+        (f"{last}{first[0]}", "last_initial", 0.66),
+    ]
+
+    # Rang 3 : variantes qualifiées par indice numérique (année ou code postal)
+    years = target_spec.get("years") or []
+    if years:
+        y_full = str(years[0])
+        yy = y_full[-2:]
+        raw_candidates.extend([
+            (f"{first}.{last}{yy}", "first_dot_last_yy", 0.74),
+            (f"{first[0]}{last}{yy}", "initial_last_yy", 0.72),
+            (f"{first}{last}{y_full}", "first_last_year", 0.70),
+        ])
+
+    postal_codes = target_spec.get("postal_codes") or []
+    if postal_codes:
+        dept = str(postal_codes[0])[:2]
+        raw_candidates.append((f"{first}{last}{dept}", "first_last_dept", 0.69))
+
+    variants = []
+    seen = set()
+    for uname, pattern, prior in raw_candidates:
+        u_clean = uname.strip().lower()
+        if len(u_clean) < 3 or len(u_clean) > 40 or u_clean in seen:
+            continue
+        seen.add(u_clean)
+        variants.append({
+            "username": u_clean,
+            "pattern": pattern,
+            "prior_confidence": prior,
+            "requires_corroboration": True,
+        })
+        if len(variants) >= max_v:
+            break
+    return variants
 
 
 def extract_context_markers(finding):

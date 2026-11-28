@@ -6,6 +6,7 @@ puis nettoie immédiatement le fichier temporaire.
 100 % bibliothèque standard Python 3.11.
 """
 
+import io
 import json
 import os
 import re
@@ -150,6 +151,43 @@ def inspect_document(url, max_bytes=15728640):
         }
 
 
+def compute_avatar_dhash(url):
+    """
+    P4 — Calcule l'empreinte perceptuelle dHash 64-bit (gradient horizontal 9x8) d'un avatar.
+    Téléchargement plafonné à 2 Mo via le tunnel VPN (timeout 8s).
+    """
+    u = (url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return {"ok": False, "error": "URL d'avatar invalide."}
+    try:
+        from PIL import Image
+    except ImportError:
+        return {"ok": False, "error": "Pillow indisponible dans osint-forensics."}
+
+    try:
+        req = urllib.request.Request(
+            u,
+            headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"},
+        )
+        with _DIRECT_OPENER.open(req, timeout=8) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+        if not raw:
+            return {"ok": False, "error": "Image vide."}
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+            gray = img.convert("L").resize((9, 8))
+            pixels = list(gray.getdata())
+            bits = 0
+            for y in range(8):
+                row_off = y * 9
+                for x in range(8):
+                    if pixels[row_off + x] > pixels[row_off + x + 1]:
+                        bits |= 1 << (y * 8 + x)
+            return {"ok": True, "dhash": f"{bits:016x}", "width": w, "height": h}
+    except Exception as exc:
+        return {"ok": False, "error": f"Calcul dHash impossible ({exc})"}
+
+
 class ForensicsHandler(BaseHTTPRequestHandler):
     def _send_json(self, payload, status=200):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -170,7 +208,7 @@ class ForensicsHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send_json({"ok": True, "tools": ["exiftool", "pdftotext", "tesseract"]})
+            self._send_json({"ok": True, "tools": ["exiftool", "pdftotext", "tesseract", "dhash"]})
             return
         self._send_json({"error": "Not found"}, status=404)
 
@@ -178,6 +216,10 @@ class ForensicsHandler(BaseHTTPRequestHandler):
         body = self._read_json()
         if self.path == "/inspect":
             res = inspect_document(body.get("url", ""), max_bytes=body.get("max_bytes", 15728640))
+            self._send_json(res)
+            return
+        if self.path == "/avatar-hash":
+            res = compute_avatar_dhash(body.get("url", ""))
             self._send_json(res)
             return
         self._send_json({"error": "Not found"}, status=404)

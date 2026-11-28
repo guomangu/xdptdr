@@ -42,6 +42,8 @@ STRONG_RELATION_TYPES = {
     "USES_TECH",
     "PIVOTED_FROM",
     "CORROBORATES",
+    "SHARES_AVATAR",
+    "AFFILIATED_WITH",
 }
 
 _CACHE_LOCK = threading.Lock()
@@ -326,12 +328,126 @@ def _corroboration_key(item):
 
 
 # ==============================================================================
-# Résolution des Identités / Sujets (P1) par Union-Find
+# P2 — Similarité Jaro-Winkler, First-Token Lock & Détection de Contradictions
+# ==============================================================================
+def jaro_similarity(s1, s2):
+    """Calcule la similarité de Jaro ∈ [0.0, 1.0] en Python pur."""
+    a = str(s1 or "")
+    b = str(s2 or "")
+    if a == b:
+        return 1.0 if a else 0.0
+    la, lb = len(a), len(b)
+    if la == 0 or lb == 0:
+        return 0.0
+
+    match_dist = max(0, max(la, lb) // 2 - 1)
+    a_matched = [False] * la
+    b_matched = [False] * lb
+
+    matches = 0
+    for i in range(la):
+        lo = max(0, i - match_dist)
+        hi = min(lb, i + match_dist + 1)
+        for j in range(lo, hi):
+            if not b_matched[j] and a[i] == b[j]:
+                a_matched[i] = True
+                b_matched[j] = True
+                matches += 1
+                break
+    if matches == 0:
+        return 0.0
+
+    transpositions = 0
+    k = 0
+    for i in range(la):
+        if a_matched[i]:
+            while not b_matched[k]:
+                k += 1
+            if a[i] != b[k]:
+                transpositions += 1
+            k += 1
+
+    t = transpositions / 2.0
+    return (matches / la + matches / lb + (matches - t) / matches) / 3.0
+
+
+def jaro_winkler_similarity(s1, s2, p=0.1):
+    """Calcule la similarité de Jaro-Winkler J_w ∈ [0.0, 1.0] (l ∈ [0, 4], p = 0.1)."""
+    a = taxonomy.normalize_text(s1)
+    b = taxonomy.normalize_text(s2)
+    j = jaro_similarity(a, b)
+    if j <= 0.0:
+        return 0.0
+    prefix = 0
+    for ca, cb in zip(a[:4], b[:4]):
+        if ca == cb:
+            prefix += 1
+        else:
+            break
+    return round(min(1.0, j + prefix * p * (1.0 - j)), 6)
+
+
+def names_compatible_jaro_winkler(name_a, name_b, threshold=0.88):
+    """
+    Compare deux identités nominatives avec Jaro-Winkler + First-Token Lock :
+    - Autorise les abréviations d'initiale (`J. Dupont` <-> `Jean Dupont`).
+    - Rejette strictement deux prénoms distincts (`Pierre Martin` vs `Paul Martin`) si J_w(p_A, p_B) < 0.85.
+    """
+    na = taxonomy.normalize_text(name_a)
+    nb = taxonomy.normalize_text(name_b)
+    if not na or not nb:
+        return False
+    ta = [t for t in re.split(r"[^a-z0-9]+", na) if t]
+    tb = [t for t in re.split(r"[^a-z0-9]+", nb) if t]
+    if len(ta) < 2 or len(tb) < 2:
+        return jaro_winkler_similarity(na, nb) >= threshold
+
+    pa, la_str = ta[0], " ".join(ta[1:])
+    pb, lb_str = tb[0], " ".join(tb[1:])
+
+    # First-Token Lock
+    is_abbrev = (len(pa) == 1 and pb.startswith(pa)) or (len(pb) == 1 and pa.startswith(pb))
+    if not is_abbrev:
+        if len(pa) > 1 and len(pb) > 1 and jaro_winkler_similarity(pa, pb) < 0.85:
+            return False
+        return jaro_winkler_similarity(na, nb) >= threshold
+
+    # Si initiale compatible, exiger un nom de famille très proche
+    return jaro_winkler_similarity(la_str, lb_str) >= 0.90
+
+
+_BIRTH_YEAR_CTX_RE = re.compile(r"(?:n[eé]e?\s+(?:en\s+)?|born\s+(?:in\s+)?|\()\b((?:19[3-9]\d|20[01]\d))\b", re.IGNORECASE)
+
+
+def _extract_factual_attrs(item):
+    """Extrait les attributs factuels (année de naissance explicite, lieux) pour détecter les contradictions."""
+    text = f"{item.get('title', '')} {item.get('snippet', '')}"
+    norm = taxonomy.normalize_text(text)
+    years = {int(y) for y in _BIRTH_YEAR_CTX_RE.findall(text)}
+    locs = {tok for tok in re.split(r"[^a-z0-9]+", norm) if tok in taxonomy.KNOWN_LOCATIONS}
+    return years, locs
+
+
+def _has_factual_conflict(attrs_a, attrs_b):
+    """Détecte une contradiction temporelle (|y1 - y2| > 1) ou géographique forte sans intersection."""
+    years_a, locs_a = attrs_a
+    years_b, locs_b = attrs_b
+    if years_a and years_b:
+        if min(abs(ya - yb) for ya in years_a for yb in years_b) > 1:
+            return True
+    if locs_a and locs_b and not (locs_a & locs_b):
+        # Contradiction géographique forte si chaque profil est ancré sur une ville distincte
+        return True
+    return False
+
+
+# ==============================================================================
+# Résolution des Identités / Sujets (P1) par Union-Find avec gestion CONFLICTS_WITH
 # ==============================================================================
 def resolve_identity_clusters(fam_items, relations, family_key="family:ecosystem", target_spec=None):
     """
     Regroupe les findings d'une même famille en identités / sujets résolus (P1)
-    via Union-Find (DSU).
+    via Union-Find (DSU) enrichi par Jaro-Winkler (First-Token Lock) et blocage `CONFLICTS_WITH`.
     """
     if not fam_items:
         return []
@@ -340,12 +456,44 @@ def resolve_identity_clusters(fam_items, relations, family_key="family:ecosystem
     by_id = {x["id"]: x for x in fam_items}
     dsu = _DisjointSet(ids)
 
-    # 1. Fusionner via les relations explicites entre membres de la famille
+    # Pré-calcul des attributs factuels et des conflits explicites (relations CONFLICTS_WITH)
+    comp_attrs = {x["id"]: _extract_factual_attrs(x) for x in fam_items}
+    explicit_conflicts = {x["id"]: set() for x in fam_items}
     for rel in relations or ():
         s = rel.get("src_finding_id")
         d = rel.get("dst_finding_id")
-        if s in by_id and d in by_id and s != d:
-            dsu.union(s, d)
+        if str(rel.get("relation_type") or "").upper() == "CONFLICTS_WITH" and s in by_id and d in by_id:
+            explicit_conflicts[s].add(d)
+            explicit_conflicts[d].add(s)
+
+    def _safe_union(a, b, check_factual=True):
+        ra, rb = dsu.find(a), dsu.find(b)
+        if ra == rb:
+            return False
+        # Vérifier conflit explicite CONFLICTS_WITH entre les deux composantes
+        if rb in explicit_conflicts[ra] or ra in explicit_conflicts[rb]:
+            return False
+        # Vérifier contradiction factuelle (année de naissance ou lieu incompatible)
+        if check_factual and _has_factual_conflict(comp_attrs[ra], comp_attrs[rb]):
+            explicit_conflicts[ra].add(rb)
+            explicit_conflicts[rb].add(ra)
+            return False
+        dsu.union(ra, rb)
+        new_r = dsu.find(ra)
+        other_r = rb if new_r == ra else ra
+        ya, la = comp_attrs[new_r]
+        yb, lb = comp_attrs[other_r]
+        comp_attrs[new_r] = (ya | yb, la | lb)
+        explicit_conflicts[new_r] |= explicit_conflicts[other_r]
+        return True
+
+    # 1. Fusionner via les relations explicites fortes (hors CONFLICTS_WITH)
+    for rel in relations or ():
+        s = rel.get("src_finding_id")
+        d = rel.get("dst_finding_id")
+        rtype = str(rel.get("relation_type") or "").upper()
+        if s in by_id and d in by_id and s != d and rtype != "CONFLICTS_WITH":
+            _safe_union(s, d, check_factual=(family_key == "family:homonym"))
 
     # 2. Fusionner via les pivots techniques forts partagés
     pivot_groups = {}
@@ -357,15 +505,15 @@ def resolve_identity_clusters(fam_items, relations, family_key="family:ecosystem
         if len(fids) >= 2:
             first = fids[0]
             for other in fids[1:]:
-                dsu.union(first, other)
+                _safe_union(first, other, check_factual=(family_key == "family:homonym"))
 
     # 3. Dans family:direct, fusionner tous les éléments ancrés directement sur la cible principale
     if family_key == "family:direct" and target_spec and target_spec.get("clean"):
         first_id = ids[0]
         for other_id in ids[1:]:
-            dsu.union(first_id, other_id)
+            _safe_union(first_id, other_id, check_factual=False)
 
-    # 4. Dans family:homonym, regrouper par marqueurs contextuels discriminants (ville, org, plateforme)
+    # 4. Dans family:homonym, regrouper par marqueurs contextuels + similarité Jaro-Winkler (First-Token Lock)
     if family_key == "family:homonym":
         ctx_groups = {}
         for x in fam_items:
@@ -375,7 +523,16 @@ def resolve_identity_clusters(fam_items, relations, family_key="family:ecosystem
             if 2 <= len(fids) <= 40:
                 first = fids[0]
                 for other in fids[1:]:
-                    dsu.union(first, other)
+                    _safe_union(first, other, check_factual=True)
+
+        # Fusion de variantes nominatives compatibles (ex: "Jean Dupont" <-> "J. Dupont") si non conflictuelles
+        if len(fam_items) <= 60:
+            for i in range(len(fam_items)):
+                ti = fam_items[i].get("title") or fam_items[i].get("value") or ""
+                for j in range(i + 1, len(fam_items)):
+                    tj = fam_items[j].get("title") or fam_items[j].get("value") or ""
+                    if names_compatible_jaro_winkler(ti, tj, threshold=0.90):
+                        _safe_union(fam_items[i]["id"], fam_items[j]["id"], check_factual=True)
 
     # 5. Collecter les composantes connexes
     comp_map = {}

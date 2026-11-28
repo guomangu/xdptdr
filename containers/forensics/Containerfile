@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apk add --no-cache \
       python3 \
+      py3-pillow \
       exiftool \
       poppler-utils \
       tesseract-ocr \

@@ -76,6 +76,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `GET` | `/api/investigations/<id>/export?format=md\|json` | Export hiérarchique (arbre récursif + sommaire + annexe homonymes/bruit en `.md` ; clé `hierarchical_tree` en `.json`) scellé **HMAC-SHA256**. |
 | `POST` | `/api/investigations/notes` / `delete` | Mise à jour atomique des notes ou suppression d'un dossier. |
 | `GET` / `POST` | `/api/settings/apikeys` | Gestion masquée (`••••1234`) de `hub-data/api_keys.json` (`0600`) + synchro automatique SpiderFoot. |
+| `GET` / `POST` | `/api/cache/stats` / `/api/cache/clear` | Statistiques et purge optionnelle du cache persistant `external_call_cache` (SearXNG, SOCMINT, Web-Check, Forensics). |
 | `GET` / `POST` | `/api/spiderfoot/*` & `/api/sentinel/*` | Ponts transparents vers SpiderFoot (`:5001`) et Sentinel dVPN (`:3845`). |
 | `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **6 outils** : `osint_search_vault`, `osint_get_tree`, `osint_investigate`, `osint_archive_url`, `osint_get_correlations` (inclut `tree_stats`), `osint_vpn_rotate`. |
 
@@ -94,7 +95,8 @@ findings(
   cluster_id TEXT DEFAULT '',
   data_type TEXT DEFAULT 'type:web_page',
   data_domain TEXT DEFAULT 'domain:web_presence',
-  anchor_score REAL DEFAULT 0.50
+  anchor_score REAL DEFAULT 0.50,
+  avatar_dhash TEXT DEFAULT ''
 );
 -- Index : idx_findings_cat, idx_findings_inv, idx_findings_target,
 --         idx_findings_inv_family(inv_id, family, confidence DESC),
@@ -127,6 +129,13 @@ autopivot_history(
   depth INTEGER DEFAULT 1, score REAL DEFAULT 0.0, findings_added INTEGER DEFAULT 0,
   created_at TEXT NOT NULL, UNIQUE(inv_id, entity_norm)
 );
+
+-- Cache persistant des appels externes réussis (SearXNG, Maigret, Holehe, Web-Check, Forensics)
+external_call_cache(
+  call_key TEXT PRIMARY KEY, engine TEXT NOT NULL, query_norm TEXT NOT NULL,
+  response_json TEXT NOT NULL, result_count INTEGER DEFAULT 0,
+  created_at TEXT NOT NULL, hit_count INTEGER DEFAULT 0, last_hit_at TEXT NOT NULL
+);
 ```
 
 ---
@@ -134,11 +143,12 @@ autopivot_history(
 ## 5. Commandes de validation obligatoires pour les agents IA
 
 ```bash
-# 1. Contrôle syntaxique complet (shell + Python)
+# 1. Contrôle syntaxique complet (shell + Python) + suite de tests unitaires
 bash -n osint-stack.sh
 sh -n sentinel-entrypoint.sh
 python3 -m py_compile containers/hub/*.py containers/sentinel/webui.py containers/socmint/worker.py containers/renderer/renderer.py containers/forensics/forensics.py
-find containers -name "__pycache__" -exec rm -rf {} +
+python3 -m unittest discover -s tests -v
+find containers tests -name "__pycache__" -exec rm -rf {} +
 podman-compose -f compose.yml config >/dev/null
 
 # 2. Rebuild & redéploiement du Hub

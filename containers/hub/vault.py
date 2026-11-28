@@ -221,7 +221,8 @@ def init_db():
                     cluster_id TEXT DEFAULT '',
                     data_type TEXT DEFAULT 'type:web_page',
                     data_domain TEXT DEFAULT 'domain:web_presence',
-                    anchor_score REAL DEFAULT 0.50
+                    anchor_score REAL DEFAULT 0.50,
+                    avatar_dhash TEXT DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_findings_cat ON findings(category);
                 CREATE INDEX IF NOT EXISTS idx_findings_inv ON findings(inv_id);
@@ -282,6 +283,18 @@ def init_db():
                     UNIQUE(inv_id, entity_norm)
                 );
                 CREATE INDEX IF NOT EXISTS idx_autopivot_inv ON autopivot_history(inv_id);
+
+                CREATE TABLE IF NOT EXISTS external_call_cache (
+                    call_key TEXT PRIMARY KEY,
+                    engine TEXT NOT NULL,
+                    query_norm TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    result_count INTEGER DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    hit_count INTEGER DEFAULT 0,
+                    last_hit_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_call_cache_engine ON external_call_cache(engine, created_at DESC);
             """)
             # Migrations idempotentes pour bases existantes
             _ensure_column(conn, "findings", "confidence", "REAL DEFAULT 0.85")
@@ -291,6 +304,7 @@ def init_db():
             _ensure_column(conn, "findings", "data_type", "TEXT DEFAULT 'type:web_page'")
             _ensure_column(conn, "findings", "data_domain", "TEXT DEFAULT 'domain:web_presence'")
             _ensure_column(conn, "findings", "anchor_score", "REAL DEFAULT 0.50")
+            _ensure_column(conn, "findings", "avatar_dhash", "TEXT DEFAULT ''")
             _ensure_column(conn, "archives", "hmac_seal", "TEXT DEFAULT ''")
             _ensure_column(conn, "archives", "screenshot_path", "TEXT DEFAULT ''")
 
@@ -386,6 +400,66 @@ def _infer_relation_type(target, category, value, custom_rel=""):
     return "RELATED_SOURCE"
 
 
+def hamming_distance_hex(h1, h2):
+    """Distance de Hamming entre deux empreintes dHash hexadécimales 64-bit."""
+    try:
+        v1 = int(str(h1).strip(), 16)
+        v2 = int(str(h2).strip(), 16)
+    except (ValueError, TypeError):
+        return 64
+    return (v1 ^ v2).bit_count()
+
+
+def _correlate_avatar_dhash_in_conn(conn, inv_id, fid, dhash_hex, now):
+    """Crée automatiquement des arêtes SHARES_AVATAR lorsque d_H(h1, h2) <= 6 (similarité > 90%)."""
+    dh = str(dhash_hex or "").strip().lower()
+    if len(dh) != 16:
+        return 0
+    rows = conn.execute(
+        "SELECT id, inv_id, avatar_dhash FROM findings WHERE id != ? AND avatar_dhash != '' AND avatar_dhash IS NOT NULL",
+        (fid,),
+    ).fetchall()
+    linked = 0
+    rel_inv = inv_id or "global"
+    for r in rows:
+        dist = hamming_distance_hex(dh, r["avatar_dhash"])
+        if dist <= 6:
+            conf = round(1.0 - dist / 64.0, 3)
+            ev = f"dHash Hamming={dist} ({dh} ~ {r['avatar_dhash']})"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO relations
+                (inv_id, src_finding_id, relation_type, dst_finding_id, confidence, evidence, created_at)
+                VALUES (?, ?, 'SHARES_AVATAR', ?, ?, ?, ?)
+                """,
+                (rel_inv, fid, r["id"], conf, ev, now),
+            )
+            linked += 1
+    return linked
+
+
+def link_avatar_dhash(finding_id, dhash_hex):
+    """Associe un dHash 64-bit à un finding existant et corrèle automatiquement par distance de Hamming."""
+    init_db()
+    dh = str(dhash_hex or "").strip().lower()
+    if not finding_id or len(dh) != 16:
+        return {"ok": False, "linked": 0}
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT inv_id FROM findings WHERE id = ?", (finding_id,)).fetchone()
+            if not row:
+                return {"ok": False, "linked": 0}
+            conn.execute("UPDATE findings SET avatar_dhash = ? WHERE id = ?", (dh, finding_id))
+            linked = _correlate_avatar_dhash_in_conn(conn, row["inv_id"], finding_id, dh, now)
+            conn.commit()
+        finally:
+            conn.close()
+    tree_engine.invalidate_tree_cache()
+    return {"ok": True, "linked": linked}
+
+
 def store_findings(inv_id, target, items):
     """Insère, enrichit (taxonomie multi-axes + anchor_score), indexe FTS5 et extrait les triplets relationnels."""
     init_db()
@@ -454,17 +528,18 @@ def store_findings(inv_id, target, items):
                 dedup_key = hashlib.sha256(dedup_src.encode("utf-8")).hexdigest()[:32]
                 fid = uuid.uuid4().hex[:12]
                 tags_serialized = taxonomy.serialize_tags(tags)
+                avatar_dhash = str(item.get("avatar_dhash", "") or "").strip().lower()[:16]
 
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO findings
-                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, inv_id, target, source, category, tags, title, value, url, snippet, engine, created_at, archive_id, dedup_key, confidence, observed_at, family, cluster_id, data_type, data_domain, anchor_score, avatar_dhash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         fid, inv_id, target, source, cat, tags_serialized, title, value, url, snippet,
                         engine, now, arch_id, dedup_key, confidence, observed_at,
-                        family, "", data_type, data_domain, anchor_score,
+                        family, "", data_type, data_domain, anchor_score, avatar_dhash,
                     ),
                 )
                 if cur.rowcount > 0:
@@ -476,6 +551,8 @@ def store_findings(inv_id, target, items):
                         "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
                         ("finding", actual_fid, target, cat, title or value, fts_content),
                     )
+                    if avatar_dhash:
+                        _correlate_avatar_dhash_in_conn(conn, inv_id, actual_fid, avatar_dhash, now)
                 else:
                     existing = conn.execute("SELECT id FROM findings WHERE dedup_key = ?", (dedup_key,)).fetchone()
                     actual_fid = existing["id"] if existing else fid
@@ -1154,7 +1231,17 @@ def get_vault_stats():
                 "SELECT category, COUNT(*) AS c FROM findings WHERE source != 'target_root' GROUP BY category"
             ).fetchall()
             by_cat = {r["category"]: r["c"] for r in rows}
-            return {"findings": total_f, "archives": total_a, "relations": total_r, "by_category": by_cat}
+            cache_row = conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(hit_count), 0) AS h FROM external_call_cache"
+            ).fetchone()
+            return {
+                "findings": total_f,
+                "archives": total_a,
+                "relations": total_r,
+                "by_category": by_cat,
+                "cached_calls": cache_row["c"] if cache_row else 0,
+                "cache_hits": cache_row["h"] if cache_row else 0,
+            }
         finally:
             conn.close()
 
@@ -1576,6 +1663,110 @@ def record_autopivot_entity(inv_id, entity_raw, entity_type, depth=1, score=0.0,
                 (inv_id, entity_norm, str(entity_raw)[:200], str(entity_type)[:40], int(depth), float(score), int(findings_added), now),
             )
             conn.commit()
+        finally:
+            conn.close()
+
+
+# ==============================================================================
+# Cache Persistant des Appels Externes (SearXNG, SOCMINT, Web-Check, Forensics)
+# ==============================================================================
+def _make_call_cache_key(engine, *parts):
+    norm_parts = [taxonomy.normalize_text(p) for p in parts]
+    raw = f"{engine.strip().lower()}|" + "|".join(norm_parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40], raw[:300]
+
+
+def get_cached_call(engine, *parts):
+    """Retourne le résultat JSON mis en cache d'un appel externe déjà effectué (ou None)."""
+    init_db()
+    ckey, _ = _make_call_cache_key(engine, *parts)
+    now = _utc_now_iso()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            row = conn.execute(
+                "SELECT response_json FROM external_call_cache WHERE call_key = ?",
+                (ckey,),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "UPDATE external_call_cache SET hit_count = hit_count + 1, last_hit_at = ? WHERE call_key = ?",
+                (now, ckey),
+            )
+            conn.commit()
+            try:
+                data = json.loads(row["response_json"])
+                if isinstance(data, dict):
+                    data["cached"] = True
+                return data
+            except Exception:
+                return None
+        finally:
+            conn.close()
+
+
+def put_cached_call(engine, response_dict, result_count, *parts):
+    """Persiste la réponse réussie d'un appel externe pour ne jamais le refaire inutilement."""
+    init_db()
+    if not isinstance(response_dict, dict):
+        return
+    ckey, qnorm = _make_call_cache_key(engine, *parts)
+    now = _utc_now_iso()
+    payload = json.dumps(response_dict, ensure_ascii=False)
+    # Limiter la taille stockée par entrée à 400 Ko pour préserver la base SQLite
+    if len(payload) > 400_000:
+        return
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                """
+                INSERT INTO external_call_cache
+                (call_key, engine, query_norm, response_json, result_count, created_at, hit_count, last_hit_at)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(call_key) DO UPDATE SET
+                    response_json = excluded.response_json,
+                    result_count = excluded.result_count,
+                    created_at = excluded.created_at,
+                    last_hit_at = excluded.last_hit_at
+                """,
+                (ckey, str(engine)[:40], qnorm, payload, int(result_count or 0), now, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_call_cache_stats():
+    """Retourne les statistiques détaillées du cache d'appels externes par moteur."""
+    init_db()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute(
+                "SELECT engine, COUNT(*) AS calls, COALESCE(SUM(hit_count), 0) AS hits FROM external_call_cache GROUP BY engine"
+            ).fetchall()
+            by_engine = {r["engine"]: {"calls": r["calls"], "hits": r["hits"]} for r in rows}
+            total_calls = sum(v["calls"] for v in by_engine.values())
+            total_hits = sum(v["hits"] for v in by_engine.values())
+            return {"ok": True, "total_calls": total_calls, "total_hits": total_hits, "by_engine": by_engine}
+        finally:
+            conn.close()
+
+
+def clear_call_cache(engine=""):
+    """Vide le cache d'appels externes (globalement ou pour un moteur spécifique)."""
+    init_db()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            if engine:
+                cur = conn.execute("DELETE FROM external_call_cache WHERE engine = ?", (engine,))
+            else:
+                cur = conn.execute("DELETE FROM external_call_cache")
+            conn.commit()
+            return {"ok": True, "deleted": cur.rowcount}
         finally:
             conn.close()
 

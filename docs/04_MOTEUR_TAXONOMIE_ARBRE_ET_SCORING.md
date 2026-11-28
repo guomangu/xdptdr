@@ -86,9 +86,11 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
 
 ## 4. Résolution d'identités ($P_1$) & Arbre Récursif Multi-Paliers ($P_2 \dots P_{N}$)
 
-1. **Union-Find (DSU) (`resolve_identity_clusters`)** :
-   - Fusionne les découvertes d'une même famille partageant des relations fortes ou pivots techniques.
-   - Dans `family:homonym`, utilise `taxonomy.extract_context_markers(finding)` (slugs sociaux, organisations `"chez X"`, `"— X"`, domaines) pour regrouper chaque homonyme dans un cluster distinct (`cluster_homonym_1`, `cluster_homonym_2`…).
+1. **Union-Find (DSU) (`resolve_identity_clusters`) avec Jaro-Winkler, *First-Token Lock* & `CONFLICTS_WITH`** :
+   - Fusionne les découvertes d'une même famille partageant des relations fortes (`SHARES_AVATAR`, `AFFILIATED_WITH`, `PIVOTED_FROM`…) ou pivots techniques.
+   - Similarité de **Jaro-Winkler** ($J_w$) avec **First-Token Lock** (`names_compatible_jaro_winkler`) : autorise les initiales (`J. Dupont` ↔ `Jean Dupont`), mais interdit strictement de fusionner deux prénoms distincts (`Pierre Martin` vs `Paul Martin`, $J_w(p_A, p_B) < 0{,}85$).
+   - **Détection de contradictions factuelles (`CONFLICTS_WITH`)** : bloque toute fusion DSU entre deux profils ayant des années de naissance incompatibles ($|y_1 - y_2| > 1$), des localisations incompatibles sans intersection, ou une arête explicite `CONFLICTS_WITH`.
+   - **Permutations & Enrichissements nominatifs (P1/P4/P5/P6)** : `generate_identity_variants` (jusqu'à 8 variantes avec garde-fou `qual:derived_variant` plafonné à $0{,}74$), pivot passif **Gravatar v3** (SHA-256 + MD5 + comptes vérifiés), empreinte perceptuelle **`dHash` 64-bit** (`POST /avatar-hash` sur `osint-forensics` → `SHARES_AVATAR` si distance de Hamming $d_H \le 6$), connecteurs Open Data (**API Entreprises `gouv.fr`** + **ORCID**) et **auto-rotation VPN** protégée par verrou sur `HTTP 429`/CAPTCHA SearXNG.
 2. **Partitionnement $P_2$ (`domain:*`) puis récursion dynamique $P_3 \dots P_{\text{max\_depth}}$ (`partition_recursive`)** :
    - Si $|E| > \text{min\_split\_size}$ (défaut `6`) et `depth < max_depth` (défaut `7`), évalue les 6 extracteurs non encore utilisés sur la branche (`by_data_type`, `by_platform_or_host`, `by_url_prefix`, `by_temporal_bucket`, `by_source_engine`, `by_confidence_band`).
    - Rejette les partitions triviales ($k \le 1$ ou $k = |E|$) et sélectionne l'axe maximisant l'**entropie de Shannon normalisée** :
@@ -98,7 +100,10 @@ Implémenté dans `tree_engine.enrich_and_score_findings` :
    - Fusionne tout nœud interne (sous $P_0$) à enfant unique sans feuille directe (`A → B`), tout en préservant `cluster_id`, `primary_finding_id`, `primary_target` et `urls` pour les actions contextuelles de l'UI.
 4. **Cache LRU borné** : `_TREE_CACHE` (`OrderedDict`, max 16 entrées, verrou `_CACHE_LOCK`), invalidé par `invalidate_tree_cache()` à chaque écriture SQLite.
 5. **Boucle de symbiose automatique & Auto-Pivot récursif multi-niveaux** :
-   - **Auto-Pivot récursif (`extract_pivot_candidates` + `start_autopivot`)** : extrait les pivots multi-types (pseudos de profils sociaux/code avec nettoyage des suffixes LinkedIn/Facebook, e-mails, domaines propres hors plateformes génériques, Analytics IDs, auteurs EXIF, IPs), calcule une probabilité composite pondérée (`fam_weight * confidence * type_weight + bonus corroboration`), déduplique contre `autopivot_history`, exécute les niveaux `1..max_depth` (croisant SearXNG + SOCMINT + Web-Check), relie chaque découverte via `PIVOTED_FROM` au finding parent, puis lance `vault.reclassify_investigation(inv_id)` entre chaque niveau pour propager $S_{\text{graph}}$ par BFS.
+   - **Auto-Pivot récursif centré sur l'identité (`extract_pivot_candidates` + `start_autopivot`)** :
+     - **Ne cherche JAMAIS un site/domaine tiers seul** lors d'une enquête d'identité (`person`/`username`/`email`) : les plateformes génériques (`linkedin.com`, `facebook.com`, `wikipedia.org`, `118000.fr`, `dna.fr`, `societe.com`…) sont exclues, un site tiers non générique est requêté en `site:<domaine> "<identité>"` (`site_scoped`), et seul un domaine personnel contenant le nom de la cible est audité en tant que `domain`.
+     - Extrait les indices d'identité **même quand l'URL est opaque** : `@handles` dans les titres/snippets, pseudos nettoyés des URLs sociales/forges, e-mails, organisations/entreprises/écoles (`org_context` requêté en `"<identité>" "<organisation>"`), Analytics IDs et auteurs EXIF.
+     - **Cache persistant global (`external_call_cache`)** : tous les appels réussis (SearXNG, Maigret, Holehe, Web-Check, Forensics) sont sauvegardés dans SQLite et servis en < 1 ms lors de tout appel identique ultérieur.
    - **Enrichissements externes** (`sync-spiderfoot`, `webcheck`, `forensics/inspect`, `socmint/lookup`, fusion graphe) : déclenchent automatiquement `reclassify_investigation(inv_id)` et `refreshActiveViews()` côté UI.
    - **Archivage en lot (`archive_batch_async`)** : n'active Web-Check automatique que si la cible est un domaine correspondant à l'hôte archivé, empêchant toute pollution d'une enquête personne par des SAN TLS de sites tiers.
 

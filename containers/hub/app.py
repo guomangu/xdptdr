@@ -5,6 +5,7 @@ Pont central entre Sentinel dVPN (:3845), SpiderFoot (:5001), SearXNG (:8080) et
 Bibliothèque standard Python uniquement (zéro dépendance externe).
 """
 
+import hashlib
 import json
 import os
 import re
@@ -44,6 +45,9 @@ _AUTOPIVOT_STATE = {}
 _INV_LOCK = threading.Lock()
 _ACTIVITY_LOCK = threading.Lock()
 _ACTIVITY_LOG = []
+_VPN_ROTATE_LOCK = threading.Lock()
+_LAST_VPN_ROTATE_TS = 0.0
+_SEARX_EMPTY_STREAK = 0
 
 
 def log_activity(component, message, level="info"):
@@ -235,7 +239,78 @@ def extract_entities(results):
     }
 
 
-def searxng_search(query, categories="general", engines=""):
+def run_webcheck_cached(url, timeout=6.0, force_refresh=False):
+    """Exécute Web-Check avec cache persistant SQLite par hôte pour éviter les appels redondants."""
+    host = taxonomy.extract_host(url) or str(url).strip().lower()
+    if not force_refresh and host:
+        cached = vault.get_cached_call("webcheck", host)
+        if cached is not None:
+            log_activity("cache", f"[CACHE] webcheck '{host}' réutilisé (appel économisé)")
+            return cached
+    wc = webcheck.run_webcheck(url, timeout=timeout)
+    if wc.get("ok") and host:
+        vault.put_cached_call("webcheck", wc, len((wc.get("tls") or {}).get("san") or []), host)
+    return wc
+
+
+def _is_searx_saturated(res, items, unresponsive):
+    """Détecte une saturation / rate-limit (HTTP 429/503 ou majorité CAPTCHA/429)."""
+    if res.get("status") in (429, 503):
+        return True
+    if unresponsive:
+        bad = sum(
+            1 for entry in unresponsive
+            if any(k in str(entry).lower() for k in ("429", "captcha", "too many", "blocked", "suspended"))
+        )
+        if bad >= 2 and len(items) == 0:
+            return True
+    return False
+
+
+def _maybe_rotate_vpn_on_saturation(reason="saturation SearXNG"):
+    """
+    P6 — Auto-rotation VPN protégée par verrou (_VPN_ROTATE_LOCK) avec cooldown de 45s.
+    Appelle Sentinel /api/autoconnect et attend une nouvelle IP publique (max 25s).
+    """
+    global _LAST_VPN_ROTATE_TS
+    with _VPN_ROTATE_LOCK:
+        now = time.monotonic()
+        if now - _LAST_VPN_ROTATE_TS < 45.0:
+            return False
+        _LAST_VPN_ROTATE_TS = now
+        log_activity("vpn", f"Rotation VPN automatique déclenchée ({reason})...", level="warn")
+        st_before = http_json(f"{SENTINEL_URL}/api/status", timeout=5)
+        old_ip = ((st_before.get("json") or {}).get("public_ip") or {}).get("ip", "")
+        rot = http_json(
+            f"{SENTINEL_URL}/api/autoconnect",
+            method="POST",
+            data={"country": "", "max_attempts": 7},
+            timeout=12,
+        )
+        if not rot.get("ok"):
+            return False
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            time.sleep(2.5)
+            st_now = http_json(f"{SENTINEL_URL}/api/status", timeout=4)
+            j = st_now.get("json") or {}
+            pub = j.get("public_ip") or {}
+            ac = j.get("autoconnect") or {}
+            new_ip = pub.get("ip", "")
+            if pub.get("reachable") and new_ip and new_ip != old_ip and not ac.get("running"):
+                log_activity("vpn", f"Rotation VPN réussie : nouvelle IP publique {new_ip} (ex: {old_ip or 'n/a'})")
+                return True
+        return False
+
+
+def searxng_search(query, categories="general", engines="", force_refresh=False, _allow_rotate=True):
+    global _SEARX_EMPTY_STREAK
+    if not force_refresh:
+        cached = vault.get_cached_call("searxng", query, categories, engines)
+        if cached is not None:
+            log_activity("cache", f"[CACHE] searxng '{query[:60]}' -> {cached.get('count', 0)} résultat(s) (0 ms)")
+            return cached
+
     params = {"q": query, "format": "json"}
     if categories:
         params["categories"] = categories
@@ -243,14 +318,34 @@ def searxng_search(query, categories="general", engines=""):
         params["engines"] = engines
     url = f"{SEARXNG_URL}/search?{urllib.parse.urlencode(params)}"
     res = http_json(url, timeout=20)
+
     if not res["ok"] or not isinstance(res["json"], dict):
+        if _allow_rotate and res.get("status") in (429, 503):
+            if _maybe_rotate_vpn_on_saturation(f"HTTP {res.get('status')} SearXNG"):
+                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False)
         return {
             "ok": False,
             "query": query,
             "results": [],
             "error": res.get("error") or "Réponse SearXNG invalide (vérifiez le tunnel Sentinel dVPN).",
         }
+
     items = res["json"].get("results", [])
+    unresponsive = res["json"].get("unresponsive_engines", [])
+
+    if _is_searx_saturated(res, items, unresponsive):
+        _SEARX_EMPTY_STREAK += 1
+        if _allow_rotate and _maybe_rotate_vpn_on_saturation("HTTP 429/CAPTCHA moteurs SearXNG"):
+            return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False)
+    elif len(items) == 0:
+        _SEARX_EMPTY_STREAK += 1
+        if _allow_rotate and _SEARX_EMPTY_STREAK >= 2:
+            _SEARX_EMPTY_STREAK = 0
+            if _maybe_rotate_vpn_on_saturation("2 requêtes SearXNG vides consécutives"):
+                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False)
+    else:
+        _SEARX_EMPTY_STREAK = 0
+
     cleaned = []
     for item in items:
         cleaned.append({
@@ -263,13 +358,16 @@ def searxng_search(query, categories="general", engines=""):
             "publishedDate": item.get("publishedDate", ""),
             "query": query,
         })
-    return {
+    result = {
         "ok": True,
         "query": query,
         "count": len(cleaned),
         "results": cleaned,
-        "unresponsive_engines": res["json"].get("unresponsive_engines", []),
+        "unresponsive_engines": unresponsive,
     }
+    if cleaned:
+        vault.put_cached_call("searxng", result, len(cleaned), query, categories, engines)
+    return result
 
 
 def run_unified_searxng(target, preset="general", categories="general", engines=""):
@@ -551,8 +649,287 @@ def build_markdown_report(inv):
     return f"{body_text}\n```\n{seal['block']}\n```\n"
 
 
-def run_socmint_sync(target, mode="auto", inv_id=""):
-    """Exécute socmint-worker (:8091) (Maigret pour pseudo ou Holehe pour e-mail) et indexe dans le Coffre."""
+def compute_avatar_dhash(image_url):
+    """P4 — Délègue le calcul de l'empreinte perceptuelle dHash 64-bit à osint-forensics (:8093)."""
+    u = str(image_url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return ""
+    cached = vault.get_cached_call("avatar-dhash", u)
+    if cached and cached.get("dhash"):
+        return str(cached["dhash"])
+    res = http_json(f"{FORENSICS_URL}/avatar-hash", method="POST", data={"url": u}, timeout=10)
+    if res["ok"] and isinstance(res["json"], dict) and res["json"].get("ok") and res["json"].get("dhash"):
+        dh = str(res["json"]["dhash"]).strip().lower()
+        vault.put_cached_call("avatar-dhash", {"ok": True, "dhash": dh}, 1, u)
+        return dh
+    return ""
+
+
+def enrich_email_gravatar(email, inv_id="", target=""):
+    """
+    P1 — Pivot passif Gravatar v3 par empreinte SHA-256 (+ MD5 de corrélation) via tunnel VPN.
+    Extrait nom public, fonction, entreprise, lieu, bio, avatar (+ dHash) et comptes vérifiés.
+    """
+    em = str(email or "").strip().lower()
+    if not em or "@" not in em:
+        return []
+    sha256_hash = hashlib.sha256(em.encode("utf-8")).hexdigest()
+    md5_hash = hashlib.md5(em.encode("utf-8")).hexdigest()
+
+    data = None
+    cached = vault.get_cached_call("gravatar", sha256_hash)
+    if cached is not None:
+        data = cached.get("profile")
+    else:
+        res = http_json(f"https://api.gravatar.com/v3/profiles/{sha256_hash}", timeout=8)
+        if res["ok"] and isinstance(res["json"], dict) and res["json"].get("hash"):
+            data = res["json"]
+            vault.put_cached_call("gravatar", {"ok": True, "profile": data}, 1, sha256_hash)
+        elif res.get("status") == 404:
+            vault.put_cached_call("gravatar", {"ok": True, "profile": None}, 0, sha256_hash)
+            return []
+
+    if not isinstance(data, dict):
+        return []
+
+    display_name = str(data.get("display_name") or "").strip()
+    job_title = str(data.get("job_title") or "").strip()
+    company = str(data.get("company") or "").strip()
+    location = str(data.get("location") or "").strip()
+    description = str(data.get("description") or "").strip()
+    avatar_url = str(data.get("avatar_url") or "").strip()
+    profile_url = str(data.get("profile_url") or f"https://gravatar.com/{sha256_hash}").strip()
+    dhash = compute_avatar_dhash(avatar_url) if avatar_url else ""
+
+    snippet_parts = [p for p in (job_title, company, location, description[:300], f"MD5:{md5_hash}") if p]
+    to_store = [{
+        "source": "gravatar",
+        "title": f"Profil Gravatar : {display_name or em}",
+        "value": em,
+        "url": profile_url,
+        "snippet": " · ".join(snippet_parts),
+        "engine": "gravatar-v3",
+        "category": "identity",
+        "tags": ["src:gravatar", "type:social_profile", "domain:identity_civil", "qual:corroborated"],
+        "confidence": 0.95,
+        "relation_type": "HAS_PROFILE",
+        "avatar_dhash": dhash,
+    }]
+
+    if avatar_url:
+        to_store.append({
+            "source": "gravatar",
+            "title": f"Avatar Gravatar : {display_name or em}",
+            "value": avatar_url,
+            "url": avatar_url,
+            "snippet": f"Avatar public associé à {em}" + (f" (dHash: {dhash})" if dhash else ""),
+            "engine": "gravatar-v3",
+            "category": "identity",
+            "tags": ["src:gravatar", "type:avatar", "domain:identity_civil"],
+            "confidence": 0.93,
+            "relation_type": "HAS_PROFILE",
+            "avatar_dhash": dhash,
+        })
+
+    for acc in (data.get("verified_accounts") or [])[:15]:
+        acc_url = str(acc.get("url") or "").strip()
+        acc_name = str(acc.get("service_label") or acc.get("shortname") or "Compte vérifié").strip()
+        if acc_url:
+            to_store.append({
+                "source": "gravatar",
+                "title": f"Compte vérifié Gravatar ({acc_name}) : {display_name or em}",
+                "value": acc_url,
+                "url": acc_url,
+                "snippet": f"Compte officiellement vérifié sur le profil Gravatar de {em}",
+                "engine": "gravatar-v3",
+                "category": "identity",
+                "tags": ["src:gravatar", "type:social_profile", "domain:social_network", "qual:corroborated"],
+                "confidence": 0.95,
+                "relation_type": "HAS_PROFILE",
+            })
+
+    if inv_id and to_store:
+        stored = vault.store_findings(inv_id, target or em, to_store)
+        if stored > 0:
+            log_activity("gravatar", f"Gravatar '{em}' -> +{stored} preuve(s) (+{len(data.get('verified_accounts') or [])} compte(s) vérifié(s))")
+    return to_store
+
+
+def query_opendata_gouv_entreprises(target_spec, inv_id):
+    """
+    P5 — Connecteur Open Data Entreprises (recherche-entreprises.api.gouv.fr, 100 % stdlib).
+    Extrait dirigeants, qualité, SIREN, NAF, commune et corrobore lieu/année de naissance.
+    """
+    core = (target_spec or {}).get("core_entity", "").strip()
+    if not core:
+        return 0
+    cached = vault.get_cached_call("opendata-gouv", core)
+    results = None
+    if cached is not None:
+        results = cached.get("results") or []
+    else:
+        url = f"https://recherche-entreprises.api.gouv.fr/search?q={urllib.parse.quote(core)}&per_page=5"
+        res = http_json(url, timeout=8)
+        if res["ok"] and isinstance(res["json"], dict):
+            results = res["json"].get("results") or []
+            vault.put_cached_call("opendata-gouv", {"ok": True, "results": results}, len(results), core)
+    if not results:
+        return 0
+
+    t_locs = {taxonomy.normalize_text(x) for x in (target_spec.get("locations") or [])}
+    t_years = set(target_spec.get("years") or [])
+    core_tokens = target_spec.get("core_tokens") or []
+    to_store = []
+
+    for ent in results[:5]:
+        siren = str(ent.get("siren") or "").strip()
+        nom_ent = str(ent.get("nom_complet") or ent.get("nom_raison_sociale") or "").strip()
+        naf = str(ent.get("activite_principale") or "").strip()
+        siege = ent.get("siege") or {}
+        commune = str(siege.get("libelle_commune") or "").strip()
+        cp = str(siege.get("code_postal") or "").strip()
+        dirigeants = ent.get("dirigeants") or []
+
+        matched_dir = None
+        for d in dirigeants:
+            d_nom = taxonomy.normalize_text(f"{d.get('prenoms', '')} {d.get('nom', '')}")
+            if core_tokens and all(tok in d_nom for tok in core_tokens):
+                matched_dir = d
+                break
+
+        dir_info = ""
+        birth_match = False
+        if matched_dir:
+            qualite = str(matched_dir.get("qualite") or "Dirigeant").strip()
+            ddn = str(matched_dir.get("date_de_naissance") or "").strip()
+            dir_info = f"{qualite} : {matched_dir.get('prenoms', '')} {matched_dir.get('nom', '')}" + (f" (né(e) {ddn})" if ddn else "")
+            if ddn and any(y in ddn for y in t_years):
+                birth_match = True
+
+        loc_match = bool(commune and taxonomy.normalize_text(commune) in t_locs)
+        conf = 0.95 if (matched_dir and (loc_match or birth_match)) else (0.86 if matched_dir else 0.65)
+        snippet = " | ".join(p for p in (dir_info, f"SIREN: {siren}", f"NAF: {naf}", f"Siège: {cp} {commune}".strip()) if p)
+        to_store.append({
+            "source": "opendata-gouv",
+            "title": f"Entreprise ({siren}) : {nom_ent}" + (f" — {commune}" if commune else ""),
+            "value": siren or nom_ent,
+            "url": f"https://annuaire-entreprises.data.gouv.fr/entreprise/{siren}" if siren else "",
+            "snippet": snippet[:950],
+            "engine": "api.gouv.fr",
+            "category": "identity" if matched_dir else "web",
+            "tags": ["src:opendata_gov", "domain:corporate_legal", "type:person_name" if matched_dir else "type:web_page", "qual:corroborated"],
+            "confidence": conf,
+            "relation_type": "AFFILIATED_WITH",
+        })
+
+    if to_store:
+        stored = vault.store_findings(inv_id, target_spec.get("raw") or core, to_store)
+        if stored > 0:
+            log_activity("opendata", f"API Entreprises (gouv.fr) '{core}' -> +{stored} entité(s) juridique(s)")
+        return stored
+    return 0
+
+
+def query_orcid_public(target_spec, inv_id):
+    """
+    P5 — Connecteur Académique Open Data (ORCID public API v3.0, 100 % stdlib).
+    Extrait ORCID-ID, noms, institutions et e-mails académiques publics.
+    """
+    core = (target_spec or {}).get("core_entity", "").strip()
+    if not core:
+        return 0
+    cached = vault.get_cached_call("orcid", core)
+    items = None
+    if cached is not None:
+        items = cached.get("results") or []
+    else:
+        url = f"https://pub.orcid.org/v3.0/expanded-search/?q={urllib.parse.quote(core)}&rows=5"
+        res = http_json(url, headers={"Accept": "application/json"}, timeout=8)
+        if res["ok"] and isinstance(res["json"], dict):
+            items = res["json"].get("expanded-result") or []
+            vault.put_cached_call("orcid", {"ok": True, "results": items}, len(items), core)
+    if not items:
+        return 0
+
+    to_store = []
+    for r in items[:5]:
+        oid = str(r.get("orcid-id") or "").strip()
+        if not oid:
+            continue
+        given = str(r.get("given-names") or "").strip()
+        family = str(r.get("family-names") or "").strip()
+        full_name = f"{given} {family}".strip() or core
+        insts = [str(i).strip() for i in (r.get("institution-name") or []) if i]
+        emails = [str(e).strip().lower() for e in (r.get("email") or []) if e]
+        snippet = " | ".join(p for p in (
+            f"ORCID: {oid}",
+            f"Institutions: {', '.join(insts[:4])}" if insts else "",
+            f"Emails: {', '.join(emails[:3])}" if emails else "",
+        ) if p)
+        to_store.append({
+            "source": "orcid",
+            "title": f"Chercheur ORCID : {full_name}" + (f" ({insts[0]})" if insts else ""),
+            "value": oid,
+            "url": f"https://orcid.org/{oid}",
+            "snippet": snippet[:950],
+            "engine": "orcid-v3",
+            "category": "identity",
+            "tags": ["src:orcid", "domain:identity_civil", "type:person_name"],
+            "confidence": 0.85,
+            "relation_type": "AFFILIATED_WITH",
+        })
+        for em in emails[:3]:
+            to_store.append({
+                "source": "orcid",
+                "title": f"E-mail académique ORCID : {em}",
+                "value": em,
+                "url": f"https://orcid.org/{oid}",
+                "snippet": f"E-mail public extrait du profil ORCID {oid} ({full_name})",
+                "engine": "orcid-v3",
+                "category": "contact",
+                "tags": ["src:orcid", "type:email", "domain:identity_civil"],
+                "confidence": 0.90,
+                "relation_type": "HAS_CONTACT",
+            })
+
+    if to_store:
+        stored = vault.store_findings(inv_id, target_spec.get("raw") or core, to_store)
+        if stored > 0:
+            log_activity("opendata", f"ORCID '{core}' -> +{stored} profil(s) académique(s)")
+        return stored
+    return 0
+
+
+def run_person_enrichments_async(target_spec, inv_id):
+    """Lance en parallèle les connecteurs Open Data (Entreprises gouv.fr + ORCID) et les variantes dérivées SOCMINT."""
+    def _worker():
+        added = 0
+        try:
+            added += query_opendata_gouv_entreprises(target_spec, inv_id)
+        except Exception:
+            pass
+        try:
+            added += query_orcid_public(target_spec, inv_id)
+        except Exception:
+            pass
+        # P1 : Permutations d'identifiants (Top 2 variantes) via SOCMINT avec garde-fou qual:derived_variant
+        try:
+            variants = taxonomy.generate_identity_variants(target_spec, max_variants=2)
+            for v in variants:
+                uname = v["username"]
+                soc = run_socmint_sync(uname, mode="username", inv_id=inv_id, extra_tags=["qual:derived_variant"])
+                if soc.get("ok"):
+                    added += int(soc.get("stored_findings") or 0)
+        except Exception:
+            pass
+        if added > 0:
+            vault.reclassify_investigation(inv_id=inv_id)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_tags=None):
+    """Exécute socmint-worker (:8091) (Maigret pour pseudo ou Holehe pour e-mail) avec cache persistant."""
     target = str(target or "").strip()
     if not target:
         return {"ok": False, "error": "Cible SOCMINT vide.", "results": []}
@@ -563,46 +940,74 @@ def run_socmint_sync(target, mode="auto", inv_id=""):
 
     if eff_mode == "username":
         clean_u = target.lstrip("@")
-        res = http_json(
-            f"{SOCMINT_URL}/lookup/username",
-            method="POST",
-            data={"username": clean_u, "top_sites": 150},
-            timeout=35,
-        )
-        if not res["ok"] or not isinstance(res["json"], dict):
-            return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
-        hits = res["json"].get("results") or []
+        hits = None
+        from_cache = False
+        if not force_refresh:
+            cached = vault.get_cached_call("socmint-maigret", clean_u)
+            if cached is not None:
+                hits = cached.get("results") or []
+                from_cache = True
+                log_activity("cache", f"[CACHE] Maigret '{clean_u}' -> {len(hits)} profil(s) réutilisés")
+        if hits is None:
+            res = http_json(
+                f"{SOCMINT_URL}/lookup/username",
+                method="POST",
+                data={"username": clean_u, "top_sites": 150},
+                timeout=35,
+            )
+            if not res["ok"] or not isinstance(res["json"], dict):
+                return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
+            hits = res["json"].get("results") or []
+            vault.put_cached_call("socmint-maigret", {"ok": True, "results": hits}, len(hits), clean_u)
+
         to_store = []
+        base_extra = list(extra_tags or [])
         for h in hits:
             site = h.get("site", "Social")
             url = h.get("url", "")
+            meta = h.get("metadata") or {}
+            og_img = str(meta.get("og_image") or h.get("og_image") or "").strip()
+            dhash = compute_avatar_dhash(og_img) if og_img else ""
             to_store.append({
                 "source": "socmint-maigret",
                 "title": f"Profil {site} : {clean_u}",
                 "value": url or clean_u,
                 "url": url,
-                "snippet": f"Compte détecté par Maigret sur {site}",
-                "engine": "maigret",
+                "snippet": str(meta.get("description") or f"Compte détecté par Maigret/WMN sur {site}")[:600],
+                "engine": str(h.get("engine") or "maigret"),
                 "category": "identity",
-                "tags": ["socmint", "maigret", "profil", site.lower()],
+                "tags": ["socmint", "maigret", "profil", site.lower()] + base_extra,
                 "confidence": float(h.get("confidence", 0.94)),
                 "relation_type": "HAS_PROFILE",
+                "avatar_dhash": dhash,
             })
         stored = vault.store_findings(inv_id or "socmint", target, to_store) if to_store else 0
         if stored > 0 and inv_id:
             vault.reclassify_investigation(inv_id=inv_id)
-        log_activity("socmint", f"Maigret '{clean_u}' -> {len(hits)} profil(s) trouvé(s) (+{stored} au Coffre)")
-        return {"ok": True, "engine": "maigret", "target": clean_u, "count": len(hits), "stored_findings": stored, "results": hits}
+        if not from_cache:
+            log_activity("socmint", f"Maigret '{clean_u}' -> {len(hits)} profil(s) trouvé(s) (+{stored} au Coffre)")
+        return {"ok": True, "engine": "maigret", "target": clean_u, "count": len(hits), "stored_findings": stored, "cached": from_cache, "results": hits}
 
-    res = http_json(
-        f"{SOCMINT_URL}/lookup/email",
-        method="POST",
-        data={"email": target},
-        timeout=35,
-    )
-    if not res["ok"] or not isinstance(res["json"], dict):
-        return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
-    hits = res["json"].get("results") or []
+    hits = None
+    from_cache = False
+    if not force_refresh:
+        cached = vault.get_cached_call("socmint-holehe", target)
+        if cached is not None:
+            hits = cached.get("results") or []
+            from_cache = True
+            log_activity("cache", f"[CACHE] Holehe '{target}' -> {len(hits)} service(s) réutilisés")
+    if hits is None:
+        res = http_json(
+            f"{SOCMINT_URL}/lookup/email",
+            method="POST",
+            data={"email": target},
+            timeout=35,
+        )
+        if not res["ok"] or not isinstance(res["json"], dict):
+            return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
+        hits = res["json"].get("results") or []
+        vault.put_cached_call("socmint-holehe", {"ok": True, "results": hits}, len(hits), target)
+
     to_store = []
     for h in hits:
         svc = h.get("service", "Service")
@@ -622,8 +1027,9 @@ def run_socmint_sync(target, mode="auto", inv_id=""):
     stored = vault.store_findings(inv_id or "socmint", target, to_store) if to_store else 0
     if stored > 0 and inv_id:
         vault.reclassify_investigation(inv_id=inv_id)
-    log_activity("socmint", f"Holehe '{target}' -> {len(hits)} service(s) confirmé(s) (+{stored} au Coffre)")
-    return {"ok": True, "engine": "holehe", "target": target, "count": len(hits), "stored_findings": stored, "results": hits}
+    if not from_cache:
+        log_activity("socmint", f"Holehe '{target}' -> {len(hits)} service(s) confirmé(s) (+{stored} au Coffre)")
+    return {"ok": True, "engine": "holehe", "target": target, "count": len(hits), "stored_findings": stored, "cached": from_cache, "results": hits}
 
 
 def run_socmint_async(target, inv_id):
@@ -712,27 +1118,36 @@ def run_github_enrichment_async(target, inv_id):
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def run_forensics_inspect(url, inv_id="", target=""):
-    """Appelle le micro-conteneur doc-forensics (:8093) et indexe métadonnées + texte dans le coffre."""
+def run_forensics_inspect(url, inv_id="", target="", force_refresh=False):
+    """Appelle le micro-conteneur doc-forensics (:8093) avec cache persistant et indexe dans le coffre."""
     url = (url or "").strip()
     if not url.startswith(("http://", "https://")):
         return {"ok": False, "error": "URL de document invalide."}
 
-    res = http_json(
-        f"{FORENSICS_URL}/inspect",
-        method="POST",
-        data={"url": url, "max_bytes": 15728640},
-        timeout=45,
-    )
-    if not res["ok"] or not isinstance(res["json"], dict):
-        return {
-            "ok": False,
-            "error": res.get("error") or "Micro-conteneur doc-forensics (:8093) indisponible.",
-        }
-
-    data = res["json"]
-    if not data.get("ok"):
-        return data
+    data = None
+    from_cache = False
+    if not force_refresh:
+        cached = vault.get_cached_call("forensics", url)
+        if cached is not None:
+            data = cached
+            from_cache = True
+            log_activity("cache", f"[CACHE] forensics '{url[:60]}' réutilisé")
+    if data is None:
+        res = http_json(
+            f"{FORENSICS_URL}/inspect",
+            method="POST",
+            data={"url": url, "max_bytes": 15728640},
+            timeout=45,
+        )
+        if not res["ok"] or not isinstance(res["json"], dict):
+            return {
+                "ok": False,
+                "error": res.get("error") or "Micro-conteneur doc-forensics (:8093) indisponible.",
+            }
+        data = res["json"]
+        if not data.get("ok"):
+            return data
+        vault.put_cached_call("forensics", data, len((data.get("metadata") or {})), url)
 
     meta = data.get("metadata") or {}
     extracted_text = str(data.get("extracted_text") or "")
@@ -816,7 +1231,19 @@ _GENERIC_PIVOT_DOMAINS = {
     "yahoo.com", "prezi.com", "indeed.fr", "indeed.com", "leboncoin.fr", "amazon.fr",
     "amazon.com", "apple.com", "microsoft.com", "w3.org", "schema.org", "cloudflare.com",
     "118000.fr", "le118000.fr", "pagesjaunes.fr", "pagesblanches.fr", "dna.fr",
+    "societe.com", "pappers.fr", "verif.com", "infogreffe.fr", "copainsdavant.com",
+    "linternaute.com", "viadeo.com", "journaldunet.com", "lefigaro.fr", "lemonde.fr",
 }
+
+_ORG_STOPWORDS = {
+    "linkedin", "facebook", "instagram", "twitter", "github", "gitlab", "youtube",
+    "reddit", "wikipedia", "google", "prezi", "annuaire", "profil", "profiles",
+    "photos", "videos", "france", "recherche", "poste", "business", "plan", "pdf",
+    "numéro", "numero", "telephone", "adresse", "necrologie", "edition", "carnet",
+    "site", "site personnel", "portfolio", "ancien", "ancienne", "nouveau", "nouvelle",
+    "accueil", "contact", "bonjour", "bienvenue", "page", "pages", "membre", "compte",
+}
+
 
 _SOCIAL_NON_USER_SEGS = {
     "in", "pub", "dir", "p", "u", "user", "users", "profile", "profiles", "people",
@@ -848,28 +1275,83 @@ def _extract_username_from_url(url):
         return []
 
     out = [cand]
-    # Nettoyer les suffixes numériques LinkedIn (ex: guillaume-anguenot-378737176 -> guillaume-anguenot)
     stripped_li = re.sub(r"-[0-9a-f]{6,}$", "", cand, flags=re.IGNORECASE)
     if stripped_li != cand and len(stripped_li) >= 4:
         out.append(stripped_li)
-    # Nettoyer les suffixes numériques Facebook (ex: guillaume.anguenot.9 -> guillaume.anguenot)
     stripped_fb = re.sub(r"\.\d{1,4}$", "", cand)
     if stripped_fb != cand and len(stripped_fb) >= 4:
         out.append(stripped_fb)
     return list(dict.fromkeys(out))
 
 
+def _extract_org_clues(title, snippet, core_norm):
+    """
+    Extrait des indices d'organisations, entreprises ou écoles mentionnés aux côtés de l'identité
+    dans les titres/snippets (même quand l'URL ne contient pas le nom de la personne).
+    """
+    clues = []
+    text = f"{title} | {snippet}"
+    patterns = (
+        r"(?:\bchez\b|\bat\b|\bpour\b)\s+([A-Z][A-Za-z0-9À-ÿ&'\- ]{2,30})",
+        r"\b((?:SAS|SARL|EURL|SA|SASU|Université|Universite|IUT|École|Ecole|Lycée|Lycee|Institut)\s+[A-Za-z0-9À-ÿ&'\- ]{2,28})",
+        r"(?:\s[-–—|]\s)([A-Z][A-Za-z0-9À-ÿ&'\-]{2,24}(?:\s+[A-Z][A-Za-z0-9À-ÿ&'\-]{2,18})?)",
+    )
+    for pat in patterns:
+        for m in re.findall(pat, text):
+            raw_c = m.strip(" .,;:-–—|()[]")
+            norm_c = taxonomy.normalize_text(raw_c)
+            if len(norm_c) < 3 or len(norm_c) > 40:
+                continue
+            if norm_c in _ORG_STOPWORDS or norm_c in taxonomy.SINGLE_ROLES or norm_c in taxonomy.MULTIWORD_ROLES or norm_c in taxonomy.KNOWN_LOCATIONS:
+                continue
+            if core_norm and (norm_c in core_norm or core_norm in norm_c):
+                continue
+            clues.append(raw_c)
+    return list(dict.fromkeys(clues))[:4]
+
+
+def _extract_handles_from_text(title, snippet):
+    """Extrait les @pseudos mentionnés dans le titre ou le snippet (ex: '(@guillaume.anguenot)')."""
+    handles = []
+    for m in re.findall(r"(?:^|[\s(\[\"'])(@[a-zA-Z0-9][a-zA-Z0-9._-]{2,34})(?=$|[\s)\],;:\"'!?.])", f"{title} {snippet}"):
+        clean = m.lstrip("@").strip("._-")
+        if len(clean) >= 3 and "." not in clean[-1:] and not clean.isdigit():
+            handles.append(clean)
+    return list(dict.fromkeys(handles))
+
+
+def _is_generic_or_platform_host(host, reg):
+    return (
+        (reg in _GENERIC_PIVOT_DOMAINS)
+        or any(h in host for h in taxonomy.SOCIAL_HOSTS)
+        or any(h in host for h in taxonomy.CODE_DEVOPS_HOSTS)
+        or any(h in host for h in taxonomy.PASTE_HOSTS)
+        or any(h in host for h in taxonomy.LEGAL_CORPORATE_HOSTS)
+        or any(h in host for h in taxonomy.DIRECTORY_NOISE_HOSTS)
+    )
+
+
 def extract_pivot_candidates(nodes, inv_target, already_pivoted, min_confidence=0.55):
     """
-    Extrait TOUTES les entités pivotables (usernames de profils, e-mails, domaines propres,
-    analytics IDs, auteurs EXIF, IPs) depuis les découvertes d'un dossier,
-    déduplique contre `already_pivoted` et la cible initiale, et classe strictement
-    du plus probable au moins probable.
+    Extrait TOUTES les entités pivotables centrées sur l'IDENTITÉ :
+      - Ne pivote JAMAIS sur un site/domaine générique seul (ex: linkedin.com, dna.fr, 118000.fr)
+      - Pour une enquête d'identité (`person`/`username`), un domaine tiers découvert n'est jamais
+        cherché seul : il est requêté en `site:<domaine> "<identité>"` (`site_scoped`), sauf s'il
+        contient le nom de la personne (site personnel -> `domain`).
+      - Extrait aussi les @handles, e-mails, organisations/entreprises/écoles et téléphones
+        directement depuis les titres et snippets (même si l'URL ne contient pas le nom !).
+      - Classe strictement du plus probable au moins probable.
     """
     t_spec = taxonomy.parse_target_spec(inv_target) if inv_target else None
+    inv_kind = (t_spec or {}).get("kind", "keyword")
+    core_entity = (t_spec or {}).get("core_entity", inv_target or "")
+    core_norm = (t_spec or {}).get("core_norm", "")
+    core_tokens = (t_spec or {}).get("core_tokens") or []
+    is_identity_inv = inv_kind in ("person", "username", "email")
+
     skip_norms = set(already_pivoted or set())
     if t_spec:
-        for s in (t_spec.get("norm"), t_spec.get("core_norm")):
+        for s in (t_spec.get("norm"), core_norm):
             if s:
                 skip_norms.add(s)
 
@@ -882,23 +1364,24 @@ def extract_pivot_candidates(nodes, inv_target, already_pivoted, min_confidence=
     type_weights = {
         "email": 1.00,
         "analytics": 0.98,
-        "username": 0.94,
+        "username": 0.95,
+        "org_context": 0.91,
         "domain": 0.90,
+        "site_scoped": 0.86,
         "person": 0.85,
         "ip": 0.82,
     }
 
     pool = {}  # norm_key -> candidate dict
 
-    def _register(entity_raw, ptype, node):
+    def _register(entity_raw, ptype, node, dedup_prefix=""):
         ent = str(entity_raw or "").strip()
         if not ent or len(ent) < 3 or len(ent) > 120:
             return
-        ent_norm = taxonomy.normalize_text(ent)
-        if not ent_norm or ent_norm in skip_norms:
+        ent_norm = taxonomy.normalize_text(f"{dedup_prefix}{ent}")
+        if not ent_norm or ent_norm in skip_norms or taxonomy.normalize_text(ent) in skip_norms:
             return
         fam = str(node.get("family") or "family:ecosystem")
-        # Ne jamais pivoter sur du bruit pur
         if fam == "family:noise":
             return
         conf = float(node.get("confidence") or 0.5)
@@ -919,10 +1402,10 @@ def extract_pivot_candidates(nodes, inv_target, already_pivoted, min_confidence=
                 "family": fam,
                 "parent_finding_id": node.get("id", ""),
                 "corroborations": 1,
+                "core_entity": core_entity,
             }
         else:
             slot["corroborations"] += 1
-            # Bonus de corroboration multi-sources (+0.04 par preuve supplémentaire)
             slot["prob_score"] = round(min(1.0, max(slot["prob_score"], prob) + 0.04), 4)
             if fam == "family:direct" and slot["family"] != "family:direct":
                 slot["family"] = fam
@@ -950,35 +1433,47 @@ def extract_pivot_candidates(nodes, inv_target, already_pivoted, min_confidence=
         for uname in _extract_username_from_url(url):
             _register(uname, "username", n)
 
-        # 4. Valeur directe non-URL (domaine, pseudo, IP, auteur EXIF)
+        # 4. @handles extraits directement des titres & snippets (même si l'URL est opaque)
+        for hdl in _extract_handles_from_text(title, snippet):
+            _register(hdl, "username", n)
+
+        # 5. Organisations / Entreprises / Écoles extraites des titres & snippets pour croisement d'identité
+        if is_identity_inv and core_entity:
+            for org in _extract_org_clues(title, snippet, core_norm):
+                _register(org, "org_context", n, dedup_prefix="org:")
+
+        # 6. Valeur directe non-URL (domaine, pseudo, IP, auteur EXIF)
         if val and not val.startswith(("http://", "https://")):
-            if taxonomy.IPV4_RE.fullmatch(val):
+            if taxonomy.IPV4_RE.fullmatch(val) and not is_identity_inv:
                 _register(val, "ip", n)
             elif taxonomy.DOMAIN_RE.fullmatch(val):
-                reg = taxonomy.extract_registrable_domain(val)
-                if reg and reg not in _GENERIC_PIVOT_DOMAINS and not (
-                    any(h in val.lower() for h in taxonomy.SOCIAL_HOSTS)
-                    or any(h in val.lower() for h in taxonomy.CODE_DEVOPS_HOSTS)
-                    or any(h in val.lower() for h in taxonomy.DIRECTORY_NOISE_HOSTS)
-                ):
-                    _register(val.lower(), "domain", n)
+                h_low = val.lower()
+                reg = taxonomy.extract_registrable_domain(h_low)
+                if reg and not _is_generic_or_platform_host(h_low, reg):
+                    if is_identity_inv:
+                        # Domaine personnel contenant le nom -> domaine complet ; sinon recherche scopée sur l'identité
+                        is_personal = any(len(tok) >= 4 and tok in reg for tok in core_tokens)
+                        _register(reg, "domain" if is_personal else "site_scoped", n, dedup_prefix="" if is_personal else "site:")
+                    else:
+                        _register(h_low, "domain", n)
             elif dtype == "type:person_name" or "qual:has_author_meta" in str(n.get("tags") or ""):
                 _register(val, "person", n)
             elif dtype == "type:username" and " " not in val:
                 _register(val.lstrip("@"), "username", n)
 
-        # 5. Domaine propre d'une URL (hors plateformes sociales/annuaires/génériques)
+        # 7. Domaine d'une URL (JAMAIS cherché seul si enquête d'identité, sauf site personnel !)
         if url:
             host = taxonomy.extract_host(url)
             reg = taxonomy.extract_registrable_domain(host)
-            if reg and reg not in _GENERIC_PIVOT_DOMAINS and not (
-                any(h in host for h in taxonomy.SOCIAL_HOSTS)
-                or any(h in host for h in taxonomy.CODE_DEVOPS_HOSTS)
-                or any(h in host for h in taxonomy.PASTE_HOSTS)
-                or any(h in host for h in taxonomy.LEGAL_CORPORATE_HOSTS)
-                or any(h in host for h in taxonomy.DIRECTORY_NOISE_HOSTS)
-            ):
-                _register(reg, "domain", n)
+            if reg and not _is_generic_or_platform_host(host, reg):
+                if is_identity_inv:
+                    is_personal = any(len(tok) >= 4 and tok in reg for tok in core_tokens)
+                    if is_personal:
+                        _register(reg, "domain", n)
+                    elif core_entity:
+                        _register(reg, "site_scoped", n, dedup_prefix="site:")
+                else:
+                    _register(reg, "domain", n)
 
     ordered = sorted(
         pool.values(),
@@ -1081,11 +1576,17 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
                     _append_log(f"[N{level}] Pivot {ptype} ({int(round(prob * 100))}%) -> {entity}")
 
                     # Marquer immédiatement dans autopivot_history (évite doublons en cas de relance)
-                    vault.record_autopivot_entity(inv_id, entity, ptype, depth=level, score=prob, findings_added=0)
+                    vault.record_autopivot_entity(inv_id, cand["entity_norm"], ptype, depth=level, score=prob, findings_added=0)
 
                     to_store = []
-                    # 1. Requêtes SearXNG adaptées au type de pivot
-                    if ptype == "domain":
+                    core_ent = cand.get("core_entity") or inv_target or ""
+                    core_q = f'"{core_ent}"' if " " in core_ent else core_ent
+                    # 1. Requêtes SearXNG centrées sur l'identité (JAMAIS un site tiers seul)
+                    if ptype == "org_context" and core_ent:
+                        sr = run_unified_searxng(f'{core_q} "{entity}"', preset="general")
+                    elif ptype == "site_scoped" and core_ent:
+                        sr = run_unified_searxng(f'site:{entity} {core_q}', preset="general")
+                    elif ptype == "domain":
                         sr = run_unified_searxng(entity, preset="all_dorks")
                     elif ptype == "email":
                         sr = run_unified_searxng(entity, preset="leaks")
@@ -1107,9 +1608,9 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
                                 "relation_type": "PIVOTED_FROM",
                             })
 
-                    # 2. Enrichissement spécialisé synchrone (alimente immédiatement le niveau N+1 !)
+                    # 2. Enrichissement spécialisé synchrone (avec cache persistant !)
                     if ptype == "domain":
-                        wc = webcheck.run_webcheck(entity, timeout=5.0)
+                        wc = run_webcheck_cached(entity, timeout=5.0)
                         if wc.get("ok"):
                             for wf in webcheck.webcheck_to_findings(wc, target=inv_target or entity):
                                 wf["parent_finding_id"] = parent_fid
@@ -1124,11 +1625,15 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
                         if soc.get("ok"):
                             level_added += int(soc.get("stored_findings") or 0)
                             state["findings_added"] += int(soc.get("stored_findings") or 0)
+                        grav = enrich_email_gravatar(entity, inv_id=inv_id, target=inv_target or entity)
+                        if grav:
+                            level_added += len(grav)
+                            state["findings_added"] += len(grav)
 
                     added = vault.store_findings(inv_id, inv_target or entity, to_store) if to_store else 0
                     level_added += added
                     state["findings_added"] += added
-                    vault.record_autopivot_entity(inv_id, entity, ptype, depth=level, score=prob, findings_added=added)
+                    vault.record_autopivot_entity(inv_id, cand["entity_norm"], ptype, depth=level, score=prob, findings_added=added)
                     state["pivots"].append({
                         "level": level,
                         "entity": entity,
@@ -1242,15 +1747,24 @@ def perform_investigation(
     elif target_spec["domains"]:
         vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
 
-    # Enrichissements asynchrones (SOCMINT Maigret/Holehe + GitHub API)
+    # Enrichissements asynchrones (SOCMINT Maigret/Holehe + Gravatar + Open Data + GitHub API)
     if ttype in ("username", "email"):
         run_socmint_async(target_spec["core_entity"], inv_id)
+        if ttype == "email":
+            threading.Thread(
+                target=enrich_email_gravatar,
+                args=(target_spec["core_entity"], inv_id, target),
+                daemon=True,
+            ).start()
     for em in target_spec["emails"][:2]:
         if em != target_spec["core_entity"]:
             run_socmint_async(em, inv_id)
+            threading.Thread(target=enrich_email_gravatar, args=(em, inv_id, target), daemon=True).start()
     for handle in target_spec["usernames"][:2]:
         if handle != target_spec["core_entity"]:
             run_socmint_async(handle, inv_id)
+    if ttype == "person":
+        run_person_enrichments_async(target_spec, inv_id)
     run_github_enrichment_async(target_spec["core_entity"], inv_id)
 
     inv = {
@@ -1420,6 +1934,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     "core_entity": spec["core_entity"],
                     "sf_target": spec["sf_target"],
                     "qualifiers": spec["qualifiers"],
+                    "variants": taxonomy.generate_identity_variants(spec, max_variants=8),
                     "queries_preview": build_osint_queries(q, preset=qs.get("preset", ["general"])[0]) if q.strip() else [],
                 },
             })
@@ -1601,6 +2116,10 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, **apikeys.get_masked_keys()})
             return
 
+        if parsed.path == "/api/cache/stats":
+            self._send_json(vault.get_call_cache_stats())
+            return
+
         if parsed.path == "/api/archives":
             inv_id = qs.get("inv_id", [""])[0]
             res = vault.search_vault(query="", category="all", inv_id=inv_id)
@@ -1718,15 +2237,16 @@ class HubHandler(BaseHTTPRequestHandler):
             self._send_json(stop_autopivot(inv_id))
             return
 
-        # --- Audit passif instantané Web-Check ---
+        # --- Audit passif instantané Web-Check (avec cache persistant) ---
         if parsed.path == "/api/webcheck":
             url = str(body.get("url", "")).strip()
             inv_id = str(body.get("inv_id", "")).strip() or "webcheck"
             target = str(body.get("target", "")).strip()
+            force_refresh = bool(body.get("force_refresh", False))
             if not url:
                 self._send_json({"ok": False, "error": "URL ou domaine requis."}, status=400)
                 return
-            wc = webcheck.run_webcheck(url, timeout=6.0)
+            wc = run_webcheck_cached(url, timeout=6.0, force_refresh=force_refresh)
             stored = 0
             if wc.get("ok"):
                 wc_items = webcheck.webcheck_to_findings(wc, target=target or wc.get("host", ""))
@@ -1735,6 +2255,14 @@ class HubHandler(BaseHTTPRequestHandler):
                     if stored > 0 and inv_id and inv_id != "webcheck":
                         vault.reclassify_investigation(inv_id=inv_id)
             self._send_json({"ok": wc.get("ok", False), "webcheck": wc, "stored_findings": stored})
+            return
+
+        # --- Purge optionnelle du cache d'appels externes ---
+        if parsed.path == "/api/cache/clear":
+            eng = str(body.get("engine", "")).strip()
+            res = vault.clear_call_cache(engine=eng)
+            log_activity("cache", f"Cache d'appels vidé ({eng or 'tous moteurs'}) : {res.get('deleted', 0)} entrée(s)")
+            self._send_json(res)
             return
 
         # --- Fusion de deux nœuds dans le graphe ---

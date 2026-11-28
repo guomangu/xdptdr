@@ -649,6 +649,7 @@
         <div class="row">
           <button class="sm" onclick="autoConfigSpiderfoot()">⚡ Auto-configurer SearXNG dans SpiderFoot</button>
           <button class="sec sm" onclick="testMcpGateway()">🤖 Tester Passerelle MCP (/api/mcp)</button>
+          <button class="sec sm" onclick="clearCallCache()">🧹 Vider cache appels</button>
           <button class="sec sm" onclick="loadActivityFeed()">Actualiser le journal</button>
         </div>
       </h2>
@@ -831,7 +832,7 @@ async function refreshHealth() {
       <span class="pill"><span class="dot ${s.searxng.up ? 'ok' : 'err'}"></span> SearXNG</span>
       <span class="pill"><span class="dot ${s.archivebox && s.archivebox.up ? 'ok' : 'warn'}"></span> ArchiveBox</span>
       <span class="pill" title="${microTitle}"><span class="dot ${microUp === 3 ? 'ok' : (microUp > 0 ? 'warn' : 'err')}"></span> Micro-services ${microUp}/3</span>
-      <span class="pill" title="Coffre OSINT local">📚 ${v.findings} · 🕸️ ${v.relations || 0} · 📦 ${v.archives}</span>
+      <span class="pill" title="Coffre OSINT local & Cache d'appels externes">📚 ${v.findings} · 🕸️ ${v.relations || 0} · 📦 ${v.archives} · ⚡ ${v.cached_calls || 0} (${v.cache_hits || 0} hits)</span>
     `;
 
     const tun = sent.active_tunnel;
@@ -2654,6 +2655,16 @@ async function testMcpGateway() {
      <h3>Exemple d'appel JSON-RPC 2.0</h3>
      <pre>${esc(snippet)}</pre>`
   );
+}
+
+async function clearCallCache() {
+  if (!confirm('Vider le cache persistant des appels externes (SearXNG, SOCMINT, Web-Check, Forensics) ?')) return;
+  const res = await api('/api/cache/clear', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({})});
+  if (res.ok) {
+    toast(`Cache d'appels vidé (${res.deleted || 0} entrée(s) supprimée(s)).`);
+    refreshHealth();
+    loadActivityFeed();
+  }
 }
 
 async function loadActivityFeed() {
