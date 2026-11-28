@@ -428,6 +428,39 @@ def postal_to_department(cp):
     return DEPARTMENTS.get(prefix, "")
 
 
+def filter_name_collisions(results, target_spec):
+    """
+    Anti-faux-positifs nominatifs : pour une cible personne à noyau multi-mots (ex. « anguenot guillaume »),
+    supprime tout résultat qui contient UN SEUL token du nom sans jamais la phrase complète (dans un
+    sens ou l'autre, y compris en slug d'URL) — un « Guillaume » ou un « Anguenot » seul ne peut pas être
+    la personne recherchée. Les résultats sans aucun token du nom (pseudo, e-mail, UID, domaine) sont
+    conservés. Retourne `(kept, dropped_count)`.
+    """
+    spec = target_spec or {}
+    kind = spec.get("kind", "")
+    core_tokens = [t for t in (spec.get("core_tokens") or []) if len(t) >= 3]
+    if kind not in ("person", "username") or len(core_tokens) < 2:
+        return list(results or []), 0
+    phrases = {normalize_text(spec.get("core_norm") or "")}
+    phrases.add(" ".join(reversed(core_tokens)))
+    phrases.discard("")
+    compact_phrases = {re.sub(r"[^a-z0-9]", "", p) for p in phrases if p}
+    kept = []
+    dropped = 0
+    for r in results or []:
+        blob = f"{r.get('title', '')} {r.get('content', '')} {r.get('url', '')} {r.get('value', '')}"
+        norm = normalize_text(blob)
+        compact = re.sub(r"[^a-z0-9]", "", norm)
+        padded = f" {norm} "
+        present = [t for t in core_tokens if f" {t} " in padded or f"-{t}" in padded or f"_{t}" in padded or f".{t}" in padded or t in compact]
+        phrase_hit = any(p in norm for p in phrases) or any(pc and pc in compact for pc in compact_phrases)
+        if present and not phrase_hit:
+            dropped += 1
+            continue
+        kept.append(r)
+    return kept, dropped
+
+
 def extract_term_cooccurrences(text):
     """
     Boucle d'auto-enrichissement (Spec 06 — index des termes) : détecte dans un texte brut les

@@ -23,6 +23,7 @@ Lorsqu'un opérateur saisit une cible libre simple ou composée (ex. `"guillaume
      - `email` / `domain` / `ip` (`1.00`) · `username` (`0.95`) · `location` (`0.90`) · `role` (`0.85`) · `year` / `postal_code` (`0.80`) · `keyword` (`0.70`).
 
 ### Impact sur `app.build_osint_queries(target, preset)`
+- **Recherche par phrase obligatoire** : pour une cible `person` à noyau multi-mots, `app.sanitize_person_queries` garantit que chaque requête contient la **phrase complète citée** (`"anguenot guillaume"`) — aucun token isolé du nom (« guillaume » ou « anguenot » seuls) ne part jamais en requête, et `taxonomy.filter_name_collisions` supprime côté résultats toute page ne contenant qu'un seul token du nom sans la phrase (compteur `dropped_name_collisions` dans la réponse SearXNG).
 - Sur une cible composée (ex. `guillaume anguenot 1998 developpeur web colmar`), le Hub génère une clause booléenne de précision :
   - `general` : `["\"guillaume anguenot\" (colmar OR \"developpeur web\" OR 1998)", "\"guillaume anguenot\""]`
   - `social` : ajoute `(site:linkedin.com OR site:github.com OR site:x.com OR site:reddit.com OR site:instagram.com OR site:facebook.com)`

@@ -141,5 +141,76 @@ class TestTermIndexLoop(unittest.TestCase):
         self.assertGreaterEqual(stats["term_evidence"], 1)
 
 
+class TestNamePhraseSearch(unittest.TestCase):
+    """Recherche par PHRASE complète du nom : jamais « Guillaume » OU « Anguenot » seuls."""
+
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        os.environ["HUB_DATA_DIR"] = self._tmpdir.name
+        import vault
+        import app
+        importlib.reload(vault)
+        importlib.reload(app)
+        self.vault = vault
+        self.app = app
+        self.vault.init_db()
+
+    def tearDown(self):
+        self._tmpdir.cleanup()
+
+    def test_queries_always_quote_full_name_phrase(self):
+        app = self.app
+        for target in ("anguenot guillaume", "gyomang@gmail.com anguenot guillaume colmar 68000"):
+            raw = app.build_osint_queries(target)
+            fixed = app.sanitize_person_queries(raw, target)
+            spec = taxonomy.parse_target_spec(target)
+            core_q = f'"{spec["core_entity"]}"'
+            for q in fixed:
+                # la phrase complète citée est toujours présente
+                self.assertIn(core_q, q)
+                # aucun token isolé du nom hors de la phrase citée
+                q_wo_phrase = q.replace(core_q, " ")
+                qn = taxonomy.normalize_text(q_wo_phrase)
+                for tok in spec["core_tokens"]:
+                    if len(tok) >= 3:
+                        self.assertNotIn(f" {tok} ", f" {qn} ", f"token isolé '{tok}' dans : {q}")
+
+    def test_excluded_terms_propagate_to_queries(self):
+        app = self.app
+        qs = app.build_osint_queries("anguenot guillaume -colmar -tennis")
+        self.assertTrue(any("-colmar" in q and "-tennis" in q for q in qs))
+        spec = taxonomy.parse_target_spec("anguenot guillaume -colmar")
+        self.assertIn("colmar", spec["exclusions"])
+
+    def test_filter_name_collisions_drops_single_token_hits(self):
+        spec = taxonomy.parse_target_spec("anguenot guillaume colmar")
+        results = [
+            {"title": "Guillaume Bouchard (ORCID)", "content": "chercheur Guillaume à Paris", "url": "https://orcid.org/x"},
+            {"title": "Salomé Anguenot", "content": "Salomé Anguenot, ORCID", "url": "https://orcid.org/y"},
+            {"title": "Classement tennis 2011", "content": "Anguenot Guillaume joueur", "url": "https://yumpu.com/z"},
+            {"title": "GitHub guomangu", "content": "projets open source", "url": "https://github.com/guomangu"},
+            {"title": "Profil LinkedIn", "content": "Guillaume Anguenot, Colmar", "url": "https://fr.linkedin.com/in/guillaume-anguenot"},
+        ]
+        kept, dropped = taxonomy.filter_name_collisions(results, spec)
+        titles = [r["title"] for r in kept]
+        self.assertEqual(dropped, 2)
+        self.assertNotIn("Guillaume Bouchard (ORCID)", titles)
+        self.assertNotIn("Salomé Anguenot", titles)
+        self.assertIn("Classement tennis 2011", titles)      # phrase « anguenot guillaume » présente
+        self.assertIn("GitHub guomangu", titles)             # aucun token du nom -> conservé (pseudo)
+        self.assertIn("Profil LinkedIn", titles)             # phrase + slug d'URL
+
+    def test_run_unified_searxng_filters_collisions(self):
+        app = self.app
+        app.searxng_search = lambda q, **k: {"ok": True, "query": q, "count": 2, "results": [
+            {"title": "Guillaume seul", "url": "https://a.fr", "content": "Guillaume à Lyon"},
+            {"title": "Anguenot Guillaume - profil", "url": "https://b.fr", "content": "Anguenot Guillaume, Colmar"},
+        ], "entities": {}}
+        res = app.run_unified_searxng("anguenot guillaume colmar")
+        self.assertEqual(res["dropped_name_collisions"], 1)
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["results"][0]["title"], "Anguenot Guillaume - profil")
+
+
 if __name__ == "__main__":
     unittest.main()

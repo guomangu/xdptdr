@@ -226,7 +226,8 @@ def build_osint_queries(target, preset="general"):
         return [spec["phones"][0]["boolean_query"] + tail]
     if q_clause and core.lower() != t.lower():
         return [f"{core_q} {q_clause}{tail}", f"{core_q}{tail}"]
-    return [f"{core_q}{tail}" if (tail and core) else t]
+    # Jamais de cible multi-mots non citée : la phrase du noyau reste entre guillemets
+    return [f"{core_q}{tail}" if (tail and core) else (core_q or t)]
 
 
 def extract_entities(results):
@@ -420,8 +421,41 @@ def expand_target_with_terms(target):
     return f"{target} {' '.join(exps[:4])}".strip()
 
 
+def sanitize_person_queries(queries, target):
+    """
+    Recherche par PHRASE complète du nom : toute requête contenant un token isolé du noyau
+    (« guillaume » ou « anguenot » seuls) sans la phrase citée est reconstruite autour de la
+    phrase citée — fini les « tous les Guillaume » / « tous les Anguenot ».
+    """
+    spec = taxonomy.parse_target_spec(target)
+    if spec.get("kind") not in ("person", "username"):
+        return list(queries or [])
+    core = spec.get("core_entity") or ""
+    core_tokens = [t for t in (spec.get("core_tokens") or []) if len(t) >= 3]
+    if len(core_tokens) < 2 or not core:
+        return list(queries or [])
+    core_q = f'"{core}"' if " " in core else core
+    out = []
+    for q in queries or []:
+        if core_q in q:
+            out.append(q)
+            continue
+        qn = taxonomy.normalize_text(q)
+        padded = f" {qn} "
+        bare = [t for t in core_tokens if f" {t} " in padded or f" {t})" in padded or f"({t} " in padded or f'"{t}"' in qn]
+        if not bare:
+            out.append(q)
+            continue
+        q2 = q
+        for t in bare:
+            q2 = re.sub(rf'(?<![\w"]){re.escape(t)}(?![\w"])', " ", q2, flags=re.IGNORECASE)
+        q2 = re.sub(r"\s{2,}", " ", q2).strip()
+        out.append(f"{core_q} {q2}".strip())
+    return out
+
+
 def run_unified_searxng(target, preset="general", categories="general", engines=""):
-    queries = build_osint_queries(expand_target_with_terms(target), preset=preset)
+    queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target), preset=preset), target)
     seen_urls = set()
     merged = []
     errors = []
@@ -437,6 +471,7 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
             if u:
                 seen_urls.add(u)
             merged.append(item)
+    merged, dropped_names = taxonomy.filter_name_collisions(merged, taxonomy.parse_target_spec(target))
     return {
         "ok": len(errors) < len(queries),
         "queries": queries,
@@ -444,6 +479,7 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
         "results": merged,
         "entities": extract_entities(merged),
         "errors": errors,
+        "dropped_name_collisions": dropped_names,
     }
 
 
@@ -455,7 +491,7 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
     `external_call_cache` (via `searxng_search`) pour un zéro doublon réseau.
     """
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
-    all_queries = build_osint_queries(expand_target_with_terms(full_target), preset=preset)
+    all_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(full_target), preset=preset), full_target)
     norm_tokens = [taxonomy.normalize_text(t) for t in append_tokens]
     norm_tokens = [t for t in norm_tokens if t]
     delta_queries = [q for q in all_queries if any(tok in taxonomy.normalize_text(q) for tok in norm_tokens)]
@@ -480,6 +516,7 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
             if u:
                 seen_urls.add(u)
             merged.append(item)
+    merged, dropped_names = taxonomy.filter_name_collisions(merged, taxonomy.parse_target_spec(full_target))
     return {
         "ok": len(errors) < max(1, len(delta_queries)),
         "queries": delta_queries,
@@ -488,6 +525,7 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
         "results": merged,
         "entities": extract_entities(merged),
         "errors": errors,
+        "dropped_name_collisions": dropped_names,
     }
 
 
