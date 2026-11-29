@@ -140,7 +140,9 @@ async function fluxComplete(forceRelaunch = false) {
     if (res.searxng) {
       const sk = (res.searxng.skipped_queries || []).length;
       const fb = res.searxng.fallback_used ? ' · repli sans guillemets' : '';
-      pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)${sk ? ` (${sk} requête(s) déjà effectuée(s) ignorée(s))` : ''}${fb}`);
+      const dr = res.searxng.dropped_name_collisions || 0;
+      const drTxt = dr ? ` · ${dr} homonyme(s) écarté(s)` : '';
+      pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)${sk ? ` (${sk} requête(s) déjà effectuée(s) ignorée(s))` : ''}${fb}${drTxt}`);
     }
     if (HubState.executedQueries) {
       const doneSig = `${HubState.invId || ''}|${normMatchKey(target)}|${engSig}`;

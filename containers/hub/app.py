@@ -785,9 +785,10 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
             if not sr.get("ok"):
                 errors.append(f"{q}: {sr.get('error')}")
                 continue
-            if inv_id:
-                vault.record_executed_query(inv_id, "searxng", q, len(sr.get("results") or []))
-            for item in sr.get("results") or []:
+            raw_items = sr.get("results") or []
+            if inv_id and raw_items:
+                vault.record_executed_query(inv_id, "searxng", q, len(raw_items))
+            for item in raw_items:
                 u = item.get("url", "")
                 if u and u in seen_urls:
                     continue
@@ -864,9 +865,10 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
         if not sr["ok"]:
             errors.append(f"{q}: {sr.get('error')}")
             continue
-        if inv_id:
-            vault.record_executed_query(inv_id, "searxng", q, len(sr.get("results") or []))
-        for item in sr["results"]:
+        raw_items = sr.get("results") or []
+        if inv_id and raw_items:
+            vault.record_executed_query(inv_id, "searxng", q, len(raw_items))
+        for item in raw_items:
             u = item.get("url", "")
             if u and u in seen_urls:
                 continue

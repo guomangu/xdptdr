@@ -527,7 +527,7 @@ def search_darkweb_service(
     post = post_json or _post_json_service
 
     cache = keyless_cache.get_cache()
-    cache_key = f"svc:{','.join(sorted(engines or []))}:{crawl_depth}:{max_results}:{q}"
+    cache_key = f"svc2:{','.join(sorted(engines or []))}:{crawl_depth}:{max_results}:{q}"
     if not force_refresh:
         hit = cache.get("darkweb", cache_key)
         if hit and hit.get("ok") and hit.get("results"):
