@@ -130,7 +130,7 @@ function renderVaultArchivesFiltered() {
 
 async function loadVault() {
   const sel = document.getElementById('vault-inv-select');
-  let invId = sel ? sel.value : '';
+  let invId = (sel && sel.value) || (typeof NAV_STATE !== 'undefined' && NAV_STATE.activeInvId) || (typeof HubState !== 'undefined' && HubState.invId) || '';
   if (sel) {
     try {
       const invs = await api('/api/investigations');
@@ -140,7 +140,7 @@ async function loadVault() {
           const nm = String(i.name || i.target || i.id).slice(0, 48);
           return `<option value="${esc(i.id)}">${esc(nm)}</option>`;
         }).join('');
-      if (invId) sel.value = invId;
+      if (invId && items.some(i => i.id === invId)) sel.value = invId;
       invId = sel.value;
     } catch (e) {}
   }

@@ -1,43 +1,140 @@
 // --- Dossiers ---
-async function loadDossiers() {
+let _dossiersCache = [];
+
+function _extractDossierTags(inv) {
+  // Construit les tags structurés cohérents avec la page Investigation (#tab=flux)
+  // Priorité : Arbre Personnel localStorage du dossier (si présent), sinon target_parsed + target dédupliqué.
+  const pos = [];
+  const excl = [];
+  const seen = new Set();
+  const pushTag = (rawVal, kind, mode) => {
+    const clean = typeof cleanTokenStr === 'function' ? cleanTokenStr(rawVal) : String(rawVal || '').trim().replace(/^[-+~]+/, '').trim();
+    if (!clean || (clean.length > 120 && clean.split(/\s+/).length > 10)) return;
+    const nk = typeof normMatchKey === 'function' ? normMatchKey(clean) : clean.toLowerCase();
+    if (!nk || seen.has(nk)) return;
+    seen.add(nk);
+    const k = kind || (typeof fluxInferKind === 'function' ? fluxInferKind(clean) : 'keyword');
+    const item = {value: clean, kind: k, label: clean.length > 42 ? clean.slice(0, 40) + '…' : clean};
+    if (mode === 'exclude') excl.push(item); else pos.push(item);
+  };
+  try {
+    const savedRaw = localStorage.getItem('hub-personal-tree:' + inv.id);
+    if (savedRaw) {
+      const saved = JSON.parse(savedRaw);
+      if (saved && Array.isArray(saved.tokens) && saved.tokens.length) {
+        saved.tokens.forEach(t => pushTag(t.token || t.label, t.kind, t.mode === 'exclude' ? 'exclude' : 'required'));
+      }
+    }
+  } catch (e) {}
+  if (!pos.length && !excl.length) {
+    const tp = inv.target_parsed || {};
+    if (tp.core_entity) pushTag(tp.core_entity, tp.kind === 'person' ? 'person' : '', 'required');
+    (Array.isArray(tp.qualifiers) ? tp.qualifiers : []).forEach(q => {
+      if (q && q.value && !String(q.value).startsWith('-')) {
+        pushTag(q.value, typeof fluxQualKind === 'function' ? fluxQualKind(q.type) : q.type, 'required');
+      }
+    });
+    String(inv.target || '').split(/\s+/).forEach(tok => {
+      if (!tok) return;
+      if (tok.startsWith('-')) pushTag(tok, '', 'exclude');
+      else if (!pos.length) pushTag(tok, '', 'required');
+    });
+  }
+  return {pos, excl};
+}
+
+function _renderDossierChip(item, isExcl) {
+  const kindLbl = typeof fluxKindLabel === 'function' ? fluxKindLabel(item.kind) : (item.kind || 'Terme');
+  return `<span class="chip-token ${isExcl ? 'mode-exclude' : 'mode-required'} dossier-chip" title="${esc(kindLbl + ' : ' + item.value)}"><span class="chip-kind">${esc(kindLbl)}</span>${esc(item.label)}</span>`;
+}
+
+function renderDossiersList() {
   const box = document.getElementById('dossiers-list');
-  const data = await api('/api/investigations');
-  const items = data.items || [];
+  if (!box) return;
+  const qInp = document.getElementById('dossiers-filter-q');
+  const q = qInp ? qInp.value.trim().toLowerCase() : '';
+  const activeId = String((typeof NAV_STATE !== 'undefined' && NAV_STATE.activeInvId) || (typeof HubState !== 'undefined' && HubState.invId) || '');
+  let items = (_dossiersCache || []).filter(inv => {
+    if (!q) return true;
+    return `${inv.id || ''} ${inv.name || ''} ${inv.target || ''} ${inv.notes || ''}`.toLowerCase().includes(q);
+  });
   if (!items.length) {
-    box.innerHTML = '<p class="muted">Aucun dossier sauvegardé pour le moment. Lancez une recherche dans le premier onglet.</p>';
+    box.innerHTML = '<p class="muted">Aucun dossier correspondant. Lancez une recherche dans le premier onglet.</p>';
     return;
   }
+  if (activeId) {
+    items = items.slice().sort((a, b) => (a.id === activeId ? -1 : (b.id === activeId ? 1 : 0)));
+  }
   box.innerHTML = items.map(inv => {
-    const pq = (inv.target_parsed && Array.isArray(inv.target_parsed.qualifiers)) ? inv.target_parsed.qualifiers : [];
-    const pqHtml = pq.map(q => `<span class="tree-tag-mini">${_QUAL_ICONS[q.type] || '•'} ${esc(q.value)}</span>`).join(' ');
+    const isActive = activeId && inv.id === activeId;
+    const {pos, excl} = _extractDossierTags(inv);
+    const coreTitle = (inv.target_parsed && inv.target_parsed.core_entity) || '';
+    const displayName = String(inv.name || '').length > 76 && coreTitle
+      ? `OSINT — ${coreTitle}`
+      : String(inv.name || coreTitle || inv.id).slice(0, 76);
+    const shownPos = pos.slice(0, 10);
+    const extraPos = pos.slice(10);
+    const posHtml = shownPos.map(it => _renderDossierChip(it, false)).join('')
+      + (extraPos.length ? `<details class="dossier-more-tags"><summary>+${extraPos.length} tag(s)</summary><div class="dossier-tags-wrap">${extraPos.map(it => _renderDossierChip(it, false)).join('')}</div></details>` : '');
+    const exclHtml = excl.length
+      ? `<details class="dossier-excl-tags"><summary><span class="badge b-err" style="font-size:0.68rem;">✕ ${excl.length} refusé(s)</span></summary><div class="dossier-tags-wrap">${excl.map(it => _renderDossierChip(it, true)).join('')}</div></details>`
+      : '';
+    const notePreview = String(inv.notes || '').trim();
     return `
-    <div class="result-item">
-      <div class="row" style="justify-content:space-between;">
-        <div>
-          <strong>${esc(inv.name)}</strong>
-          <span class="badge b-info" style="margin-left:6px;">${esc(inv.target)}</span>
-          ${pqHtml ? `<span style="margin-left:6px;">${pqHtml}</span>` : ''}
-          <span class="muted" style="margin-left:8px;">${esc(inv.created_at)} · IP VPN: ${esc(inv.vpn_ip)} · ${inv.searxng_count || 0} résultats SearXNG</span>
+    <div class="dossier-card${isActive ? ' active' : ''}" data-inv-id="${esc(inv.id)}">
+      <div class="dossier-head">
+        <div class="dossier-title-col" onclick="fluxLoadInv('${esc(inv.id)}')" title="Cliquer pour ouvrir ce dossier dans Investigation">
+          <div class="row" style="gap:6px; align-items:center;">
+            ${isActive ? '<span class="badge b-ok">ACTIF</span>' : ''}
+            <strong class="dossier-name">${esc(displayName)}</strong>
+            <code class="dossier-id">#${esc(inv.id)}</code>
+          </div>
+          <div class="dossier-meta">
+            <span>${esc(inv.created_at || '')}</span>
+            <span>· VPN ${esc(inv.vpn_ip || '—')}</span>
+            <span>· ${inv.searxng_count || 0} résultat(s)</span>
+            <span>· ${pos.length} validé(s)</span>
+            ${excl.length ? `<span>· ${excl.length} refusé(s)</span>` : ''}
+          </div>
         </div>
-        <div class="row">
-          <button class="sm" onclick="openVaultForInv('${esc(inv.id)}')">🌲 Arbre</button>
-          <button class="sec sm" onclick="openGraphForInv('${esc(inv.id)}')">🕸️ Graphe</button>
-          <button class="sec sm" onclick="triggerAutoPivot('${esc(inv.id)}')">🔄 Auto-Pivot</button>
-          <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=md"><button class="sec sm" type="button">⬇ Markdown</button></a>
-          <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=json"><button class="sec sm" type="button">⬇ JSON</button></a>
-          <button class="sec sm" onclick="pivotTarget('${esc(inv.target)}')">Relancer</button>
+        <div class="dossier-actions">
+          <button class="sm" onclick="fluxLoadInv('${esc(inv.id)}')" title="Ouvrir dans l'onglet Investigation">Ouvrir</button>
+          <button class="sec sm" onclick="relaunchDossier('${esc(inv.id)}')" title="Ouvrir ce dossier et relancer en respectant ses refus">Relancer</button>
+          <button class="sec sm" onclick="openVaultForInv('${esc(inv.id)}')">Arbre</button>
+          <button class="sec sm" onclick="openGraphForInv('${esc(inv.id)}')">Graphe</button>
+          <button class="sec sm" onclick="triggerAutoPivot('${esc(inv.id)}')">Auto-Pivot</button>
+          <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=md"><button class="sec sm" type="button">MD</button></a>
+          <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=json"><button class="sec sm" type="button">JSON</button></a>
           <button class="danger sm" onclick="deleteDossier('${esc(inv.id)}')">Supprimer</button>
         </div>
       </div>
-      <div style="margin-top:10px;">
-        <textarea id="note-${esc(inv.id)}" rows="2" style="width:100%;" placeholder="Notes d'analyste OSINT...">${esc(inv.notes || '')}</textarea>
-        <div style="margin-top:6px;">
-          <button class="sec sm" onclick="saveNotes('${esc(inv.id)}')">Enregistrer les notes</button>
+      <div class="dossier-tags-wrap">${posHtml || '<span class="muted" style="font-size:0.78rem;">Aucun tag structuré</span>'}${exclHtml}</div>
+      <details class="dossier-notes"${notePreview ? ' open' : ''}>
+        <summary>Notes d'analyste${notePreview ? ' (renseignées)' : ''}</summary>
+        <div style="margin-top:8px;">
+          <textarea id="note-${esc(inv.id)}" rows="2" style="width:100%;" placeholder="Notes d'analyste OSINT...">${esc(inv.notes || '')}</textarea>
+          <div style="margin-top:6px;">
+            <button class="sec sm" onclick="saveNotes('${esc(inv.id)}')">Enregistrer les notes</button>
+          </div>
         </div>
-      </div>
-    </div>
-  `;
+      </details>
+    </div>`;
   }).join('');
+}
+
+async function loadDossiers() {
+  const box = document.getElementById('dossiers-list');
+  const data = await api('/api/investigations');
+  _dossiersCache = data.items || [];
+  renderDossiersList();
+}
+
+async function relaunchDossier(invId) {
+  if (!invId) return;
+  await fluxLoadInv(invId, {explicit: true});
+  if (typeof fluxComplete === 'function') {
+    await fluxComplete(true);
+  }
 }
 
 async function saveNotes(id) {
@@ -145,31 +242,32 @@ function renderCorrelationsBanner(containerId, correlations) {
     el.innerHTML = '';
     return;
   }
-  el.innerHTML = `
-    <div class="corr-banner-v2">
-      <div class="row" style="justify-content:space-between; margin-bottom:4px;">
-        <strong style="color:#fca5a5; font-size:0.86rem;">⚡ Corrélations critiques détectées (${correlations.length})</strong>
-        <span class="muted" style="font-size:0.74rem;">Indicateurs partagés entre plusieurs cibles</span>
+  const rowsHtml = correlations.slice(0, 8).map(c => {
+    const pk = regData(c.indicator || '');
+    const desc = String(c.description || '');
+    const shortDesc = desc.length > 110 ? desc.slice(0, 110) + '…' : desc;
+    return `
+      <div class="corr-summary-row">
+        <div style="flex:1; min-width:0;">
+          <span class="badge ${c.severity === 'high' ? 'b-err' : 'b-warn'}">${c.severity === 'high' ? 'ALERTE' : 'PIVOT'}</span>
+          <strong style="margin-left:6px;">${esc(c.title)}</strong>
+          ${c.indicator ? `<code style="margin-left:6px; padding:1px 6px; border-radius:5px; background:var(--deep); font-size:0.78rem;">${esc(c.indicator)}</code>` : ''}
+          ${desc.length > 110
+            ? `<details class="corr-details"><summary>${esc(shortDesc)} (voir détails)</summary><div style="margin-top:4px; word-break:break-word;">${esc(desc)}</div></details>`
+            : (desc ? `<div class="muted" style="font-size:0.76rem; margin-top:2px;">${esc(desc)}</div>` : '')}
+        </div>
+        <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivoter</button>
       </div>
-      ${correlations.slice(0, 8).map(c => {
-        const pk = regData(c.indicator || '');
-        const desc = String(c.description || '');
-        const shortDesc = desc.length > 110 ? desc.slice(0, 110) + '…' : desc;
-        return `
-          <div class="corr-summary-row">
-            <div style="flex:1; min-width:0;">
-              <span class="badge ${c.severity === 'high' ? 'b-err' : 'b-warn'}">${c.severity === 'high' ? 'ALERTE' : 'PIVOT'}</span>
-              <strong style="margin-left:6px;">${esc(c.title)}</strong>
-              ${c.indicator ? `<code style="margin-left:6px; padding:1px 6px; border-radius:5px; background:var(--deep); font-size:0.78rem;">${esc(c.indicator)}</code>` : ''}
-              ${desc.length > 110
-                ? `<details class="corr-details"><summary>${esc(shortDesc)} (voir détails)</summary><div style="margin-top:4px; word-break:break-word;">${esc(desc)}</div></details>`
-                : (desc ? `<div class="muted" style="font-size:0.76rem; margin-top:2px;">${esc(desc)}</div>` : '')}
-            </div>
-            <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivoter</button>
-          </div>
-        `;
-      }).join('')}
-    </div>
+    `;
+  }).join('');
+  el.innerHTML = `
+    <details class="corr-banner-v2"${correlations.length <= 3 ? ' open' : ''}>
+      <summary class="row" style="justify-content:space-between; cursor:pointer; list-style:none;">
+        <strong style="color:#fca5a5; font-size:0.86rem;">⚡ Corrélations critiques détectées (${correlations.length})</strong>
+        <span class="muted" style="font-size:0.74rem;">Cliquer pour afficher/masquer les ${Math.min(8, correlations.length)} principales ▾</span>
+      </summary>
+      <div style="margin-top:8px;">${rowsHtml}</div>
+    </details>
   `;
 }
 
@@ -378,39 +476,4 @@ async function runWebCheck(url, invId = '', target = '') {
   refreshActiveViews();
 }
 
-async function inspectDocumentForensics(url, invId, target, btn) {
-  if (btn) { btn.disabled = true; btn.textContent = '⏳ Analyse...'; }
-  openInspectModal('🔬 Analyse Forensics : ' + url, '<p class="muted">Téléchargement via VPN et extraction EXIF/PDF/OCR en cours...</p>');
-  const res = await api('/api/forensics/inspect', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({url, inv_id: invId, target})
-  });
-  if (btn) { btn.disabled = false; btn.textContent = '🔬 Analyser métadonnées'; }
-  if (!res.ok) {
-    openInspectModal('🔬 Forensics (indisponible)', `<span class="badge b-warn">${esc(res.error || 'Micro-conteneur doc-forensics indisponible')}</span>`);
-    return;
-  }
-  const html = `
-    <div class="badge b-ok" style="margin-bottom:10px;">+${res.stored_findings || 0} entités &amp; métadonnées indexées dans le Coffre FTS5</div>
-    <h3>📋 Métadonnées extraites (ExifTool)</h3>
-    <pre>${esc(JSON.stringify(res.metadata || {}, null, 2))}</pre>
-    <h3>🧩 Entités extraites</h3>
-    <pre>${esc(JSON.stringify(res.entities || {}, null, 2))}</pre>
-    <h3>📄 Aperçu du texte extrait (Poppler / OCR)</h3>
-    <pre>${esc(res.extracted_text_preview || '(Aucun texte extrait)')}</pre>
-  `;
-  openInspectModal('🔬 Forensics : ' + url, html);
-  refreshActiveViews();
-}
-
-async function verifyArchiveIntegrity(archId, btn) {
-  if (btn) { btn.disabled = true; btn.textContent = '⏳ Vérif...'; }
-  const res = await api('/api/archives/' + encodeURIComponent(archId) + '/verify', {method: 'POST'});
-  if (btn) {
-    btn.disabled = false;
-    btn.textContent = res.valid ? '✅ Intègre' : '❌ Altéré';
-  }
-  toast(res.message || (res.valid ? 'Archive intègre !' : 'Erreur de vérification'));
-}
 

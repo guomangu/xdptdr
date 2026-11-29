@@ -284,14 +284,24 @@ async function syncServerRejections(invId) {
       const dom = extractRootDomain(d.value_norm || d.value_raw || '');
       if (dom) HubState.rejectedDomains.add(dom);
     });
+    // Marquer aussi comme exclus tous les tokens dont le domaine racine est refusé
+    HubState.tokens.forEach(t => {
+      const clean = typeof cleanTokenStr === 'function' ? cleanTokenStr(t.token) : String(t.token || '').trim().replace(/^[-+~]+/, '');
+      if (clean && clean.includes('.')) {
+        const rd = extractRootDomain(clean);
+        if (rd && HubState.rejectedDomains.has(rd)) t.mode = 'exclude';
+      }
+    });
     const existingNorm = new Set(HubState.tokens.map(t => normMatchKey(t.token)));
     (res.terms || []).forEach(item => {
-      const raw = String(item.value_raw || item.value_norm || '').trim();
+      const raw = (typeof cleanTokenStr === 'function' ? cleanTokenStr(item.value_raw || item.value_norm || '') : String(item.value_raw || item.value_norm || '').trim().replace(/^[-+~]+/, '').trim());
+      if (!raw || (raw.length > 180 && raw.split(/\s+/).length > 12)) return;
       const nk = normMatchKey(raw);
       if (!nk) return;
       const found = HubState.tokens.find(t => normMatchKey(t.token) === nk);
       if (found) {
         found.mode = 'exclude';
+        found.token = cleanTokenStr(found.token) || raw;
       } else if (!existingNorm.has(nk)) {
         HubState.tokens.push({
           id: 'tk' + (++_fluxTokenSeq),

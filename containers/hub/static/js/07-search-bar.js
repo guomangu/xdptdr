@@ -26,23 +26,33 @@ function _normTier(tier) {
 
 
 function fluxAddToken(token, tier, kind, meta = null, explicit = false) {
-  token = String(token || '').trim();
-  if (!token) return;
+  token = typeof cleanTokenStr === 'function' ? cleanTokenStr(token) : String(token || '').trim().replace(/^[-+~]+/, '').trim();
+  if (!token || (token.length > 180 && token.split(/\s+/).length > 12)) return;
   const normTier = _normTier(tier);
-  const existing = HubState.tokens.find(t => t.token.toLowerCase() === token.toLowerCase());
+  const nk = normMatchKey(token);
+  if (!nk) return;
+  const rd = token.includes('.') ? extractRootDomain(token) : '';
+  if (!explicit && rd && HubState.rejectedDomains && HubState.rejectedDomains.has(rd)) {
+    return;
+  }
+  const existing = HubState.tokens.find(t => normMatchKey(t.token) === nk);
   if (existing) {
     if (existing.mode === 'exclude') {
       // Fix fiabilité : une synchro AUTOMATIQUE de recherche ne doit JAMAIS
       // « revalider » une information refusée (elle reste dans l'Arbre Refusé).
       // Seul un clic explicite de l'opérateur (explicit=true) la réintègre.
       if (!explicit) {
-        toast(`« ${token} » conservé dans l'Arbre Refusé (refus persisté).`);
         return;
       }
       existing.mode = 'required';
+      existing.token = token;
+      existing.label = (meta && meta.label) || token;
       if (meta && meta.sourceUrl) existing.sourceUrl = meta.sourceUrl;
       if (meta && meta.sourceHost) existing.sourceHost = meta.sourceHost;
       if (meta && meta.citation) existing.citation = meta.citation;
+      if (HubState.invId && typeof dispatchAsyncAction === 'function') {
+        dispatchAsyncAction('unreject_term', {term: token, item_type: 'term'}, {targetBlock: 'bloc-2-triage'});
+      }
       toast(`« ${token} » déplacé dans l'Arbre Validé.`);
       savePersonalTree();
       renderTokenChips();
@@ -55,7 +65,7 @@ function fluxAddToken(token, tier, kind, meta = null, explicit = false) {
       if (meta && meta.sourceUrl && !existing.sourceUrl) { existing.sourceUrl = meta.sourceUrl; existing.sourceHost = meta.sourceHost || ''; changed = true; }
       if (meta && meta.citation && !existing.citation) { existing.citation = meta.citation; changed = true; }
       if (changed) { savePersonalTree(); renderTokenChips(); scheduleFluxParse(); fluxConfirmTerm(token); }
-      else toast('Déjà dans l\'Arbre Validé : ' + token);
+      else if (explicit) toast('Déjà dans l\'Arbre Validé : ' + token);
     }
     return;
   }

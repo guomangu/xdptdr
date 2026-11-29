@@ -388,3 +388,25 @@
   }
   @keyframes osint-spin { to { transform: rotate(360deg); } }
 
+  /* Onglet Dossiers : cartes structurées cohérentes avec la page Investigation (tags typés, zéro mur brut) */
+  .dossier-card {
+    background: var(--deep); border: 1px solid var(--border); border-radius: 12px;
+    padding: 13px 15px; margin-bottom: 12px; transition: border-color 0.15s;
+  }
+  .dossier-card:hover { border-color: rgba(29,155,240,0.5); }
+  .dossier-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(29,155,240,0.35); }
+  .dossier-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .dossier-title-col { flex: 1; min-width: 240px; cursor: pointer; }
+  .dossier-name { font-size: 0.96rem; color: var(--text); word-break: break-word; }
+  .dossier-title-col:hover .dossier-name { color: var(--accent); }
+  .dossier-id { font-size: 0.72rem; color: var(--muted); background: var(--card); padding: 1px 6px; border-radius: 5px; }
+  .dossier-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; font-size: 0.76rem; color: var(--muted); }
+  .dossier-actions { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; flex-shrink: 0; }
+  .dossier-tags-wrap { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+  .dossier-chip { font-size: 0.76rem; padding: 2px 9px; cursor: default; max-width: 100%; }
+  .dossier-more-tags, .dossier-excl-tags { display: inline-block; }
+  .dossier-more-tags summary, .dossier-excl-tags summary { cursor: pointer; font-size: 0.74rem; color: var(--muted); list-style: none; }
+  .dossier-notes { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06); }
+  .dossier-notes summary { cursor: pointer; font-size: 0.76rem; color: var(--muted); font-weight: 600; }
+
+

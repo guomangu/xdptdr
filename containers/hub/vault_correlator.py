@@ -70,10 +70,10 @@ def extract_root_domain(url_or_host: str) -> str:
 
 
 def normalize_rejection_key(val: str) -> str:
-    """Normalisation canonique anti-retour (sans accents, minuscules, sans @ ni espaces multiples)."""
+    """Normalisation canonique anti-retour (sans accents, minuscules, sans -/+/@ ni espaces multiples)."""
     s = unicodedata.normalize("NFKD", str(val or ""))
     s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
-    s = s.lower().strip().lstrip("@")
+    s = s.lower().strip().lstrip("-+~@ \t")
     s = re.sub(r"[\s_\-]+", " ", s)
     return s.strip(" ,.;:\"'()[]{}")
 

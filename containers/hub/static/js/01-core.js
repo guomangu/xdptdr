@@ -285,14 +285,17 @@ const HubState = {
   autopivotDepth: 2,
 };
 
-// Normalisation canonique anti-retour des refus (sans accents, minuscules, sans @ ni ponctuation)
+// Normalisation canonique anti-retour des refus (sans accents, minuscules, sans -/+/@ ni ponctuation)
+function cleanTokenStr(val) {
+  return String(val || '').trim().replace(/^[-+~]+/, '').trim();
+}
 function normMatchKey(val) {
   return String(val || '')
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .trim()
-    .replace(/^@+/, '')
+    .replace(/^[-+~@\s]+/, '')
     .replace(/[\s_\-]+/g, ' ')
     .replace(/^[,.;:"'()\[\]{}]+|[,.;:"'()\[\]{}]+$/g, '');
 }
@@ -437,7 +440,16 @@ function setTheme(name) {
 }
 
 function fluxTokensQuery() {
-  return HubState.tokens.map(t => t.mode === 'exclude' ? '-' + t.token : t.token).join(' ').trim();
+  const seen = new Set();
+  const out = [];
+  (HubState.tokens || []).forEach(t => {
+    const clean = cleanTokenStr(t.token);
+    const nk = normMatchKey(clean);
+    if (!clean || !nk || (clean.length > 180 && clean.split(/\s+/).length > 12) || seen.has(nk)) return;
+    seen.add(nk);
+    out.push(t.mode === 'exclude' ? '-' + clean : clean);
+  });
+  return out.join(' ').trim();
 }
 
 function fluxComposeTarget() {

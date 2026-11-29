@@ -204,3 +204,39 @@ async function loadActivityFeed() {
 }
 
 // ==================== Spec 06 — Flux « Twitter-like » & Boucle Tag-Driven ====================
+
+async function inspectDocumentForensics(url, invId, target, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Analyse...'; }
+  openInspectModal('🔬 Analyse Forensics : ' + url, '<p class="muted">Téléchargement via VPN et extraction EXIF/PDF/OCR en cours...</p>');
+  const res = await api('/api/forensics/inspect', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({url, inv_id: invId, target})
+  });
+  if (btn) { btn.disabled = false; btn.textContent = '🔬 Analyser métadonnées'; }
+  if (!res.ok) {
+    openInspectModal('🔬 Forensics (indisponible)', `<span class="badge b-warn">${esc(res.error || 'Micro-conteneur doc-forensics indisponible')}</span>`);
+    return;
+  }
+  const html = `
+    <div class="badge b-ok" style="margin-bottom:10px;">+${res.stored_findings || 0} entités &amp; métadonnées indexées dans le Coffre FTS5</div>
+    <h3>📋 Métadonnées extraites (ExifTool)</h3>
+    <pre>${esc(JSON.stringify(res.metadata || {}, null, 2))}</pre>
+    <h3>🧩 Entités extraites</h3>
+    <pre>${esc(JSON.stringify(res.entities || {}, null, 2))}</pre>
+    <h3>📄 Aperçu du texte extrait (Poppler / OCR)</h3>
+    <pre>${esc(res.extracted_text_preview || '(Aucun texte extrait)')}</pre>
+  `;
+  openInspectModal('🔬 Forensics : ' + url, html);
+  refreshActiveViews();
+}
+
+async function verifyArchiveIntegrity(archId, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Vérif...'; }
+  const res = await api('/api/archives/' + encodeURIComponent(archId) + '/verify', {method: 'POST'});
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = res.valid ? '✅ Intègre' : '❌ Altéré';
+  }
+  toast(res.message || (res.valid ? 'Archive intègre !' : 'Erreur de vérification'));
+}

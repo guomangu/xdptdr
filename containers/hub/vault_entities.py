@@ -461,7 +461,7 @@ def set_finding_triage(inv_id, finding_id, triage_state, promote_pivots=True):
                 if fam == "family:noise":
                     fam = "family:ecosystem"
                 conn.execute(
-                    "UPDATE findings SET triage_state = ?, confidence = ?, tags = ?, family = ?, validated_count = ? WHERE id = ?",
+                    "UPDATE findings SET triage_state = ?, triage_status = 'validated', confidence = ?, tags = ?, family = ?, validated_count = ? WHERE id = ?",
                     (state, conf, tags, fam, val_cnt, finding_id),
                 )
                 if promote_pivots:
@@ -486,7 +486,7 @@ def set_finding_triage(inv_id, finding_id, triage_state, promote_pivots=True):
                 fam = "family:noise"
                 tags = _merge_tag(tags, add_tag="qual:human_rejected", remove_tag="qual:human_validated")
                 conn.execute(
-                    "UPDATE findings SET triage_state = ?, confidence = ?, tags = ?, family = ? WHERE id = ?",
+                    "UPDATE findings SET triage_state = ?, triage_status = 'rejected', confidence = ?, tags = ?, family = ? WHERE id = ?",
                     (state, conf, tags, fam, finding_id),
                 )
                 cur = conn.execute(
@@ -498,7 +498,7 @@ def set_finding_triage(inv_id, finding_id, triage_state, promote_pivots=True):
                 tags = _merge_tag(tags, remove_tag="qual:human_rejected")
                 tags = _merge_tag(tags, remove_tag="qual:human_validated")
                 conn.execute(
-                    "UPDATE findings SET triage_state = 'untriaged', tags = ? WHERE id = ?",
+                    "UPDATE findings SET triage_state = 'untriaged', triage_status = 'pending', tags = ? WHERE id = ?",
                     (tags, finding_id),
                 )
             conn.commit()
@@ -557,7 +557,7 @@ def reject_findings_by_source_domain(inv_id, domain):
                     fid = r["id"]
                     new_tags = _merge_tag(r["tags"] or "", add_tag="qual:human_rejected", remove_tag="qual:human_validated")
                     conn.execute(
-                        "UPDATE findings SET triage_state = 'rejected', family = 'family:noise', confidence = 0.0, tags = ? WHERE id = ?",
+                        "UPDATE findings SET triage_state = 'rejected', triage_status = 'rejected', family = 'family:noise', confidence = 0.0, tags = ? WHERE id = ?",
                         (new_tags, fid),
                     )
                     cur = conn.execute(
@@ -585,10 +585,14 @@ def reject_findings_by_source_domain(inv_id, domain):
 def add_rejected_item(inv_id, item_type, value_raw):
     A.init_db()
     itype = str(item_type or "term").strip().lower()
+    raw_clean = str(value_raw or "").strip().lstrip("-+~")
+    if len(raw_clean) > 180 and len(raw_clean.split()) > 12:
+        return {"ok": False, "error": "terme trop long (cible complète ignorée)"}
     if itype == "domain":
-        norm = A.extract_root_domain(value_raw)
+        norm = A.extract_root_domain(raw_clean)
+        raw_clean = norm or raw_clean
     else:
-        norm = A.normalize_rejection_key(value_raw)
+        norm = A.normalize_rejection_key(raw_clean)
     if not inv_id or not norm:
         return {"ok": False, "error": "inv_id et valeur requis"}
     now = A._utc_now_iso()
@@ -600,7 +604,7 @@ def add_rejected_item(inv_id, item_type, value_raw):
                 INSERT OR IGNORE INTO rejected_items (inv_id, item_type, value_norm, value_raw, created_at)
                 VALUES (?, ?, ?, ?, ?)
                 """,
-                (str(inv_id), itype, norm, str(value_raw)[:300], now),
+                (str(inv_id), itype, norm, raw_clean[:180], now),
             )
             # Annuler les pivots pending correspondant à cette valeur refusée
             conn.execute(
@@ -613,7 +617,7 @@ def add_rejected_item(inv_id, item_type, value_raw):
             conn.commit()
         finally:
             conn.close()
-    return {"ok": True, "inv_id": inv_id, "item_type": itype, "value_norm": norm, "value_raw": str(value_raw)}
+    return {"ok": True, "inv_id": inv_id, "item_type": itype, "value_norm": norm, "value_raw": raw_clean}
 
 
 def remove_rejected_item(inv_id, item_type, value_raw):
@@ -1120,18 +1124,25 @@ def record_autopivot_entity(inv_id, entity_raw, entity_type, depth=1, score=0.0,
 
 # --- Spec V2 §2.1 : statut de triage binaire (pending/validated/rejected) ---
 def set_triage_status(inv_id, finding_id, status):
-    """Pose le champ `triage_status` (pending|validated|rejected) sur un finding."""
+    """Pose le champ `triage_status` (pending|validated|rejected) sur un finding et synchronise `triage_state`."""
     status = str(status or "pending").strip().lower()
     if status not in ("pending", "validated", "rejected"):
         return {"ok": False, "error": f"triage_status invalide: {status}"}
+    mapped_state = "untriaged" if status == "pending" else status
     A.init_db()
     with A._DB_LOCK:
         conn = A._connect()
         try:
-            cur = conn.execute(
-                "UPDATE findings SET triage_status = ? WHERE id = ? AND (inv_id = ? OR ? = '')",
-                (status, str(finding_id), str(inv_id or ""), str(inv_id or "")),
-            )
+            if status == "rejected":
+                cur = conn.execute(
+                    "UPDATE findings SET triage_status = ?, triage_state = ?, family = 'family:noise', confidence = 0.0 WHERE id = ? AND (inv_id = ? OR ? = '')",
+                    (status, mapped_state, str(finding_id), str(inv_id or ""), str(inv_id or "")),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE findings SET triage_status = ?, triage_state = ? WHERE id = ? AND (inv_id = ? OR ? = '')",
+                    (status, mapped_state, str(finding_id), str(inv_id or ""), str(inv_id or "")),
+                )
             conn.commit()
             return {"ok": cur.rowcount > 0, "finding_id": finding_id, "triage_status": status, "updated": cur.rowcount}
         finally:

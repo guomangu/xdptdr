@@ -22,13 +22,16 @@ let _gCanvasBound = false;
 async function loadGraph() {
   // Peupler la liste déroulante des dossiers
   const sel = document.getElementById('graph-inv-select');
-  const prevVal = sel.value;
+  const prevVal = (sel && sel.value) || (typeof NAV_STATE !== 'undefined' && NAV_STATE.activeInvId) || (typeof HubState !== 'undefined' && HubState.invId) || '';
   try {
     const invs = await api('/api/investigations');
     const items = invs.items || [];
     sel.innerHTML = '<option value="">🌐 Tout le coffre (vue globale)</option>' +
-      items.map(i => `<option value="${esc(i.id)}">${esc(i.name)} (${esc(i.target)})</option>`).join('');
-    if (prevVal) sel.value = prevVal;
+      items.map(i => {
+        const nm = String(i.name || i.id).slice(0, 48);
+        return `<option value="${esc(i.id)}">${esc(nm)}</option>`;
+      }).join('');
+    if (prevVal && items.some(i => i.id === prevVal)) sel.value = prevVal;
   } catch (e) {}
 
   const invId = sel.value || '';

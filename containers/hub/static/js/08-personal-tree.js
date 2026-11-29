@@ -15,20 +15,36 @@ function loadPersonalTree(invId) {
     if (!raw) return false;
     const parsed = JSON.parse(raw);
     if (parsed && Array.isArray(parsed.tokens) && parsed.tokens.length) {
-      HubState.tokens = parsed.tokens.map(t => Object.assign({
-        id: 'tk' + (++_fluxTokenSeq),
-        label: t.label || t.token,
-        token: t.token || t.label,
-        tier: _normTier(t.tier),
-        kind: t.kind || fluxInferKind(t.token || ''),
-        mode: t.mode || 'required',
-        sourceUrl: t.sourceUrl || '',
-        sourceHost: t.sourceHost || '',
-        citation: t.citation || '',
-        origin: t.origin || 'initial',
-      }, t));
+      const byNorm = new Map();
+      parsed.tokens.forEach(t => {
+        const cleanTok = typeof cleanTokenStr === 'function' ? cleanTokenStr(t.token || t.label || '') : String(t.token || t.label || '').trim().replace(/^[-+~]+/, '').trim();
+        if (!cleanTok || (cleanTok.length > 180 && cleanTok.split(/\s+/).length > 12)) return;
+        const nk = normMatchKey(cleanTok);
+        if (!nk) return;
+        const wasPrefixedExcl = /^\s*-/.test(String(t.token || ''));
+        const mode = (t.mode === 'exclude' || wasPrefixedExcl) ? 'exclude' : (t.mode || 'required');
+        const prev = byNorm.get(nk);
+        if (prev) {
+          if (mode === 'exclude') prev.mode = 'exclude';
+          return;
+        }
+        const cleanLbl = typeof cleanTokenStr === 'function' ? (cleanTokenStr(t.label || '') || cleanTok) : cleanTok;
+        byNorm.set(nk, Object.assign({
+          id: 'tk' + (++_fluxTokenSeq),
+          label: cleanLbl,
+          token: cleanTok,
+          tier: _normTier(t.tier),
+          kind: t.kind || fluxInferKind(cleanTok),
+          mode,
+          sourceUrl: t.sourceUrl || '',
+          sourceHost: t.sourceHost || '',
+          citation: t.citation || '',
+          origin: t.origin || 'initial',
+        }, t, {token: cleanTok, label: cleanLbl, mode, tier: _normTier(t.tier)}));
+      });
+      HubState.tokens = Array.from(byNorm.values());
       HubState.skippedTokens = new Set(parsed.skipped || []);
-      return true;
+      return HubState.tokens.length > 0;
     }
   } catch (e) {}
   return false;
@@ -42,14 +58,27 @@ async function seedPersonalTreeFromTarget(target) {
     const p = r && r.parsed;
     if (p) {
       const addSeed = (val, tier, kind, mode) => {
-        val = String(val || '').trim();
-        if (!val || HubState.tokens.some(t => t.token.toLowerCase() === val.toLowerCase())) return;
+        val = typeof cleanTokenStr === 'function' ? cleanTokenStr(val) : String(val || '').trim().replace(/^[-+~]+/, '').trim();
+        if (!val || (val.length > 180 && val.split(/\s+/).length > 12)) return;
+        const nk = normMatchKey(val);
+        if (!nk) return;
+        const existing = HubState.tokens.find(t => normMatchKey(t.token) === nk);
+        if (existing) {
+          if (mode === 'exclude') existing.mode = 'exclude';
+          return;
+        }
+        const rd = val.includes('.') ? extractRootDomain(val) : '';
+        if (mode !== 'exclude' && rd && HubState.rejectedDomains && HubState.rejectedDomains.has(rd)) {
+          mode = 'exclude';
+        }
         HubState.tokens.push({
           id: 'tk' + (++_fluxTokenSeq), label: val, token: val,
           tier: _normTier(tier), kind: kind || fluxInferKind(val), mode: mode || 'required',
           sourceUrl: '', sourceHost: '', citation: 'Information initiale du dossier', origin: 'initial',
         });
       };
+      // Exclusions en PREMIER : elles ne peuvent jamais être écrasées par un qualificateur positif
+      (p.exclusions || []).forEach(ex => addSeed(ex, 'common', fluxInferKind(ex), 'exclude'));
       if (p.core_entity) addSeed(p.core_entity, p.kind === 'person' ? 'rare' : 'unique', p.kind === 'person' ? 'person' : fluxInferKind(p.core_entity), 'required');
       const tt = p.tiered_tokens || {};
       (tt.unique || []).forEach(x => addSeed(x.value, 'unique', fluxInferKind(x.value), 'required'));
@@ -57,7 +86,6 @@ async function seedPersonalTreeFromTarget(target) {
       (p.qualifiers || []).forEach(q => {
         if (q && q.value) addSeed(q.value, q.weight >= 0.95 ? 'unique' : (q.weight >= 0.8 ? 'rare' : 'common'), fluxQualKind(q.type), 'required');
       });
-      (p.exclusions || []).forEach(ex => addSeed(ex, 'common', fluxInferKind(ex), 'exclude'));
     }
   } catch (e) {}
   savePersonalTree();

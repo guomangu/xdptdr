@@ -1,29 +1,27 @@
-// À chaque clic sur « Rechercher », les tags saisis passent en « Tags validés » :
-// la phrase personne devient UN tag 👤, chaque qualificatif devient son propre tag typé
-// (« 68 000 colmar » -> deux tags liés, « guillaume anguenot » -> un tag nom+prénom).
+// À chaque clic sur « Rechercher », SEULE la saisie neuve de #flux-input est parsée
+// et ajoutée en tags validés (jamais les tokens déjà exclus/refusés de la barre).
 async function fluxSyncSearchedTags(target) {
   const inp = document.getElementById('flux-input');
   const rawPhrase = inp ? inp.value.trim().replace(/^["']|["']$/g, '') : '';
+  if (!rawPhrase) return;
   let added = 0;
   try {
-    const r = await api('/api/parse-target?q=' + encodeURIComponent(target) + '&preset=general');
+    const r = await api('/api/parse-target?q=' + encodeURIComponent(rawPhrase) + '&preset=general');
     const p = r && r.parsed;
     if (p) {
       if (p.core_entity) {
-        if (p.kind === 'person') { fluxAddToken(String(p.core_entity), 'unique', 'person'); added++; }
-        else { fluxAddToken(String(p.core_entity), 'common', fluxInferKind(String(p.core_entity))); added++; }
+        if (p.kind === 'person') { fluxAddToken(String(p.core_entity), 'unique', 'person', null, false); added++; }
+        else { fluxAddToken(String(p.core_entity), 'common', fluxInferKind(String(p.core_entity)), null, false); added++; }
       }
       (p.qualifiers || []).forEach(q => {
         if (q && q.value) {
           const v = String(q.value);
-          // ne pas re-découper la phrase saisie en mots isolés : elle reste un seul tag (voir ci-dessous)
-          if (rawPhrase && q.type === 'keyword' && rawPhrase.toLowerCase().indexOf(v.toLowerCase()) >= 0) return;
-          fluxAddToken(v, 'common', fluxQualKind(q.type)); added++;
+          if (q.type === 'keyword' && rawPhrase.toLowerCase().indexOf(v.toLowerCase()) >= 0) return;
+          fluxAddToken(v, 'common', fluxQualKind(q.type), null, false); added++;
         }
       });
-      // la phrase saisie entière devient UN seul tag d'information (jamais découpée en mots)
-      if (rawPhrase && !HubState.tokens.some(t => t.token.toLowerCase() === rawPhrase.toLowerCase())) {
-        fluxAddToken(rawPhrase, 'common', fluxInferKind(rawPhrase)); added++;
+      if (rawPhrase && !HubState.tokens.some(t => normMatchKey(t.token) === normMatchKey(rawPhrase))) {
+        fluxAddToken(rawPhrase, 'common', fluxInferKind(rawPhrase), null, false); added++;
       }
     }
   } catch (e) {}
@@ -31,7 +29,7 @@ async function fluxSyncSearchedTags(target) {
   if (inp) inp.value = '';
 }
 
-async function fluxComplete() {
+async function fluxComplete(forceRelaunch = false) {
   // Fiabilité : UNE seule recherche à la fois, et son état est TOUJOURS affiché (bannière + bouton + journal)
   if (HubState.searchRunning) {
     toast('Une recherche est déjà en cours (1 max à la fois) — elle est affichée dans la bannière en haut de page.');
@@ -47,7 +45,7 @@ async function fluxComplete() {
     .map(t => t.token);
   const engSig = Object.keys(HubState.engines || {}).filter(k => HubState.engines[k]).sort().join(',');
   const qSig = `${HubState.invId || ''}|${normMatchKey(target)}|${engSig}`;
-  if (HubState.invId && !newTokens.length && HubState.executedQueries && HubState.executedQueries.has(qSig)) {
+  if (!forceRelaunch && HubState.invId && !newTokens.length && HubState.executedQueries && HubState.executedQueries.has(qSig)) {
     toast('Cette requête a déjà été exécutée pour ce dossier (filtrée pour éviter les doublons).');
     pushCmdLog(`[SKIP] requête déjà exécutée : "${target}"`);
     return;
@@ -235,8 +233,13 @@ async function fluxLoadInv(invId, opts) {
     HubState.confBefore = {};
     HubState.pendingNewCount = 0;
     const restored = loadPersonalTree(inv.id);
-    if (!restored) await seedPersonalTreeFromTarget(HubState.invTarget);
     if (typeof syncServerRejections === 'function') await syncServerRejections(inv.id);
+    if (!restored) {
+      await seedPersonalTreeFromTarget(HubState.invTarget);
+      if (typeof syncServerRejections === 'function') await syncServerRejections(inv.id);
+    }
+    // Marquer les tokens déjà présents dans le dossier comme appliqués (évite de tout ré-envoyer en append_tokens)
+    HubState.appliedTokens = HubState.tokens.filter(t => t.mode !== 'exclude').map(t => t.token);
     if (typeof syncExecutedQueries === 'function') syncExecutedQueries(inv.id);
     const inp = document.getElementById('flux-input');
     if (inp) inp.value = '';

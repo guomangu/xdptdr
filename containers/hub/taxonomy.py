@@ -396,11 +396,11 @@ def parse_target_spec(target):
         operators.append(m.group(1).strip())
     working = re.sub(r"(?:^|\s)(?:site|filetype|ext|inurl|intitle):[^\s\"']+", " ", working, flags=re.IGNORECASE)
 
-    for m in re.finditer(r"(?:^|\s)-([a-zA-ZÀ-ÿ0-9._-]{2,40})(?=$|\s)", working):
-        ex = normalize_text(m.group(1))
+    for m in re.finditer(r"(?:^|\s)-+([^\s\"'-][^\s\"']{1,179})(?=$|\s)", working):
+        ex = normalize_text(m.group(1).strip())
         if ex and ex not in exclusions:
             exclusions.append(ex)
-    working = re.sub(r"(?:^|\s)-[a-zA-ZÀ-ÿ0-9._-]{2,40}(?=$|\s)", " ", working)
+    working = re.sub(r"(?:^|\s)-+[^\s\"'-][^\s\"']{1,179}(?=$|\s)", " ", working)
 
     for m in re.finditer(r"\b((?:19|20)\d{2})\.\.((?:19|20)\d{2})\b", working):
         temporal_constraints.append(f"{m.group(1)}..{m.group(2)}")

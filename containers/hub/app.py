@@ -2090,6 +2090,71 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
     return {"ok": True, "started": True, "status": state}
 
 
+def sanitize_target_tokens(base_target, append_tokens=None, inv_id=""):
+    """
+    Déduplique et assainit une cible OSINT + `append_tokens` :
+    - supprime les préfixes répétés (`--`, `---`, `------`)
+    - empêche toute croissance exponentielle / duplication de la cible
+    - n'ajoute JAMAIS un terme ou domaine présent dans `rejected_items` (inv_id)
+    Retourne `(clean_target, clean_append_tokens)`.
+    """
+    raw_base = str(base_target or "").strip()
+    seen = {}       # norm_key -> [clean_token, is_excluded]
+    order = []
+
+    def _add(tok, is_excl=False):
+        clean = str(tok or "").strip().lstrip("-+~").strip()
+        if not clean or (len(clean) > 180 and len(clean.split()) > 12):
+            return None
+        nk = vault.normalize_rejection_key(clean)
+        if not nk:
+            return None
+        if inv_id and vault.is_rejected_value(inv_id, clean):
+            is_excl = True
+        if nk in seen:
+            if is_excl:
+                seen[nk][1] = True
+            return None
+        seen[nk] = [clean, bool(is_excl)]
+        order.append(nk)
+        return (clean, nk, bool(is_excl))
+
+    for part in raw_base.split():
+        p = part.strip()
+        if not p:
+            continue
+        is_excl = p.startswith("-")
+        _add(p, is_excl=is_excl)
+
+    norm_base_pos = " ".join(nk for nk in order if not seen[nk][1])
+    clean_append = []
+    for tok in (append_tokens or []):
+        t = str(tok or "").strip()
+        if not t or t.startswith("-"):
+            continue
+        if len(t) > 180 and len(t.split()) > 12:
+            continue
+        clean = t.lstrip("-+~").strip()
+        nk = vault.normalize_rejection_key(clean)
+        if not nk:
+            continue
+        if inv_id and vault.is_rejected_value(inv_id, clean):
+            continue
+        if nk in seen:
+            continue
+        if f" {nk} " in f" {norm_base_pos} ":
+            continue
+        added = _add(clean, is_excl=False)
+        if added and not added[2]:
+            clean_append.append(clean)
+            norm_base_pos = f"{norm_base_pos} {nk}".strip()
+
+    pos_parts = [seen[nk][0] for nk in order if not seen[nk][1]][:32]
+    excl_parts = [f"-{seen[nk][0]}" for nk in order if seen[nk][1]][:24]
+    clean_target = " ".join(pos_parts + excl_parts).strip()
+    return clean_target or raw_base[:240], clean_append
+
+
 def perform_investigation(
     target,
     name="",
@@ -2127,10 +2192,13 @@ def perform_investigation(
         incremental = True
         inv_id = existing_inv["id"]
         base_target = str(existing_inv.get("target") or target).strip() or target
-        if append_tokens:
-            target = f"{base_target} {' '.join(append_tokens)}".strip()
-        name = str(name or "").strip() or str(existing_inv.get("name") or f"OSINT - {base_target}")
-    name = str(name or "").strip() or f"OSINT - {target}"
+        base_clean, _ = sanitize_target_tokens(base_target, None, inv_id=inv_id)
+        target, append_tokens = sanitize_target_tokens(base_clean, append_tokens, inv_id=inv_id)
+        base_target = base_clean
+        name = str(name or "").strip() or str(existing_inv.get("name") or f"OSINT - {base_target[:80]}")
+    else:
+        target, _ = sanitize_target_tokens(target, None, inv_id="")
+    name = str(name or "").strip() or f"OSINT - {target[:80]}"
     target_spec = taxonomy.parse_target_spec(target)
     ttype = target_spec["kind"]
     sf_target = target_spec["sf_target"] or target

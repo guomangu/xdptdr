@@ -840,8 +840,26 @@ def reclassify_investigation(inv_id=""):
                             now_ts,
                         ),
                     )
+                orig_by_id = {f["id"]: f for f in findings}
                 for item in built["enriched"]:
-                    tags_ser = taxonomy.serialize_tags(item["tags_list"])
+                    orig = orig_by_id.get(item["id"]) or {}
+                    orig_state = str(orig.get("triage_state") or "").strip().lower()
+                    orig_status = str(orig.get("triage_status") or "").strip().lower()
+                    is_rej = (
+                        orig_state == "rejected"
+                        or orig_status == "rejected"
+                        or A.is_rejected_value(iid, item.get("url") or "")
+                        or A.is_rejected_value(iid, item.get("value") or "")
+                        or A.is_rejected_value(iid, item.get("title") or "")
+                    )
+                    tags_list = [t for t in (item.get("tags_list") or []) if t != "qual:human_validated"] if is_rej else list(item.get("tags_list") or [])
+                    if is_rej:
+                        if "qual:human_rejected" not in tags_list:
+                            tags_list.append("qual:human_rejected")
+                        item["family"] = "family:noise"
+                        item["confidence"] = 0.0
+                        item["validated_count"] = 0
+                    tags_ser = taxonomy.serialize_tags(tags_list)
                     conn.execute(
                         """
                         UPDATE findings
@@ -849,7 +867,9 @@ def reclassify_investigation(inv_id=""):
                             data_type = ?, data_domain = ?, anchor_score = ?, confidence = ?,
                             specificity_tier = ?, specificity_score = ?, art_domain = ?,
                             temporal_era = ?, vitality_state = ?, characteristics = ?,
-                            primary_profile_path = ?, profile_hypotheses = ?, validated_count = ?
+                            primary_profile_path = ?, profile_hypotheses = ?, validated_count = ?,
+                            triage_state = CASE WHEN ? THEN 'rejected' ELSE triage_state END,
+                            triage_status = CASE WHEN ? THEN 'rejected' ELSE triage_status END
                         WHERE id = ?
                         """,
                         (
@@ -870,11 +890,13 @@ def reclassify_investigation(inv_id=""):
                             str(item.get("primary_profile_path", ""))[:180],
                             json.dumps(item.get("profile_hypotheses") or [], ensure_ascii=False),
                             int(item.get("validated_count") or 0),
+                            1 if is_rej else 0,
+                            1 if is_rej else 0,
                             item["id"],
                         ),
                     )
                     conn.execute("DELETE FROM vault_fts WHERE ref_type = 'finding' AND ref_id = ?", (item["id"],))
-                    fts_tokens = " ".join(item["tags_list"] + [item["family"]])
+                    fts_tokens = " ".join(tags_list + [item["family"]])
                     fts_content = " ".join([
                         str(item.get("value") or ""),
                         str(item.get("url") or ""),

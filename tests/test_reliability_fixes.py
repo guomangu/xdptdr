@@ -343,5 +343,47 @@ class TestHealthResilience(ReliabilityTestBase):
         self.assertIn("stack_profile", sent["payload"])
 
 
+class TestTargetSanitizationAndRejections(ReliabilityTestBase):
+    def test_parse_target_strips_email_handle_and_url_exclusions(self):
+        import taxonomy
+        q = "guillaume anguenot colmar -contact@minuit12.fr ------contact@minuit12.fr -@leo.anguenot -https://fr.linkedin.com/in/foo"
+        spec = taxonomy.parse_target_spec(q)
+        self.assertEqual(spec["emails"], [])
+        self.assertEqual(spec["usernames"], [])
+        self.assertEqual(spec["domains"], [])
+        self.assertIn("contact@minuit12.fr", spec["exclusions"])
+        self.assertIn("@leo.anguenot", spec["exclusions"])
+
+    def test_sanitize_target_tokens_dedups_and_blocks_rejected(self):
+        inv = "inv_san1"
+        self.vault.add_rejected_item(inv, "term", "-contact@minuit12.fr")
+        self.vault.add_rejected_item(inv, "domain", "linkedin.com")
+        base = "guillaume anguenot colmar ---contact@minuit12.fr colmar guillaume"
+        clean, appended = self.app.sanitize_target_tokens(
+            base,
+            ["colmar", "contact@minuit12.fr", "fr.linkedin.com", "mulhouse"],
+            inv_id=inv,
+        )
+        self.assertEqual(appended, ["mulhouse"])
+        self.assertNotIn("---", clean)
+        self.assertIn("-contact@minuit12.fr", clean)
+        self.assertEqual(clean.lower().count("colmar"), 1)
+        self.assertIn("mulhouse", clean)
+
+    def test_reclassify_preserves_rejected_findings(self):
+        inv = "inv_reclass_rej"
+        self.vault.store_findings(inv, "guillaume anguenot colmar", [
+            {"source": "searxng", "title": "Guillaume Anguenot Colmar", "value": "https://bad.example/p", "url": "https://bad.example/p"},
+        ])
+        f = self.vault.search_vault(query="", inv_id=inv, limit=5)["findings"][0]
+        self.vault.set_finding_triage(inv, f["id"], "rejected")
+        self.vault.reclassify_investigation(inv)
+        f_after = self.vault.search_vault(query="", inv_id=inv, limit=5)["findings"][0]
+        self.assertEqual(f_after["triage_state"], "rejected")
+        self.assertEqual(f_after["triage_status"], "rejected")
+        self.assertEqual(f_after["family"], "family:noise")
+        self.assertEqual(float(f_after["confidence"]), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

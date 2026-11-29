@@ -175,10 +175,16 @@
   <!-- ==================== TAB 4 : DOSSIERS & RAPPORTS ==================== -->
   <div id="tab-dossiers" class="tab-panel">
     <div class="card">
-      <h2>
-        <span>📁 Dossiers d'investigation sauvegardés (portables dans ./hub-data/)</span>
-        <button class="sec sm" onclick="loadDossiers()">Actualiser</button>
-      </h2>
+      <div class="row" style="justify-content:space-between; margin-bottom:12px; gap:10px;">
+        <div>
+          <h2 style="margin:0;">Dossiers d'investigation sauvegardés</h2>
+          <div class="muted" style="font-size:0.78rem; margin-top:2px;">Portables dans <code>./hub-data/</code> · Cliquez sur un dossier pour l'ouvrir dans Investigation.</div>
+        </div>
+        <div class="row" style="gap:6px;">
+          <input type="text" id="dossiers-filter-q" placeholder="Filtrer par nom, cible ou ID…" oninput="renderDossiersList()" style="min-width:220px; padding:6px 10px; font-size:0.82rem;">
+          <button class="sec sm" onclick="loadDossiers()">Actualiser</button>
+        </div>
+      </div>
       <div id="dossiers-list" class="muted">Chargement...</div>
     </div>
   </div>
