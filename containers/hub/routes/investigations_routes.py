@@ -61,7 +61,7 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
     if parsed.path == "/api/investigate/autopivot/status":
         inv_id = qs.get("inv_id", [""])[0]
         with A._AUTOPIVOT_LOCK:
-            st = A._AUTOPIVOT_STATE.get(inv_id) or {"inv_id": inv_id, "running": False, "pivots": [], "findings_added": 0, "log": []}
+            st = A.serialize_autopivot_state(A._AUTOPIVOT_STATE.get(inv_id), inv_id)
         handler._send_json({"ok": True, "status": st})
         return True
     if parsed.path == "/api/investigations":

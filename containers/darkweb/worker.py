@@ -55,7 +55,7 @@ async def search(request):
     crawl_depth = max(0, min(2, int(body.get("crawl_depth", 0) or 0)))
 
     tasks = {name: engines.search_engine(name, query, max_results=max_results) for name in names}
-    engine_status = await engine_runner.run_engines(tasks, timeout=60.0)
+    engine_status = await engine_runner.run_engines(tasks, timeout=18.0)
 
     all_results = []
     for name in names:

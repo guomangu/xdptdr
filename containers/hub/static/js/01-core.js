@@ -281,7 +281,7 @@ const HubState = {
   searchRunning: null,   // {target, startedAt, invId} — UNE recherche max à la fois, toujours affichée
   confBefore: {},
   theme: 'dim',
-  engines: {web: true, social: true, archives: true, deep: false, spiderfoot: false, darkweb: false},
+  engines: {web: true, social: true, archives: true, deep: true, spiderfoot: true, darkweb: true},
   autopivotDepth: 2,
 };
 

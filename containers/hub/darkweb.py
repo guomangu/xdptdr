@@ -562,17 +562,27 @@ def search_darkweb_service(
             results, inv_id=inv_id, target=target or q,
             sse_publish=sse_publish, sse_event="darkweb_hit",
         )
+    eng_map = data.get("engines") or {}
+    failed_engines = [n for n, st in eng_map.items() if isinstance(st, dict) and not st.get("ok")]
+    ok_engines = [n for n, st in eng_map.items() if isinstance(st, dict) and st.get("ok")]
+    warning = ""
+    if failed_engines and ok_engines:
+        warning = f"moteurs .onion hors ligne isolés : {', '.join(failed_engines)}"
+    elif failed_engines and not ok_engines:
+        warning = f"tous les moteurs darkweb injoignables ({', '.join(failed_engines)})"
+
     out = {
         "ok": True,
         "mode": "service",
         "engine": "darkweb-service",
         "query": q,
-        "engines": data.get("engines", {}),
+        "engines": eng_map,
         "results": results,
         "count": data.get("count", len(results)),
         "findings_added": ingest_res["stored"],
         "ingested": ingest_res["ingested"],
         "invalid": ingest_res["invalid"],
+        "warning": warning,
     }
     cache.set("darkweb", cache_key, {k: out[k] for k in ("ok", "mode", "engine", "query", "engines", "results", "count")}, ttl=keyless_cache.DEFAULT_TTLS["darkweb"])
     return out

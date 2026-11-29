@@ -136,6 +136,32 @@ def extract_entities_from_text(text: str) -> dict:
     return out
 
 
+ENGINE_SELF_ONIONS = frozenset({
+    "juhanurmihxlp77nkq76byazcldy2hlmovfu2epvl5ankdibsot4csyd.onion",  # Ahmia miroir footer
+    "xmh57jrknzkhv6y3ls3ubitzfqnkrwxhopf5aygthi7d6rplyvk2noad.onion",  # Torch
+    "haystak5njsmn5sgcjp2c5l5w4hkb3d5ztb6lvwg4h3n7k2x3ad.onion",        # Haystak
+    "tor66sewebgibcqjfbr2nh5ztfsaahoc4p2q4n5bc3sibdqwv4w5yd.onion",    # Tor66
+})
+
+
+def _is_engine_self_link(onion_url: str, source_url: str) -> bool:
+    """Écarte le lien miroir propre du moteur de recherche (ex. pied de page Ahmia) quand `source_url` est renseigné."""
+    if not source_url:
+        return False
+    try:
+        p = urllib.parse.urlparse(onion_url)
+        host = (p.hostname or "").lower()
+        path = (p.path or "/").strip("/")
+        src_host = (urllib.parse.urlparse(source_url).hostname or "").lower()
+    except Exception:
+        return False
+    if host and src_host and host == src_host and not path:
+        return True
+    if host in ENGINE_SELF_ONIONS and not path:
+        return True
+    return False
+
+
 def parse_search_page(html_text: str, source_url: str = "", query: str = "", limit: int = 50):
     """
     Parse générique d'une page de résultats de moteur Dark Web :
@@ -161,6 +187,8 @@ def parse_search_page(html_text: str, source_url: str = "", query: str = "", lim
         host = urllib.parse.urlparse(onion_url).hostname or ""
         if not is_valid_onion_v3(host):
             continue
+        if _is_engine_self_link(onion_url, source_url):
+            continue
         norm = normalize_url(onion_url)
         if norm in seen:
             continue
@@ -175,6 +203,8 @@ def parse_search_page(html_text: str, source_url: str = "", query: str = "", lim
         for m in ONION_V3_RE.finditer(plain):
             host = m.group(0).lower()
             norm = f"http://{host}/"
+            if _is_engine_self_link(norm, source_url):
+                continue
             if norm in seen:
                 continue
             seen.add(norm)

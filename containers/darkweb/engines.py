@@ -62,9 +62,11 @@ def engine_names(requested=None):
 
 
 def make_session(via_tor: bool, timeout: float = DEFAULT_TIMEOUT):
-    """Session aiohttp : directe (VPN) ou via proxy SOCKS5h Tor selon `via_tor`."""
+    """Session aiohttp : directe (VPN) ou via proxy SOCKS5 Tor (`rdns=True` = résolution DNS distante sans fuite)."""
     if via_tor:
-        connector = ProxyConnector.from_url(TOR_SOCKS_URL)
+        # aiohttp-socks rejette le schéma `socks5h://` : la résolution distante se passe via `socks5://` + `rdns=True`.
+        socks_url = str(TOR_SOCKS_URL or "socks5://127.0.0.1:9050").replace("socks5h://", "socks5://", 1)
+        connector = ProxyConnector.from_url(socks_url, rdns=True)
     else:
         connector = aiohttp.TCPConnector(ssl=False)
     return aiohttp.ClientSession(
@@ -89,14 +91,19 @@ async def search_engine(name: str, query: str, max_results: int = 50) -> list:
     q = urllib.parse.quote(str(query or "").strip())
     results = []
 
+    onion_err = None
+    clearnet_ok = False
+    onion_ok = False
+
     # 1. Endpoint .onion via Tor (source principale)
     onion_tpl = cfg.get("onion_url") or os.environ.get(f"DARKWEB_ENGINE_{name.upper()}_URL", "")
     if onion_tpl:
         url = onion_tpl.replace("{q}", q)
         try:
-            async with make_session(via_tor=True) as session:
+            async with make_session(via_tor=True, timeout=12.0) as session:
                 status, text = await _fetch_text(session, url)
                 if 200 <= status < 400:
+                    onion_ok = True
                     for item in extractor.parse_search_page(text, source_url=url, query=query, limit=max_results):
                         entities = extractor.extract_entities_from_text(text)
                         results.append(schemas.make_connector_result(
@@ -112,16 +119,20 @@ async def search_engine(name: str, query: str, max_results: int = 50) -> list:
                             via_tor=True,
                             extracted_entities=entities,
                         ))
-        except Exception:
-            pass  # moteur hors ligne : géré par run_engines (return_exceptions=True)
+                else:
+                    onion_err = RuntimeError(f"HTTP {status}")
+        except Exception as exc:
+            onion_err = exc
 
     # 2. Ahmia Clearnet (miroir public) si rien trouvé côté .onion
+    clearnet_err = None
     if not results and cfg.get("clearnet_url"):
         url = cfg["clearnet_url"].replace("{q}", q)
         try:
-            async with make_session(via_tor=False) as session:
+            async with make_session(via_tor=False, timeout=12.0) as session:
                 status, text = await _fetch_text(session, url)
                 if 200 <= status < 400:
+                    clearnet_ok = True
                     for item in extractor.parse_search_page(text, source_url=url, query=query, limit=max_results):
                         results.append(schemas.make_connector_result(
                             connector=f"darkweb_{name}",
@@ -135,8 +146,13 @@ async def search_engine(name: str, query: str, max_results: int = 50) -> list:
                             source_url=url,
                             via_tor=False,
                         ))
-        except Exception:
-            pass
+                else:
+                    clearnet_err = RuntimeError(f"HTTP {status}")
+        except Exception as exc:
+            clearnet_err = exc
+
+    if not onion_ok and not clearnet_ok and (onion_err or clearnet_err):
+        raise (clearnet_err or onion_err)
 
     return schemas.normalize_results(results)[:max_results]
 

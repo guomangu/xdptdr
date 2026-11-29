@@ -53,6 +53,37 @@ async function fluxComplete(forceRelaunch = false) {
   HubState.searchRunning = {target, startedAt: Date.now(), invId: HubState.invId || ''};
   renderSearchStatus();
   pushCmdLog(`investigate --target "${target}" --inv ${HubState.invId || 'nouveau'} --append ${newTokens.join(' + ') || '-'}`);
+
+  // Helper tolérant aux erreurs : lance Deep Web et Dark Web en parallèle sans jamais bloquer les autres moteurs
+  const launchSideEngines = (invIdForSide) => {
+    if (!invIdForSide) return;
+    if (HubState.engines.deep) {
+      api('/api/deep/enrich', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'all', query: target, inv_id: invIdForSide, target})})
+        .then(r => {
+          pushCmdLog(`deep-web -> ${r && r.ok ? (r.message || 'lancé') : (r && r.error || 'erreur')}`);
+          fluxWatchTick(true);
+        })
+        .catch(e => pushCmdLog(`[WARN] deep-web : ${e && e.message ? e.message : e}`));
+    }
+    if (HubState.engines.darkweb) {
+      api('/api/darkweb/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: target, inv_id: invIdForSide, target})})
+        .then(r => {
+          const n = (r && r.results && r.results.length) || 0;
+          pushCmdLog(`darkweb (${(r && r.engine) || 'ahmia'}) -> ${n} résultat(s)${r && r.warning ? ' · ' + r.warning : ''}`);
+          if (r && !r.ok && r.error) toast('🕶️ Dark Web : ' + r.error);
+          else if (n > 0) loadFluxFeed();
+          fluxWatchTick(true);
+        })
+        .catch(e => pushCmdLog(`[WARN] darkweb : ${e && e.message ? e.message : e}`));
+    }
+  };
+  let sideLaunched = false;
+  if (HubState.invId) {
+    // Dossier déjà connu : Deep Web + Dark Web démarrent en PARALLÈLE avec /api/investigate !
+    sideLaunched = true;
+    launchSideEngines(HubState.invId);
+  }
+
   try {
     const res = await api('/api/investigate', {
       method: 'POST',
@@ -115,24 +146,9 @@ async function fluxComplete(forceRelaunch = false) {
       const doneSig = `${HubState.invId || ''}|${normMatchKey(target)}|${engSig}`;
       HubState.executedQueries.add(doneSig);
     }
-    if (HubState.engines.deep && HubState.invId) {
-      api('/api/deep/enrich', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({source: 'all', query: target, inv_id: HubState.invId, target})})
-        .then(r => {
-          pushCmdLog(`deep-web -> ${r && r.ok ? (r.message || 'lancé') : (r && r.error || 'erreur')}`);
-          fluxWatchTick(true);
-        })
-        .catch(e => pushCmdLog(`[WARN] deep-web : ${e && e.message ? e.message : e}`));
-    }
-    if (HubState.engines.darkweb && HubState.invId) {
-      api('/api/darkweb/search', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({query: target, inv_id: HubState.invId, target})})
-        .then(r => {
-          const n = (r && r.results && r.results.length) || 0;
-          pushCmdLog(`darkweb (${(r && r.engine) || 'ahmia'}) -> ${n} résultat(s)${r && r.warning ? ' · ' + r.warning : ''}`);
-          if (r && !r.ok && r.error) toast('🕶️ Dark Web : ' + r.error);
-          else if (n > 0) loadFluxFeed();
-          fluxWatchTick(true);
-        })
-        .catch(e => pushCmdLog(`[WARN] darkweb : ${e && e.message ? e.message : e}`));
+    if (!sideLaunched && HubState.invId) {
+      sideLaunched = true;
+      launchSideEngines(HubState.invId);
     }
     await loadFluxFeed();
     const sf = res.spiderfoot || {};

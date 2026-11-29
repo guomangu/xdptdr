@@ -524,6 +524,54 @@ class TestSearxFallbackAndAutopivotReliability(ReliabilityTestBase):
         self.assertGreaterEqual(len(st.get("pivots") or []), 1)
         self.assertGreaterEqual(len(pivoted_queries), 1)
 
+    def test_autopivot_responses_are_strictly_json_serializable(self):
+        inv_id = "inv_json_ap"
+        with self.app._AUTOPIVOT_LOCK:
+            self.app._AUTOPIVOT_STATE[inv_id] = {
+                "inv_id": inv_id, "running": True, "paused": False, "stop_requested": False,
+                "pause_gate": threading.Event(), "current_level": 1, "max_depth": 5,
+                "pivots": [], "findings_added": 0, "log": ["running"],
+            }
+        # pause, resume, status, stop doivent tous être sérialisables JSON sans pause_gate
+        for payload in (
+            self.app.pause_autopivot(inv_id),
+            self.app.resume_autopivot(inv_id),
+            self.app.stop_autopivot(inv_id),
+        ):
+            raw = json.dumps(payload)
+            self.assertNotIn("pause_gate", raw)
+        sent = self.make_handler(f"/api/investigate/autopivot/status?inv_id={inv_id}")
+        sent["handler"].do_GET()
+        self.assertEqual(sent["status"], 200)
+        raw_status = json.dumps(sent["payload"])
+        self.assertNotIn("pause_gate", raw_status)
+
+    def test_unquoted_fallback_runs_even_if_quoted_queries_already_executed(self):
+        inv_id = "inv_fb_skip"
+        # Simuler des requêtes entre guillemets déjà exécutées auparavant avec 0 résultat
+        self.vault.record_executed_query(inv_id, "searxng", '"solene anguenot" colmar', 0)
+        self.vault.record_executed_query(inv_id, "searxng", '"solene anguenot"', 0)
+
+        called = []
+
+        def fake_searx(q, categories="general", engines="", **kw):
+            called.append(q)
+            if '"' in q:
+                return {"ok": True, "query": q, "count": 0, "results": []}
+            return {
+                "ok": True,
+                "query": q,
+                "count": 1,
+                "results": [{"title": "Solène Anguenot", "url": "https://ex.fr/sa", "content": "Solène Anguenot Colmar", "engine": "ddg"}],
+            }
+
+        self.app.searxng_search = fake_searx
+        res = self.app.run_unified_searxng("solene anguenot colmar", preset="general", inv_id=inv_id)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["fallback_used"])
+        self.assertEqual(res["count"], 1)
+        self.assertTrue(any('"' not in q for q in called))
+
 
 if __name__ == "__main__":
     unittest.main()

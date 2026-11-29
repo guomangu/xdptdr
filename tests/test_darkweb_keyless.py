@@ -122,6 +122,29 @@ class TestEngineRunnerResilience(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_per_engine_timeout_does_not_cancel_fast_engines(self):
+        async def run():
+            async def fast_engine():
+                return [schemas.make_connector_result("darkweb_ahmia", "onion", f"http://{ONION_V3}/hit", query="q")]
+
+            async def hung_engine():
+                await asyncio.sleep(2.0)
+                return []
+
+            out = await engine_runner.run_engines({"ahmia": fast_engine(), "tor66": hung_engine()}, timeout=0.15)
+            self.assertTrue(out["ahmia"]["ok"])
+            self.assertEqual(len(out["ahmia"]["results"]), 1)
+            self.assertFalse(out["tor66"]["ok"])
+            self.assertIn("TimeoutError", out["tor66"]["error"])
+
+        asyncio.run(run())
+
+    def test_parse_search_page_filters_ahmia_self_mirror_root(self):
+        html = f'<a href="http://{ONION_V3}/">Ahmia Mirror</a><a href="http://{"a" * 56}.onion/post">Real Hit</a>'
+        items = extractor.parse_search_page(html, source_url="https://ahmia.fi/search/?q=test")
+        urls = [i["url"] for i in items]
+        self.assertEqual(urls, [f"http://{'a' * 56}.onion/post"])
+
 
 class TestHubDarkwebRouting(unittest.TestCase):
     def setUp(self):

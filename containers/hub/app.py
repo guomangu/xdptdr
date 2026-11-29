@@ -763,14 +763,31 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     executed = list(queries)
 
     def _run_batch(batch):
+        if not batch:
+            return
+        if len(batch) == 1:
+            results_map = {batch[0]: None}
+            try:
+                results_map[batch[0]] = searxng_search(batch[0], categories=categories, engines=engines)
+            except Exception as exc:
+                results_map[batch[0]] = {"ok": False, "error": str(exc), "results": []}
+        else:
+            results_map = {}
+            with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
+                futs = {pool.submit(searxng_search, q, categories=categories, engines=engines): q for q in batch}
+                for fut, q in futs.items():
+                    try:
+                        results_map[q] = fut.result()
+                    except Exception as exc:
+                        results_map[q] = {"ok": False, "error": str(exc), "results": []}
         for q in batch:
-            sr = searxng_search(q, categories=categories, engines=engines)
-            if not sr["ok"]:
+            sr = results_map.get(q) or {"ok": False, "error": "erreur inconnue", "results": []}
+            if not sr.get("ok"):
                 errors.append(f"{q}: {sr.get('error')}")
                 continue
             if inv_id:
                 vault.record_executed_query(inv_id, "searxng", q, len(sr.get("results") or []))
-            for item in sr["results"]:
+            for item in sr.get("results") or []:
                 u = item.get("url", "")
                 if u and u in seen_urls:
                     continue
@@ -782,15 +799,17 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
 
     # Repli contrôlé sans guillemets stricts : certains moteurs (ex. accents français « Solène » vs « solene »
     # ou ordre Nom/Prénom inversé) renvoient 0 résultat sur une phrase strictement entre guillemets.
+    # Vérifie `raw_queries` (pas seulement `queries`) pour déclencher aussi le repli lors d'une relance
+    # dont les requêtes entre guillemets avaient déjà été exécutées avec 0 résultat.
     # Le filtre `taxonomy.filter_name_collisions` reste appliqué ensuite pour bloquer les faux positifs.
     fallback_used = False
-    if not merged and any('"' in q for q in queries):
+    if not merged and any('"' in q for q in raw_queries):
         fb_raw = []
         clean_t = str(spec.get("clean") or target or "").replace('"', "").strip()
         core_t = str(spec.get("core_entity") or "").replace('"', "").strip()
-        if clean_t and clean_t not in queries:
+        if clean_t and clean_t not in raw_queries:
             fb_raw.append(clean_t)
-        if core_t and core_t.lower() != clean_t.lower() and core_t not in queries:
+        if core_t and core_t.lower() != clean_t.lower() and core_t not in raw_queries:
             fb_raw.append(core_t)
         if inv_id and fb_raw:
             fb_queries, fb_skipped = vault.filter_unexecuted_queries(inv_id, "searxng", fb_raw)
@@ -1307,28 +1326,31 @@ def query_orcid_public(target_spec, inv_id):
 def run_person_enrichments_async(target_spec, inv_id, run_socmint=True):
     """Lance en parallèle les connecteurs Open Data (Entreprises gouv.fr + ORCID) et les variantes dérivées SOCMINT."""
     def _worker():
-        added = 0
-        try:
-            added += query_opendata_gouv_entreprises(target_spec, inv_id)
-        except Exception:
-            pass
-        try:
-            added += query_orcid_public(target_spec, inv_id)
-        except Exception:
-            pass
-        # P1 : Permutations d'identifiants (Top 2 variantes) via SOCMINT avec garde-fou qual:derived_variant
+        tasks = [
+            lambda: query_opendata_gouv_entreprises(target_spec, inv_id),
+            lambda: query_orcid_public(target_spec, inv_id),
+        ]
         if run_socmint:
             try:
                 variants = taxonomy.generate_identity_variants(target_spec, max_variants=2)
                 for v in variants:
                     uname = v["username"]
-                    soc = run_socmint_sync(uname, mode="username", inv_id=inv_id, extra_tags=["qual:derived_variant"])
-                    if soc.get("ok"):
-                        added += int(soc.get("stored_findings") or 0)
+                    tasks.append(lambda u=uname: int((run_socmint_sync(u, mode="username", inv_id=inv_id, extra_tags=["qual:derived_variant"]) or {}).get("stored_findings") or 0))
             except Exception:
                 pass
+        added = 0
+        with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
+            futs = [pool.submit(fn) for fn in tasks]
+            for fut in futs:
+                try:
+                    added += int(fut.result() or 0)
+                except Exception:
+                    pass
         if added > 0:
-            vault.reclassify_investigation(inv_id=inv_id)
+            try:
+                vault.reclassify_investigation(inv_id=inv_id)
+            except Exception:
+                pass
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -1895,18 +1917,30 @@ def extract_pivot_candidates(nodes, inv_target, already_pivoted, min_confidence=
     return ordered
 
 
+def serialize_autopivot_state(st, inv_id=""):
+    """Retourne un snapshot 100 % sérialisable JSON de l'état auto-pivot (sans primitives threading)."""
+    if not isinstance(st, dict):
+        return {"inv_id": inv_id, "running": False, "pivots": [], "findings_added": 0, "log": []}
+    out = {}
+    for k, v in st.items():
+        if k == "pause_gate" or isinstance(v, threading.Event):
+            continue
+        out[k] = list(v) if isinstance(v, list) else v
+    return out
+
+
 def stop_autopivot(inv_id):
     """Demande l'arrêt gracieux d'un auto-pivot récursif en cours."""
     with _AUTOPIVOT_LOCK:
         st = _AUTOPIVOT_STATE.get(inv_id)
         if not st or not st.get("running"):
-            return {"ok": True, "already_stopped": True, "status": st or {"inv_id": inv_id, "running": False}}
+            return {"ok": True, "already_stopped": True, "status": serialize_autopivot_state(st, inv_id)}
         st["stop_requested"] = True
         gate = st.get("pause_gate")
         if gate is not None:
             gate.set()  # réveille un worker en pause pour qu'il constate l'arrêt
         st["log"].append("⏹️ Arrêt gracieux demandé par l'opérateur...")
-        return {"ok": True, "stopping": True, "status": st}
+        return {"ok": True, "stopping": True, "status": serialize_autopivot_state(st, inv_id)}
 
 
 def pause_autopivot(inv_id):
@@ -1914,10 +1948,10 @@ def pause_autopivot(inv_id):
     with _AUTOPIVOT_LOCK:
         st = _AUTOPIVOT_STATE.get(inv_id)
         if not st or not st.get("running"):
-            return {"ok": True, "already_stopped": True, "status": st or {"inv_id": inv_id, "running": False}}
+            return {"ok": True, "already_stopped": True, "status": serialize_autopivot_state(st, inv_id)}
         st["paused"] = True
         st["log"].append("⏸️ Pause demandée — l'auto-pivot reprendra au prochain niveau/pivot.")
-        return {"ok": True, "paused": True, "status": st}
+        return {"ok": True, "paused": True, "status": serialize_autopivot_state(st, inv_id)}
 
 
 def resume_autopivot(inv_id):
@@ -1925,13 +1959,13 @@ def resume_autopivot(inv_id):
     with _AUTOPIVOT_LOCK:
         st = _AUTOPIVOT_STATE.get(inv_id)
         if not st or not st.get("running"):
-            return {"ok": False, "error": "Aucun auto-pivot en cours.", "status": st or {"inv_id": inv_id, "running": False}}
+            return {"ok": False, "error": "Aucun auto-pivot en cours.", "status": serialize_autopivot_state(st, inv_id)}
         st["paused"] = False
         gate = st.get("pause_gate")
         if gate is not None:
             gate.set()
         st["log"].append("▶️ Reprise de l'auto-pivot.")
-        return {"ok": True, "paused": False, "status": st}
+        return {"ok": True, "paused": False, "status": serialize_autopivot_state(st, inv_id)}
 
 
 def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55, wait_for_enrichments=False, wait_timeout=12.0):
@@ -1952,7 +1986,7 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55, wait
     with _AUTOPIVOT_LOCK:
         st = _AUTOPIVOT_STATE.get(inv_id)
         if st and st.get("running"):
-            return {"ok": True, "already_running": True, "status": st}
+            return {"ok": True, "already_running": True, "status": serialize_autopivot_state(st, inv_id)}
 
         state = {
             "inv_id": inv_id,
@@ -2164,7 +2198,7 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55, wait
             state["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     threading.Thread(target=_worker, daemon=True).start()
-    return {"ok": True, "started": True, "status": state}
+    return {"ok": True, "started": True, "status": serialize_autopivot_state(state, inv_id)}
 
 
 def sanitize_target_tokens(base_target, append_tokens=None, inv_id=""):
@@ -2329,28 +2363,43 @@ def perform_investigation(
         except Exception as exc:
             step_errors.append(f"root_target: {exc}")
 
-    try:
-        if run_searx:
-            if incremental and append_tokens:
-                searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
-            else:
-                searx_res = run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
-        else:
-            searx_res = None
-    except Exception as exc:
-        step_errors.append(f"searxng: {exc}")
-        log_activity("searxng", f"Erreur SearXNG isolée (poursuite sans) : {exc}", level="error")
-        searx_res = None
-    try:
-        sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
-        if run_sf and isinstance(sf_res, dict) and not sf_res.get("ok"):
-            sf_err = str(sf_res.get("error") or "service indisponible (profil 'full' requis)")
-            step_errors.append(f"spiderfoot: {sf_err}")
-            log_activity("spiderfoot", f"SpiderFoot non démarré (isolé) : {sf_err}", level="warn")
-    except Exception as exc:
-        step_errors.append(f"spiderfoot: {exc}")
-        log_activity("spiderfoot", f"Erreur SpiderFoot isolée (poursuite sans) : {exc}", level="error")
-        sf_res = {"ok": False, "error": str(exc)}
+    # Exécution PARALLÈLE et tolérante aux erreurs de SearXNG + SpiderFoot :
+    # si l'un échoue ou termine vite, l'autre poursuit sans blocage.
+    def _exec_searx():
+        if not run_searx:
+            return None
+        if incremental and append_tokens:
+            return run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
+        return run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
+
+    def _exec_sf():
+        if not run_sf:
+            return None
+        return sf_start_scan(name, sf_target, usecase=sf_usecase)
+
+    searx_res = None
+    sf_res = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_searx = pool.submit(_exec_searx) if run_searx else None
+        fut_sf = pool.submit(_exec_sf) if run_sf else None
+        if fut_searx is not None:
+            try:
+                searx_res = fut_searx.result()
+            except Exception as exc:
+                step_errors.append(f"searxng: {exc}")
+                log_activity("searxng", f"Erreur SearXNG isolée (poursuite sans) : {exc}", level="error")
+                searx_res = None
+        if fut_sf is not None:
+            try:
+                sf_res = fut_sf.result()
+                if isinstance(sf_res, dict) and not sf_res.get("ok"):
+                    sf_err = str(sf_res.get("error") or "service indisponible (profil 'full' requis)")
+                    step_errors.append(f"spiderfoot: {sf_err}")
+                    log_activity("spiderfoot", f"SpiderFoot non démarré (isolé) : {sf_err}", level="warn")
+            except Exception as exc:
+                step_errors.append(f"spiderfoot: {exc}")
+                log_activity("spiderfoot", f"Erreur SpiderFoot isolée (poursuite sans) : {exc}", level="error")
+                sf_res = {"ok": False, "error": str(exc)}
     # Boucle d'auto-enrichissement : la requête saisie alimente aussi l'index des termes
     # (ex. « colmar 68000 » apprend 68000 -> colmar -> haut-rhin) — rattachée au dossier
     # courant pour apparaître dans « Organiser par : ».
@@ -2430,31 +2479,34 @@ def perform_investigation(
     except Exception as exc:
         step_errors.append(f"webcheck: {exc}")
 
-    # Enrichissements asynchrones (SOCMINT Maigret/Holehe + Gravatar + Open Data + GitHub API)
-    try:
-        if run_socmint and ttype in ("username", "email"):
-            run_socmint_async(target_spec["core_entity"], inv_id)
-        if ttype == "email":
-            threading.Thread(
-                target=enrich_email_gravatar,
-                args=(target_spec["core_entity"], inv_id, target),
-                daemon=True,
-            ).start()
-        for em in target_spec["emails"][:2]:
-            if em != target_spec["core_entity"]:
-                if run_socmint:
-                    run_socmint_async(em, inv_id)
-                threading.Thread(target=enrich_email_gravatar, args=(em, inv_id, target), daemon=True).start()
-        if run_socmint:
-            for handle in target_spec["usernames"][:2]:
-                if handle != target_spec["core_entity"]:
-                    run_socmint_async(handle, inv_id)
-        if ttype == "person":
-            run_person_enrichments_async(target_spec, inv_id, run_socmint=run_socmint)
-        run_github_enrichment_async(target_spec["core_entity"], inv_id)
-        run_deep_sources_async(target_spec, inv_id, classified_results)
-    except Exception as exc:
-        step_errors.append(f"enrichissements: {exc}")
+    # Enrichissements asynchrones isolés un par un (une panne ne bloque jamais les autres)
+    def _run_isolated(label, fn):
+        try:
+            fn()
+        except Exception as exc:
+            step_errors.append(f"{label}: {exc}")
+
+    if run_socmint and ttype in ("username", "email"):
+        _run_isolated("socmint", lambda: run_socmint_async(target_spec["core_entity"], inv_id))
+    if ttype == "email":
+        _run_isolated("gravatar", lambda: threading.Thread(
+            target=enrich_email_gravatar,
+            args=(target_spec["core_entity"], inv_id, target),
+            daemon=True,
+        ).start())
+    for em in target_spec["emails"][:2]:
+        if em != target_spec["core_entity"]:
+            if run_socmint:
+                _run_isolated("socmint", lambda e=em: run_socmint_async(e, inv_id))
+            _run_isolated("gravatar", lambda e=em: threading.Thread(target=enrich_email_gravatar, args=(e, inv_id, target), daemon=True).start())
+    if run_socmint:
+        for handle in target_spec["usernames"][:2]:
+            if handle != target_spec["core_entity"]:
+                _run_isolated("socmint", lambda h=handle: run_socmint_async(h, inv_id))
+    if ttype == "person":
+        _run_isolated("person_enrich", lambda: run_person_enrichments_async(target_spec, inv_id, run_socmint=run_socmint))
+    _run_isolated("github", lambda: run_github_enrichment_async(target_spec["core_entity"], inv_id))
+    _run_isolated("deep_sources", lambda: run_deep_sources_async(target_spec, inv_id, classified_results))
 
     if incremental and existing_inv is not None:
         # Mode incrémental : on réutilise le dossier existant (fusion, pas de nouveau dossier)
@@ -2984,7 +3036,7 @@ def dispatch_mcp(payload):
 
 class HubHandler(BaseHTTPRequestHandler):
     def _send_json(self, payload, status=200):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
