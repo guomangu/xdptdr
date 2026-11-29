@@ -315,7 +315,7 @@ function renderEngineToggles(plan) {
     const reco = recommended.indexOf(conn) >= 0 ? ' ★' : '';
     return `<label class="${on}"><input type="checkbox" ${HubState.engines[key] ? 'checked' : ''} onchange="HubState.engines['${key}']=this.checked;renderEngineToggles(${planArg});">${label}${reco}</label>`;
   }).join('') + `<label class="${HubState.autopivotDepth > 0 ? 'on' : ''}">🔀 Auto-Pivot
-    <select onchange="HubState.autopivotDepth=parseInt(this.value,10)||0;renderEngineToggles(${planArg});">
+    <select onchange="HubState.autopivotDepth=parseInt(this.value,10)||0;const _s=document.getElementById('autopivot-depth');if(_s)_s.value=String(HubState.autopivotDepth);renderEngineToggles(${planArg});">
       ${[0,1,2,3,4,5].map(d => `<option value="${d}" ${HubState.autopivotDepth === d ? 'selected' : ''}>${d} niv.</option>`).join('')}
     </select></label>`;
 }

@@ -358,11 +358,14 @@ async function pollAutoPivot(invId) {
         </div>
       `;
     } else {
+      const lastLog = (Array.isArray(st.log) && st.log.length) ? st.log[st.log.length - 1] : '';
+      const reasonHtml = (pivotsCount === 0 && lastLog) ? `<div class="muted" style="font-size:0.78rem; margin-top:4px;">${esc(lastLog)}</div>` : '';
       bar.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div>
-            <span class="badge b-ok">✅ AUTO-PIVOT TERMINÉ (${st.current_level || 0}/${st.max_depth || 2} niveaux)</span>
+            <span class="badge ${pivotsCount > 0 ? 'b-ok' : 'b-warn'}">${pivotsCount > 0 ? '✅' : 'ℹ️'} AUTO-PIVOT TERMINÉ (${st.current_level || 0}/${st.max_depth || 2} niveaux)</span>
             <span style="margin-left:8px;"><strong>${pivotsCount}</strong> pivot(s) exécuté(s) · <strong>+${added}</strong> découverte(s) croisée(s) · <strong>${st.correlations_count || 0}</strong> corrélation(s)</span>
+            ${reasonHtml}
           </div>
           <button class="sec sm" onclick="document.getElementById('autopivot-live-bar').style.display='none'">Masquer</button>
         </div>
@@ -379,7 +382,9 @@ async function pollAutoPivot(invId) {
   if (st.running) {
     setTimeout(() => pollAutoPivot(invId), 2500);
   } else {
-    pushCmdLog(`autopivot-done --inv ${invId} -> +${added} découvertes (${pivotsCount} pivots sur ${st.current_level || 0} niveau(x))`);
+    const lastLog = (Array.isArray(st.log) && st.log.length) ? st.log[st.log.length - 1] : '';
+    const suffix = (pivotsCount === 0 && lastLog) ? ` — ${lastLog}` : '';
+    pushCmdLog(`autopivot-done --inv ${invId} -> +${added} découvertes (${pivotsCount} pivots sur ${st.current_level || 0} niveau(x))${suffix}`);
     toast(`Auto-Pivot récursif terminé : +${added} découverte(s) ajoutée(s) (${pivotsCount} pivots).`);
     refreshActiveViews();
   }

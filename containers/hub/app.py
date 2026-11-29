@@ -626,7 +626,11 @@ def searxng_search(query, categories="general", engines="", force_refresh=False,
     if engines:
         params["engines"] = engines
     url = f"{SEARXNG_URL}/search?{urllib.parse.urlencode(params)}"
-    res = http_json(url, timeout=20)
+    res = http_json(
+        url,
+        headers={"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"},
+        timeout=20,
+    )
 
     if not res["ok"] or not isinstance(res["json"], dict):
         if _allow_rotate and res.get("status") in (429, 503):
@@ -747,6 +751,7 @@ def sanitize_person_queries(queries, target):
 
 
 def run_unified_searxng(target, preset="general", categories="general", engines="", inv_id=""):
+    spec = taxonomy.parse_target_spec(target)
     raw_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target), preset=preset), target)
     if inv_id:
         queries, skipped_queries = vault.filter_unexecuted_queries(inv_id, "searxng", raw_queries)
@@ -755,30 +760,59 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     seen_urls = set()
     merged = []
     errors = []
-    for q in queries:
-        sr = searxng_search(q, categories=categories, engines=engines)
-        if not sr["ok"]:
-            errors.append(f"{q}: {sr.get('error')}")
-            continue
-        if inv_id:
-            vault.record_executed_query(inv_id, "searxng", q, len(sr.get("results") or []))
-        for item in sr["results"]:
-            u = item.get("url", "")
-            if u and u in seen_urls:
+    executed = list(queries)
+
+    def _run_batch(batch):
+        for q in batch:
+            sr = searxng_search(q, categories=categories, engines=engines)
+            if not sr["ok"]:
+                errors.append(f"{q}: {sr.get('error')}")
                 continue
-            if u:
-                seen_urls.add(u)
-            merged.append(item)
-    merged, dropped_names = taxonomy.filter_name_collisions(merged, taxonomy.parse_target_spec(target))
+            if inv_id:
+                vault.record_executed_query(inv_id, "searxng", q, len(sr.get("results") or []))
+            for item in sr["results"]:
+                u = item.get("url", "")
+                if u and u in seen_urls:
+                    continue
+                if u:
+                    seen_urls.add(u)
+                merged.append(item)
+
+    _run_batch(queries)
+
+    # Repli contrôlé sans guillemets stricts : certains moteurs (ex. accents français « Solène » vs « solene »
+    # ou ordre Nom/Prénom inversé) renvoient 0 résultat sur une phrase strictement entre guillemets.
+    # Le filtre `taxonomy.filter_name_collisions` reste appliqué ensuite pour bloquer les faux positifs.
+    fallback_used = False
+    if not merged and any('"' in q for q in queries):
+        fb_raw = []
+        clean_t = str(spec.get("clean") or target or "").replace('"', "").strip()
+        core_t = str(spec.get("core_entity") or "").replace('"', "").strip()
+        if clean_t and clean_t not in queries:
+            fb_raw.append(clean_t)
+        if core_t and core_t.lower() != clean_t.lower() and core_t not in queries:
+            fb_raw.append(core_t)
+        if inv_id and fb_raw:
+            fb_queries, fb_skipped = vault.filter_unexecuted_queries(inv_id, "searxng", fb_raw)
+            skipped_queries.extend(fb_skipped)
+        else:
+            fb_queries = fb_raw
+        if fb_queries:
+            fallback_used = True
+            executed.extend(fb_queries)
+            _run_batch(fb_queries)
+
+    merged, dropped_names = taxonomy.filter_name_collisions(merged, spec)
     return {
-        "ok": True if not queries else (len(errors) < len(queries)),
-        "queries": queries,
+        "ok": True if not executed else (len(errors) < len(executed)),
+        "queries": executed,
         "skipped_queries": skipped_queries,
         "count": len(merged),
         "results": merged,
         "entities": extract_entities(merged),
         "errors": errors,
         "dropped_name_collisions": dropped_names,
+        "fallback_used": fallback_used,
     }
 
 
@@ -1270,7 +1304,7 @@ def query_orcid_public(target_spec, inv_id):
     return 0
 
 
-def run_person_enrichments_async(target_spec, inv_id):
+def run_person_enrichments_async(target_spec, inv_id, run_socmint=True):
     """Lance en parallèle les connecteurs Open Data (Entreprises gouv.fr + ORCID) et les variantes dérivées SOCMINT."""
     def _worker():
         added = 0
@@ -1283,15 +1317,16 @@ def run_person_enrichments_async(target_spec, inv_id):
         except Exception:
             pass
         # P1 : Permutations d'identifiants (Top 2 variantes) via SOCMINT avec garde-fou qual:derived_variant
-        try:
-            variants = taxonomy.generate_identity_variants(target_spec, max_variants=2)
-            for v in variants:
-                uname = v["username"]
-                soc = run_socmint_sync(uname, mode="username", inv_id=inv_id, extra_tags=["qual:derived_variant"])
-                if soc.get("ok"):
-                    added += int(soc.get("stored_findings") or 0)
-        except Exception:
-            pass
+        if run_socmint:
+            try:
+                variants = taxonomy.generate_identity_variants(target_spec, max_variants=2)
+                for v in variants:
+                    uname = v["username"]
+                    soc = run_socmint_sync(uname, mode="username", inv_id=inv_id, extra_tags=["qual:derived_variant"])
+                    if soc.get("ok"):
+                        added += int(soc.get("stored_findings") or 0)
+            except Exception:
+                pass
         if added > 0:
             vault.reclassify_investigation(inv_id=inv_id)
 
@@ -1899,17 +1934,20 @@ def resume_autopivot(inv_id):
         return {"ok": True, "paused": False, "status": st}
 
 
-def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
+def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55, wait_for_enrichments=False, wait_timeout=12.0):
     """
     Lance un auto-pivot récursif multi-niveaux (1..5 niveaux) en arrière-plan :
     - Classe tous les pivots candidats du plus probable au moins probable
     - Ne refait jamais les pivots déjà enregistrés dans `autopivot_history`
     - Croise SearXNG + SOCMINT (Maigret/Holehe) + Web-Check à chaque niveau
     - Reclassifie et propage le graphe BFS entre chaque niveau pour alimenter le niveau suivant.
+    - Si `wait_for_enrichments=True` (ex. SearXNG initial vide ou désactivé), attend brièvement
+      les enrichissements asynchrones (Deep Web, Dark Web, SOCMINT, Open Data) avant d'abandonner.
     """
     max_depth = max(1, min(5, int(max_depth or 2)))
     max_pivots = max(1, min(10, int(max_pivots or 5)))
     min_confidence = max(0.0, min(1.0, float(min_confidence if min_confidence is not None else 0.55)))
+    wait_timeout = max(0.0, min(30.0, float(wait_timeout if wait_timeout is not None else 12.0)))
 
     with _AUTOPIVOT_LOCK:
         st = _AUTOPIVOT_STATE.get(inv_id)
@@ -1926,6 +1964,7 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
             "max_depth": max_depth,
             "max_pivots_per_level": max_pivots,
             "current_entity": "",
+            "stop_reason": "",
             "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "pivots": [],
             "findings_added": 0,
@@ -1971,8 +2010,46 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55):
                     nodes, inv_target, already_pivoted, min_confidence=min_confidence
                 )
 
+                # Si aucun candidat au niveau 1 et que des enrichissements asynchrones (Deep Web,
+                # Dark Web, SOCMINT, Open Data) viennent d'être lancés, attendre brièvement leur arrivée.
+                if not candidates and level == 1 and wait_for_enrichments and wait_timeout > 0:
+                    state["current_entity"] = "Attente des enrichissements asynchrones (Deep/Dark Web, SOCMINT)..."
+                    _append_log(f"Niveau 1/{max_depth} : attente des enrichissements asynchrones (max {int(wait_timeout)}s)...")
+                    deadline = time.monotonic() + wait_timeout
+                    while time.monotonic() < deadline and not state.get("stop_requested"):
+                        while state.get("paused") and not state.get("stop_requested"):
+                            gate = state.get("pause_gate")
+                            if gate is not None:
+                                gate.wait(timeout=0.5)
+                                gate.clear()
+                            else:
+                                time.sleep(0.5)
+                        if state.get("stop_requested"):
+                            break
+                        time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+                        graph = vault.get_graph_data(inv_id=inv_id, limit=500)
+                        nodes = graph.get("nodes") or []
+                        if not inv_target:
+                            root_node = next((n for n in nodes if n.get("source") == "target_root"), None)
+                            inv_target = (root_node or {}).get("target", "")
+                        already_pivoted = vault.get_pivoted_entities(inv_id)
+                        candidates = extract_pivot_candidates(
+                            nodes, inv_target, already_pivoted, min_confidence=min_confidence
+                        )
+                        if candidates:
+                            _append_log(f"Niveau 1/{max_depth} : {len(candidates)} candidat(s) détecté(s) après enrichissement.")
+                            break
+
+                if state.get("stop_requested"):
+                    state["stop_reason"] = "stopped"
+                    _append_log("⏹️ Auto-Pivot interrompu proprement.")
+                    break
+
                 if not candidates:
-                    _append_log(f"Niveau {level}/{max_depth} : aucune nouvelle entité inédite à pivoter (exploration saturée).")
+                    state["stop_reason"] = "no_candidates" if level == 1 else "saturated"
+                    _append_log(
+                        f"Niveau {level}/{max_depth} : aucune nouvelle entité pivotable (confiance >= {int(round(min_confidence * 100))}% hors bruit)."
+                    )
                     break
 
                 batch = candidates[:max_pivots]
@@ -2160,6 +2237,7 @@ def perform_investigation(
     name="",
     run_searx=True,
     run_sf=True,
+    run_socmint=True,
     auto_archive=True,
     auto_forensics=True,
     preset="general",
@@ -2223,29 +2301,11 @@ def perform_investigation(
     # Tolérance aux erreurs : chaque étape est isolée, une erreur n'abandonne plus
     # toute la recherche (les résultats partiels + le dossier restent sauvegardés).
     step_errors = []
-    try:
-        if run_searx:
-            if incremental and append_tokens:
-                searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
-            else:
-                searx_res = run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
-        else:
-            searx_res = None
-    except Exception as exc:
-        step_errors.append(f"searxng: {exc}")
-        log_activity("searxng", f"Erreur SearXNG isolée (poursuite sans) : {exc}", level="error")
-        searx_res = None
-    try:
-        sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
-    except Exception as exc:
-        step_errors.append(f"spiderfoot: {exc}")
-        log_activity("spiderfoot", f"Erreur SpiderFoot isolée (poursuite sans) : {exc}", level="error")
-        sf_res = {"ok": False, "error": str(exc)}
 
+    # Dossier persisté AVANT SearXNG/SpiderFoot : inv_id est disponible pour
+    # l'historique executed_queries et un crash réseau ne perd jamais le dossier.
     if not incremental:
         inv_id = uuid.uuid4().hex[:12]
-        # Dossier persisté IMMÉDIATEMENT : un crash en cours de recherche ne perd
-        # plus le dossier (il reste rechargeable/reprenable via ce inv_id).
         _upsert_investigation({
             "id": inv_id,
             "name": name,
@@ -2268,6 +2328,29 @@ def perform_investigation(
             vault.extend_investigation_root_target(inv_id, target)
         except Exception as exc:
             step_errors.append(f"root_target: {exc}")
+
+    try:
+        if run_searx:
+            if incremental and append_tokens:
+                searx_res = run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
+            else:
+                searx_res = run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
+        else:
+            searx_res = None
+    except Exception as exc:
+        step_errors.append(f"searxng: {exc}")
+        log_activity("searxng", f"Erreur SearXNG isolée (poursuite sans) : {exc}", level="error")
+        searx_res = None
+    try:
+        sf_res = sf_start_scan(name, sf_target, usecase=sf_usecase) if run_sf else None
+        if run_sf and isinstance(sf_res, dict) and not sf_res.get("ok"):
+            sf_err = str(sf_res.get("error") or "service indisponible (profil 'full' requis)")
+            step_errors.append(f"spiderfoot: {sf_err}")
+            log_activity("spiderfoot", f"SpiderFoot non démarré (isolé) : {sf_err}", level="warn")
+    except Exception as exc:
+        step_errors.append(f"spiderfoot: {exc}")
+        log_activity("spiderfoot", f"Erreur SpiderFoot isolée (poursuite sans) : {exc}", level="error")
+        sf_res = {"ok": False, "error": str(exc)}
     # Boucle d'auto-enrichissement : la requête saisie alimente aussi l'index des termes
     # (ex. « colmar 68000 » apprend 68000 -> colmar -> haut-rhin) — rattachée au dossier
     # courant pour apparaître dans « Organiser par : ».
@@ -2349,23 +2432,25 @@ def perform_investigation(
 
     # Enrichissements asynchrones (SOCMINT Maigret/Holehe + Gravatar + Open Data + GitHub API)
     try:
-        if ttype in ("username", "email"):
+        if run_socmint and ttype in ("username", "email"):
             run_socmint_async(target_spec["core_entity"], inv_id)
-            if ttype == "email":
-                threading.Thread(
-                    target=enrich_email_gravatar,
-                    args=(target_spec["core_entity"], inv_id, target),
-                    daemon=True,
-                ).start()
+        if ttype == "email":
+            threading.Thread(
+                target=enrich_email_gravatar,
+                args=(target_spec["core_entity"], inv_id, target),
+                daemon=True,
+            ).start()
         for em in target_spec["emails"][:2]:
             if em != target_spec["core_entity"]:
-                run_socmint_async(em, inv_id)
+                if run_socmint:
+                    run_socmint_async(em, inv_id)
                 threading.Thread(target=enrich_email_gravatar, args=(em, inv_id, target), daemon=True).start()
-        for handle in target_spec["usernames"][:2]:
-            if handle != target_spec["core_entity"]:
-                run_socmint_async(handle, inv_id)
+        if run_socmint:
+            for handle in target_spec["usernames"][:2]:
+                if handle != target_spec["core_entity"]:
+                    run_socmint_async(handle, inv_id)
         if ttype == "person":
-            run_person_enrichments_async(target_spec, inv_id)
+            run_person_enrichments_async(target_spec, inv_id, run_socmint=run_socmint)
         run_github_enrichment_async(target_spec["core_entity"], inv_id)
         run_deep_sources_async(target_spec, inv_id, classified_results)
     except Exception as exc:
@@ -2443,12 +2528,19 @@ def perform_investigation(
         step_errors.append(f"tree: {exc}")
         tree_res = {"ok": True, "inv_id": inv_id, "stats": {}, "tree": []}
 
-    # Lancement automatique de l'Auto-Pivot récursif multi-niveaux si configuré (> 0)
+    # Lancement automatique de l'Auto-Pivot récursif multi-niveaux si configuré (> 0),
+    # même si SearXNG initial est vide ou désactivé (attente brève des enrichissements async).
     ap_depth = max(0, min(5, int(autopivot_depth or 0)))
     ap_res = None
-    if ap_depth > 0 and classified_results:
+    if ap_depth > 0:
         try:
-            ap_res = start_autopivot(inv_id, max_depth=ap_depth, max_pivots=5, min_confidence=0.55)
+            ap_res = start_autopivot(
+                inv_id,
+                max_depth=ap_depth,
+                max_pivots=5,
+                min_confidence=0.55,
+                wait_for_enrichments=(not bool(classified_results)),
+            )
             log_activity("autopivot", f"Auto-Pivot récursif automatique lancé ({ap_depth} niveaux) sur '{target_spec['core_entity']}'")
         except Exception as exc:
             step_errors.append(f"autopivot: {exc}")

@@ -112,7 +112,8 @@ Disponible à la fois dans **🎯 Recherche & Investigation** et dans **📚 Cof
 
 | Symptôme | Cause probable & résolution |
 | :--- | :--- |
-| SearXNG retourne 0 résultat ou timeout | Tunnel VPN non connecté ou nœud lent → cliquer **🔄 Changer d'IP** (Auto-VPN 7 essais) dans la barre du Hub. |
+| SearXNG retourne 0 résultat ou timeout | Un repli contrôlé **sans guillemets stricts** (filtré ensuite par `filter_name_collisions`) est désormais lancé automatiquement si les phrases entre guillemets reviennent vides (accents, ordre Prénom/Nom). Si cela persiste : tunnel VPN non connecté ou nœud lent → cliquer **🔄 Changer d'IP** (Auto-VPN 7 essais) dans la barre du Hub. |
+| La recherche semble s'arrêter sur « darkweb » sans lancer les 5 niveaux d'Auto-Pivot | Corrigé : l'Auto-Pivot démarre désormais dès que `autopivot_depth > 0`, même si SearXNG renvoie 0 résultat initial, en attendant brièvement (jusqu'à 12 s) les enrichissements asynchrones (Deep Web, Dark Web, SOCMINT, Open Data). En cas de 0 candidat pivotable ou de SpiderFoot arrêté (profil `light`), un `[WARN]` explicite est affiché dans le journal. |
 | SpiderFoot refuse la cible | Utiliser la saisie standard du Hub (qui extrait automatiquement `sf_target`) ou vérifier l'onglet **🕷️ Scans SpiderFoot**. |
 | Anciens dossiers non classés en arbre | Cliquer sur **⚡ Reclassifier** dans l'onglet *Coffre Classé* (`POST /api/vault/reclassify`). |
 | Un micro-service affiche `ARRÊTÉ` | Vérifier `podman ps -a` et `podman logs osint-socmint` / `osint-renderer` / `osint-forensics`. |

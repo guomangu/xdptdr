@@ -109,6 +109,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 name=str(body.get("name", "")).strip(),
                 run_searx=bool(body.get("run_searxng", True)),
                 run_sf=bool(body.get("run_spiderfoot", not bool(inv_id_req and append_tokens))),
+                run_socmint=bool(body.get("run_socmint", True)),
                 auto_archive=bool(body.get("auto_archive", True)),
                 auto_forensics=bool(body.get("auto_forensics", True)),
                 preset=str(body.get("dork_preset", "general")),

@@ -63,6 +63,7 @@ async function fluxComplete(forceRelaunch = false) {
         append_tokens: newTokens,
         run_searxng: HubState.engines.web,
         run_spiderfoot: HubState.engines.spiderfoot,
+        run_socmint: !!HubState.engines.social,
         auto_archive: HubState.engines.archives,
         auto_forensics: false,
         dork_preset: 'general',
@@ -107,7 +108,8 @@ async function fluxComplete(forceRelaunch = false) {
     }
     if (res.searxng) {
       const sk = (res.searxng.skipped_queries || []).length;
-      pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)${sk ? ` (${sk} requête(s) déjà effectuée(s) ignorée(s))` : ''}`);
+      const fb = res.searxng.fallback_used ? ' · repli sans guillemets' : '';
+      pushCmdLog(`searxng-done -> ${res.searxng.count || 0} résultat(s) dédupliqué(s)${sk ? ` (${sk} requête(s) déjà effectuée(s) ignorée(s))` : ''}${fb}`);
     }
     if (HubState.executedQueries) {
       const doneSig = `${HubState.invId || ''}|${normMatchKey(target)}|${engSig}`;
@@ -140,10 +142,14 @@ async function fluxComplete(forceRelaunch = false) {
       refreshLinkedSf();
       startLiveScanMonitor(scanId, target);
       pushCmdLog(`spiderfoot-running --id ${scanId} --target ${target}`);
+    } else if (HubState.engines.spiderfoot && sf && sf.ok === false && !(Array.isArray(res.errors) && res.errors.some(e => String(e).startsWith('spiderfoot:')))) {
+      pushCmdLog(`[WARN] spiderfoot non démarré : ${sf.error || 'service indisponible (profil full requis)'}`);
     }
     if (res.autopivot && res.autopivot.started && HubState.invId) {
       pushCmdLog(`autopivot-auto --inv ${HubState.invId} --depth ${HubState.autopivotDepth} (pivot automatique sur tous les termes)`);
       pollAutoPivot(HubState.invId);
+    } else if (HubState.autopivotDepth > 0 && HubState.invId) {
+      pushCmdLog(`[WARN] autopivot non démarré (profondeur demandée : ${HubState.autopivotDepth})`);
     }
     refreshHealth();
   } catch (err) {

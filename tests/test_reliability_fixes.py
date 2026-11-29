@@ -385,5 +385,145 @@ class TestTargetSanitizationAndRejections(ReliabilityTestBase):
         self.assertEqual(float(f_after["confidence"]), 0.0)
 
 
+class TestSearxFallbackAndAutopivotReliability(ReliabilityTestBase):
+    def test_searxng_unquoted_fallback_when_quoted_returns_empty(self):
+        seen_queries = []
+
+        def fake_searx(q, categories="general", engines="", **kw):
+            seen_queries.append(q)
+            if '"' in q:
+                return {"ok": True, "query": q, "count": 0, "results": []}
+            return {
+                "ok": True,
+                "query": q,
+                "count": 2,
+                "results": [
+                    {"title": "Solène Anguenot - Colmar", "url": "https://exemple.fr/solene-anguenot", "content": "Profil Solène Anguenot à Colmar", "engine": "duckduckgo"},
+                    {"title": "Autre Solène Martin", "url": "https://exemple.fr/solene-martin", "content": "Uniquement le prénom Solène", "engine": "duckduckgo"},
+                ],
+            }
+
+        self.app.searxng_search = fake_searx
+        res = self.app.run_unified_searxng("solene anguenot colmar", preset="general", inv_id="inv_fb1")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["fallback_used"])
+        self.assertTrue(any('"' in q for q in seen_queries))
+        self.assertTrue(any('"' not in q for q in seen_queries))
+        # Seul le résultat contenant le nom complet est conservé (filter_name_collisions actif)
+        self.assertEqual(res["count"], 1)
+        self.assertEqual(res["results"][0]["url"], "https://exemple.fr/solene-anguenot")
+        self.assertEqual(res["dropped_name_collisions"], 1)
+
+    def test_searxng_search_sends_forwarded_headers(self):
+        captured = {}
+
+        def fake_http(url, headers=None, timeout=20, **kw):
+            captured["headers"] = dict(headers or {})
+            return {"ok": True, "status": 200, "json": {"results": [{"title": "T", "url": "https://ex.fr/1", "content": "c"}], "unresponsive_engines": []}}
+
+        self.app.http_json = fake_http
+        res = self.app.searxng_search("test query", force_refresh=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured["headers"].get("X-Forwarded-For"), "127.0.0.1")
+        self.assertEqual(captured["headers"].get("X-Real-IP"), "127.0.0.1")
+
+    def test_autopivot_starts_even_when_searxng_empty_and_spiderfoot_error_is_reported(self):
+        ap_calls = []
+
+        def fake_ap(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55, wait_for_enrichments=False, **kw):
+            ap_calls.append({"inv_id": inv_id, "max_depth": max_depth, "wait_for_enrichments": wait_for_enrichments})
+            return {"ok": True, "started": True, "status": {"running": True, "max_depth": max_depth}}
+
+        seen_inv_ids = []
+
+        def fake_searx_empty(*a, **kw):
+            seen_inv_ids.append(kw.get("inv_id"))
+            return {"ok": True, "count": 0, "queries": ['"solene anguenot"'], "entities": {}, "results": [], "fallback_used": True}
+
+        self.app.start_autopivot = fake_ap
+        self.app.run_unified_searxng = fake_searx_empty
+        self.app.sf_start_scan = lambda *a, **kw: {"ok": False, "error": "Connexion SpiderFoot refusée (profil full)"}
+
+        res = self.app.perform_investigation(
+            target="solene anguenot colmar",
+            run_searx=True,
+            run_sf=True,
+            run_socmint=False,
+            auto_archive=False,
+            auto_forensics=False,
+            autopivot_depth=5,
+        )
+        self.assertTrue(res["ok"])
+        # inv_id créé AVANT SearXNG (donc passé à run_unified_searxng)
+        self.assertEqual(len(seen_inv_ids), 1)
+        self.assertTrue(bool(seen_inv_ids[0]))
+        self.assertEqual(seen_inv_ids[0], res["investigation"]["id"])
+        # Auto-Pivot démarré avec profondeur 5 et attente d'enrichissements
+        self.assertEqual(len(ap_calls), 1)
+        self.assertEqual(ap_calls[0]["max_depth"], 5)
+        self.assertTrue(ap_calls[0]["wait_for_enrichments"])
+        # Échec SpiderFoot remonté dans errors (plus avalé silencieusement)
+        self.assertTrue(any(e.startswith("spiderfoot:") for e in res.get("errors", [])))
+
+    def test_start_autopivot_waits_for_async_enrichments_before_pivoting(self):
+        import time as _time
+        inv_id = "inv_wait_ap"
+        self.app._upsert_investigation({"id": inv_id, "name": "Test", "target": "solene anguenot colmar", "target_type": "person"})
+        self.vault.store_findings(inv_id, "solene anguenot colmar", [])
+
+        pivoted_queries = []
+
+        def fake_searx(q, preset="general", inv_id="", **kw):
+            pivoted_queries.append(q)
+            return {"ok": True, "results": []}
+
+        self.app.run_unified_searxng = fake_searx
+        self.app.run_socmint_sync = lambda *a, **kw: {"ok": True, "stored_findings": 0}
+        self.app.run_webcheck_cached = lambda *a, **kw: {"ok": False}
+
+        # Restaurer le vrai start_autopivot pour ce test
+        import app as _real_app
+        orig_ap = self.app.start_autopivot
+        # Re-importer la vraie fonction depuis le module
+        import importlib as _imp
+        real_start = _imp.reload(_real_app).start_autopivot
+        self.app.run_unified_searxng = fake_searx
+        self.app.run_socmint_sync = lambda *a, **kw: {"ok": True, "stored_findings": 0}
+        self.app.run_webcheck_cached = lambda *a, **kw: {"ok": False}
+
+        # Injecter un finding asynchrone 0.25s après le démarrage d'auto-pivot
+        def _inject_later():
+            _time.sleep(0.25)
+            self.vault.store_findings(inv_id, "solene anguenot colmar", [
+                {
+                    "source": "deep_sources",
+                    "title": "Solène Anguenot (@solene_ang) - Colmar",
+                    "value": "https://github.com/solene_ang",
+                    "url": "https://github.com/solene_ang",
+                    "snippet": "Solène Anguenot à Colmar · contact solene.anguenot@exemple.fr",
+                }
+            ])
+
+        t = threading.Thread(target=_inject_later, daemon=True)
+        t.start()
+
+        ap = real_start(inv_id, max_depth=1, max_pivots=2, min_confidence=0.45, wait_for_enrichments=True, wait_timeout=3.0)
+        self.assertTrue(ap["started"])
+        deadline = _time.monotonic() + 5.0
+        while _time.monotonic() < deadline:
+            with self.app._AUTOPIVOT_LOCK:
+                st = self.app._AUTOPIVOT_STATE.get(inv_id) or {}
+                if not st.get("running"):
+                    break
+            _time.sleep(0.1)
+        t.join(timeout=2.0)
+        self.app.start_autopivot = orig_ap
+        with self.app._AUTOPIVOT_LOCK:
+            st = self.app._AUTOPIVOT_STATE.get(inv_id) or {}
+        self.assertFalse(st.get("running"))
+        self.assertGreaterEqual(len(st.get("pivots") or []), 1)
+        self.assertGreaterEqual(len(pivoted_queries), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
