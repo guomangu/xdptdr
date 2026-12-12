@@ -373,6 +373,138 @@ def get_extracted_entities(inv_id, finding_id=None, limit=200):
             conn.close()
 
 
+def store_identity_contact_facts(inv_id, facts):
+    """Persiste les contacts extraits en les rattachant à leur finding source.
+
+    La table `extracted_entities` conserve déjà valeur brute, valeur normalisée,
+    type et `finding_id`. Le finding lié porte l'URL, le moteur, le titre et
+    l'extrait source; aucune nouvelle table ni migration n'est nécessaire.
+    Les faits non attribuables à un finding de cette enquête sont ignorés.
+    Cette écriture n'alimente ni la file de pivots ni l'index global des termes.
+    """
+    inv = str(inv_id or "").strip()
+    if not inv:
+        return {"ok": False, "stored": 0, "skipped": len(facts or []), "items": [], "errors": ["missing_inv_id"]}
+
+    items = []
+    errors = []
+    now = A._utc_now_iso()
+    with A._DB_LOCK:
+        conn = A._connect()
+        try:
+            for index, fact in enumerate(facts or []):
+                if not isinstance(fact, dict):
+                    errors.append({"index": index, "reason": "invalid_fact"})
+                    continue
+
+                entity_type = str(fact.get("entity_type") or "").strip().lower()
+                if entity_type not in ("type:email", "type:phone"):
+                    errors.append({"index": index, "reason": "unsupported_entity_type"})
+                    continue
+                raw = str(fact.get("value_raw") or "").strip()[:500]
+                norm = str(fact.get("value_norm") or "").strip()[:500]
+                source_url = str(fact.get("source_url") or fact.get("url") or "").strip()[:800]
+                if not raw or not norm or not source_url:
+                    errors.append({"index": index, "reason": "missing_value_or_source"})
+                    continue
+                try:
+                    parsed_url = urllib.parse.urlsplit(source_url)
+                except ValueError:
+                    errors.append({"index": index, "reason": "invalid_source_url"})
+                    continue
+                if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.hostname:
+                    errors.append({"index": index, "reason": "invalid_source_url"})
+                    continue
+
+                engine = str(fact.get("engine") or "").strip()[:120]
+                finding_id = str(fact.get("finding_id") or "").strip()[:80]
+                if finding_id:
+                    source_row = conn.execute(
+                        "SELECT id FROM findings WHERE id = ? AND inv_id = ? AND url = ? AND source != 'target_root'",
+                        (finding_id, inv, source_url),
+                    ).fetchone()
+                elif engine:
+                    source_row = conn.execute(
+                        "SELECT id FROM findings WHERE inv_id = ? AND url = ? AND engine = ? AND source != 'target_root' ORDER BY created_at DESC LIMIT 1",
+                        (inv, source_url, engine),
+                    ).fetchone()
+                else:
+                    source_row = conn.execute(
+                        "SELECT id FROM findings WHERE inv_id = ? AND url = ? AND source != 'target_root' ORDER BY created_at DESC LIMIT 1",
+                        (inv, source_url),
+                    ).fetchone()
+                if not source_row:
+                    errors.append({"index": index, "reason": "source_finding_missing"})
+                    continue
+
+                finding_id = source_row["id"]
+                try:
+                    confidence = max(0.0, min(1.0, float(fact.get("confidence", 0.5))))
+                except (TypeError, ValueError):
+                    confidence = 0.5
+                context = str(fact.get("snippet_ctx") or fact.get("snippet") or "").strip()[:240]
+                if not context:
+                    row = conn.execute("SELECT snippet FROM findings WHERE id = ?", (finding_id,)).fetchone()
+                    context = str(row["snippet"] or "")[:240] if row else ""
+                conn.execute(
+                    """
+                    INSERT INTO extracted_entities
+                    (inv_id, finding_id, entity_type, value_raw, value_norm, tier,
+                     context_score, snippet_ctx, promoted_to_pivot, created_at)
+                    VALUES (?, ?, ?, ?, ?, 'tier:unique', ?, ?, 0, ?)
+                    ON CONFLICT(inv_id, finding_id, entity_type, value_norm) DO UPDATE SET
+                        value_raw = excluded.value_raw,
+                        context_score = MAX(extracted_entities.context_score, excluded.context_score),
+                        snippet_ctx = CASE WHEN length(excluded.snippet_ctx) > length(extracted_entities.snippet_ctx)
+                                           THEN excluded.snippet_ctx ELSE extracted_entities.snippet_ctx END
+                    """,
+                    (inv, finding_id, entity_type, raw, norm, confidence, context, now),
+                )
+                items.append({
+                    "finding_id": finding_id,
+                    "entity_type": entity_type,
+                    "value_norm": norm,
+                    "source_url": source_url,
+                })
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {"ok": True, "stored": len(items), "skipped": len(errors), "items": items, "errors": errors}
+
+
+def get_identity_contact_facts(inv_id, limit=100):
+    """Retourne les contacts d'une enquête avec les métadonnées de leur finding source."""
+    inv = str(inv_id or "").strip()
+    if not inv:
+        return []
+    try:
+        cap = max(1, min(1000, int(limit)))
+    except (TypeError, ValueError):
+        cap = 100
+    A.init_db()
+    with A._DB_LOCK:
+        conn = A._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT e.inv_id, e.finding_id, e.entity_type, e.value_raw, e.value_norm,
+                       e.context_score AS confidence, e.snippet_ctx, e.created_at AS extracted_at,
+                       f.source, f.engine, f.title AS source_title, f.url AS source_url,
+                       f.snippet AS source_snippet, f.observed_at
+                FROM extracted_entities AS e
+                JOIN findings AS f ON f.id = e.finding_id AND f.inv_id = e.inv_id
+                WHERE e.inv_id = ? AND e.entity_type IN ('type:email', 'type:phone')
+                ORDER BY e.context_score DESC, e.created_at DESC
+                LIMIT ?
+                """,
+                (inv, cap),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
 def enqueue_pivot(inv_id, entity_type, entity_raw, entity_norm="", source_finding_id="", priority_score=0.50, depth=1):
     # Ne jamais remettre en file un terme ou domaine déjà refusé par l'utilisateur (logique métier)
     if inv_id and is_rejected_value(inv_id, entity_raw):
