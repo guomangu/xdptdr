@@ -102,4 +102,15 @@ La revue visuelle BrowserOS n’a pas été exécutée : le Hub n’était pas d
 
 ## État
 
-Les 34 constats sont des défauts de code/documentation ou des risques clairement signalés comme non reproduits. Les résultats réseau réels, la disponibilité des sources de coordonnées, l’exposition réseau effective, les scénarios SSRF/XSS/CSRF et les parcours visuels restent à vérifier pendant les phases suivantes.
+Les 35 constats statiques sont des défauts de code/documentation ou des risques clairement signalés comme non reproduits. Les résultats réseau réels, la disponibilité des sources de coordonnées, l’exposition réseau effective, les scénarios SSRF/XSS/CSRF et les parcours visuels restent à vérifier pendant les phases suivantes.
+
+## Addendum — vérification API isolée
+
+Le 13 décembre 2026, Hub et SearXNG ont été démarrés depuis une copie temporaire du dépôt, avec coffre vide, secret SearXNG temporaire et noms de conteneurs distincts. Aucune base, archive, clé, configuration locale ou investigation préexistante n’a été réutilisée.
+
+- **Le parse-target confirme la perte de précision de la date.** Pour une cible personne avec une date de naissance complète, l’API conserve l’année mais découpe jour et mois en mots-clés indépendants. L’aperçu ne génère que deux requêtes : nom avec ces termes reliés par `OR`, puis nom sans aucun qualificateur.
+- **La recherche ne permet pas de confirmer des coordonnées.** Dix-neuf requêtes SearXNG portant le nom et une variante de date exacte n’ont renvoyé aucune page présentant ensemble le nom complet et la date. Aucun téléphone ni e-mail n’a été validé ou attribué.
+- **Disponibilité SearXNG dégradée dans cette instance.** Pour une requête exacte, un seul résultat venait de Wikipedia; les moteurs DuckDuckGo et Wikidata étaient suspendus (« access denied ») et Google CSE suspendu (« too many requests »). Une requête Brave explicite a renvoyé des résultats, mais aucun n’a passé le filtre strict d’identité. Ces observations décrivent l’instance de test à cette date, pas tous les déploiements.
+- **Le Hub ne signale pas cette qualité de service au même endroit que son résultat de recherche.** La réponse SearXNG contient les moteurs en panne; le parcours d’investigation ne transforme pas ces statuts en erreur claire ou en indication de couverture limitée.
+
+Ce contrôle a également confirmé que poursuivre avec les seules pages trouvées par nom, sans date ou autre ancre d’identité, risquerait de confondre des homonymes. La phase de recherche personnelle reste à reprendre avec un lien public fourni par l’utilisateur ou un domaine/nom d’employeur qu’il confirme publiquement.
