@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""Synthetic regression tests for identity search parsing, provenance and API state."""
+
+import importlib
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HUB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "containers", "hub"))
+if HUB_DIR not in sys.path:
+    sys.path.insert(0, HUB_DIR)
+
+import investigation_service
+import taxonomy
+
+
+SYNTHETIC_TARGET = "Aster Example née le 23/04/1991 ingénieure Nantes"
+SYNTHETIC_URL = "https://directory.example.invalid/profile/aster-e"
+SYNTHETIC_EMAIL = "aster.example@contact.invalid"
+SYNTHETIC_PHONE_RAW = "+1 (202) 555-0143"
+SYNTHETIC_PHONE_NORM = "+12025550143"
+SYNTHETIC_SNIPPET = (
+    "Contact : aster.example@contact.invalid ; téléphone : +1 (202) 555-0143. "
+    "Équipe fictive Nova Atelier."
+)
+
+
+class TestSyntheticIdentityParsingAndPlan(unittest.TestCase):
+    def test_complete_birth_date_is_one_qualifier_not_day_month_keywords(self):
+        spec = taxonomy.parse_target_spec(SYNTHETIC_TARGET)
+
+        self.assertEqual(spec["kind"], "person")
+        self.assertEqual(spec["core_entity"], "aster example")
+        self.assertEqual(spec["birth_date"], "1991-04-23")
+        self.assertEqual(spec["birth_dates"], ["1991-04-23"])
+        self.assertEqual(spec["birth_date_raws"], ["23/04/1991"])
+        self.assertNotIn("23", spec["tokens"])
+        self.assertNotIn("04", spec["tokens"])
+        self.assertNotIn("1991", spec["years"])
+
+    def test_impossible_calendar_date_is_not_treated_as_a_birth_date(self):
+        spec = taxonomy.parse_target_spec(
+            "Aster Example née le 31/02/1991 ingénieure Nantes"
+        )
+
+        self.assertNotEqual(spec.get("birth_date"), "1991-02-31")
+        self.assertNotIn("31/02/1991", spec.get("birth_dates", []))
+        self.assertNotIn("31/02/1991", spec.get("birth_date_raws", []))
+
+    def test_general_person_plan_includes_contact_and_employment_queries(self):
+        queries = investigation_service.build_osint_queries(SYNTHETIC_TARGET, preset="general")
+        normalized = [taxonomy.normalize_text(query) for query in queries]
+
+        self.assertGreaterEqual(len(queries), 3)
+        self.assertTrue(all("aster" in query and "example" in query for query in normalized))
+        self.assertTrue(
+            any(any(word in query for word in ("contact", "email", "mail", "phone", "telephone", "tel"))
+                for query in normalized),
+            f"no contact-focused query found: {queries!r}",
+        )
+        self.assertTrue(
+            any(any(word in query for word in ("employ", "work", "company", "entreprise", "profession", "job"))
+                for query in normalized),
+            f"no employment-focused query found: {queries!r}",
+        )
+
+
+class TestSyntheticIdentityExtraction(unittest.TestCase):
+    def test_contacts_are_normalized_and_retain_result_provenance(self):
+        result = {
+            "title": "Aster Example — Nova Atelier (fictional)",
+            "url": SYNTHETIC_URL,
+            "content": SYNTHETIC_SNIPPET,
+            "engine": "synthetic-engine",
+            "engines": ["synthetic-engine"],
+        }
+
+        extracted = investigation_service.extract_entities([result])
+        contacts = extracted["contacts"]
+        email = next(item for item in contacts if item["entity_type"] == "type:email")
+        phone = next(item for item in contacts if item["entity_type"] == "type:phone")
+
+        self.assertEqual(email["value_norm"], SYNTHETIC_EMAIL)
+        self.assertEqual(phone["value_norm"], SYNTHETIC_PHONE_NORM)
+        for item in (email, phone):
+            self.assertEqual(item["source_url"], SYNTHETIC_URL)
+            self.assertEqual(item["engine"], "synthetic-engine")
+            self.assertEqual(item["source"], "searxng")
+            self.assertIn("Aster Example", item["title"])
+            self.assertTrue(item["snippet_ctx"])
+
+
+class _TemporaryVaultCase(unittest.TestCase):
+    """Use a disposable SQLite directory; never read or write project runtime data."""
+
+    def setUp(self):
+        self._previous_data_dir = os.environ.get("HUB_DATA_DIR")
+        self._temporary_data_dir = tempfile.TemporaryDirectory(prefix="xdptdr-synthetic-")
+        os.environ["HUB_DATA_DIR"] = self._temporary_data_dir.name
+
+        self.vault_schema = importlib.import_module("vault_schema")
+        self.vault_storage = importlib.import_module("vault_storage")
+        self.vault_entities = importlib.import_module("vault_entities")
+        self.vault = importlib.import_module("vault")
+        for module in (self.vault_schema, self.vault_storage, self.vault_entities, self.vault):
+            importlib.reload(module)
+        self.vault.init_db()
+
+    def tearDown(self):
+        self._temporary_data_dir.cleanup()
+        if self._previous_data_dir is None:
+            os.environ.pop("HUB_DATA_DIR", None)
+        else:
+            os.environ["HUB_DATA_DIR"] = self._previous_data_dir
+        for module in (self.vault_schema, self.vault_storage, self.vault_entities, self.vault):
+            importlib.reload(module)
+
+
+class TestSyntheticContactProvenanceStorage(_TemporaryVaultCase):
+    def test_each_contact_round_trips_with_source_and_is_idempotent(self):
+        inv_id = "synthetic-contact-case"
+        finding = {
+            "source": "searxng",
+            "title": "Aster Example — Nova Atelier (fictional)",
+            "value": SYNTHETIC_URL,
+            "url": SYNTHETIC_URL,
+            "snippet": SYNTHETIC_SNIPPET,
+            "engine": "synthetic-engine",
+        }
+        self.vault.store_findings(inv_id, SYNTHETIC_TARGET, [finding])
+        facts = [
+            {
+                "entity_type": "type:email",
+                "value_raw": SYNTHETIC_EMAIL,
+                "value_norm": SYNTHETIC_EMAIL,
+                "source_url": SYNTHETIC_URL,
+                "engine": "synthetic-engine",
+                "source": "searxng",
+                "title": finding["title"],
+                "snippet_ctx": SYNTHETIC_SNIPPET,
+                "confidence": 0.6,
+            },
+            {
+                "entity_type": "type:phone",
+                "value_raw": SYNTHETIC_PHONE_RAW,
+                "value_norm": SYNTHETIC_PHONE_NORM,
+                "source_url": SYNTHETIC_URL,
+                "engine": "synthetic-engine",
+                "source": "searxng",
+                "title": finding["title"],
+                "snippet_ctx": SYNTHETIC_SNIPPET,
+                "confidence": 0.6,
+            },
+        ]
+
+        first_write = self.vault_entities.store_identity_contact_facts(inv_id, facts)
+        second_write = self.vault_entities.store_identity_contact_facts(inv_id, facts)
+        stored = self.vault_entities.get_identity_contact_facts(inv_id)
+
+        self.assertEqual(first_write["stored"], 2)
+        self.assertEqual(second_write["stored"], 2)
+        self.assertEqual(len(stored), 2)
+        by_type = {item["entity_type"]: item for item in stored}
+        self.assertEqual(by_type["type:email"]["value_norm"], SYNTHETIC_EMAIL)
+        self.assertEqual(by_type["type:phone"]["value_norm"], SYNTHETIC_PHONE_NORM)
+        for item in stored:
+            self.assertEqual(item["source_url"], SYNTHETIC_URL)
+            self.assertEqual(item["engine"], "synthetic-engine")
+            self.assertEqual(item["source_title"], finding["title"])
+            self.assertEqual(item["source_snippet"], SYNTHETIC_SNIPPET)
+        self.assertEqual(self.vault_entities.get_identity_contact_facts("another-synthetic-case"), [])
+
+    def test_contact_without_a_matching_source_finding_is_skipped(self):
+        result = self.vault_entities.store_identity_contact_facts(
+            "synthetic-empty-case",
+            [{
+                "entity_type": "type:email",
+                "value_raw": SYNTHETIC_EMAIL,
+                "value_norm": SYNTHETIC_EMAIL,
+                "source_url": SYNTHETIC_URL,
+                "engine": "synthetic-engine",
+            }],
+        )
+
+        self.assertEqual(result["stored"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(self.vault_entities.get_identity_contact_facts("synthetic-empty-case"), [])
+
+    def test_contact_without_source_url_is_skipped(self):
+        result = self.vault_entities.store_identity_contact_facts(
+            "synthetic-missing-url-case",
+            [{
+                "entity_type": "type:email",
+                "value_raw": SYNTHETIC_EMAIL,
+                "value_norm": SYNTHETIC_EMAIL,
+                "engine": "synthetic-engine",
+            }],
+        )
+
+        self.assertEqual(result["stored"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(self.vault_entities.get_identity_contact_facts("synthetic-missing-url-case"), [])
+
+
+class TestSyntheticSearchOutcome(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = importlib.import_module("app")
+
+    def _run_search_with_stub(self, search_stub):
+        with patch.object(self.app, "expand_target_with_terms", side_effect=lambda target: target), \
+             patch.object(self.app, "searxng_search", side_effect=search_stub):
+            return self.app.run_unified_searxng(SYNTHETIC_TARGET, preset="general")
+
+    def test_no_result_is_distinct_from_degraded_engine(self):
+        no_result = self._run_search_with_stub(
+            lambda *args, **kwargs: {"ok": True, "results": [], "unresponsive_engines": []}
+        )
+        degraded = self._run_search_with_stub(
+            lambda *args, **kwargs: {
+                "ok": True,
+                "results": [],
+                "unresponsive_engines": [["synthetic-engine", "suspended"]],
+            }
+        )
+
+        self.assertEqual(no_result["search_status"], "no_results")
+        self.assertEqual(degraded["search_status"], "degraded")
+        self.assertIn("synthetic-engine", str(degraded["engine_status"]))
+
+    def test_partial_name_candidate_is_kept_but_marked_ambiguous(self):
+        candidate = {
+            "title": "Aster — équipe Nova Atelier (fictional)",
+            "url": SYNTHETIC_URL,
+            "content": SYNTHETIC_SNIPPET,
+            "engine": "synthetic-engine",
+            "engines": ["synthetic-engine"],
+        }
+        response = self._run_search_with_stub(
+            lambda *args, **kwargs: {"ok": True, "results": [candidate], "unresponsive_engines": []}
+        )
+
+        self.assertEqual(response["search_status"], "results")
+        self.assertEqual(len(response["results"]), 1)
+        self.assertEqual(response["results"][0]["identity_match"], "ambiguous")
+        self.assertEqual(response["identity_status"], "ambiguous")
+
+    def test_full_name_candidate_is_marked_name_match(self):
+        candidate = {
+            "title": "Aster Example — Nova Atelier (fictional)",
+            "url": SYNTHETIC_URL,
+            "content": "Aster Example, ingénieure à Nantes.",
+            "engine": "synthetic-engine",
+            "engines": ["synthetic-engine"],
+        }
+        response = self._run_search_with_stub(
+            lambda *args, **kwargs: {"ok": True, "results": [candidate], "unresponsive_engines": []}
+        )
+
+        self.assertEqual(len(response["results"]), 1)
+        self.assertEqual(response["results"][0]["identity_match"], "name_match")
+
+    def test_candidate_without_name_tokens_is_kept_as_unanchored(self):
+        candidate = {
+            "title": "Nova Atelier — équipe fictive",
+            "url": "https://directory.example.invalid/profile/nova-team",
+            "content": "Annuaire fictif de l'équipe de Nantes.",
+            "engine": "synthetic-engine",
+            "engines": ["synthetic-engine"],
+        }
+        response = self._run_search_with_stub(
+            lambda *args, **kwargs: {"ok": True, "results": [candidate], "unresponsive_engines": []}
+        )
+
+        self.assertEqual(len(response["results"]), 1)
+        self.assertEqual(response["results"][0]["identity_match"], "unanchored")
+
+    def test_name_collision_filter_drops_single_token_and_near_homonyms(self):
+        spec = taxonomy.parse_target_spec(SYNTHETIC_TARGET)
+        full_name = {
+            "title": "Aster Example — Nova Atelier (fictional)",
+            "url": SYNTHETIC_URL,
+            "content": "Aster Example, ingénieure à Nantes.",
+        }
+        reversed_name = {
+            "title": "Example, Aster — profil fictif",
+            "url": "https://directory.example.invalid/profile/example-aster",
+            "content": "Aster Example",
+        }
+        contact_only = {
+            "title": "Profil de contact fictif",
+            "url": "https://directory.example.invalid/contact/aster",
+            "content": SYNTHETIC_EMAIL,
+        }
+        false_positives = [
+            {
+                "title": "Aster — équipe Nova Atelier (fictional)",
+                "url": "https://directory.example.invalid/profile/aster-only",
+                "content": "Aster est un prénom courant.",
+            },
+            {
+                "title": "Example — profil fictif",
+                "url": "https://directory.example.invalid/profile/example-only",
+                "content": "Aucun autre renseignement.",
+            },
+            {
+                "title": "Asteria Exampleton — profil fictif",
+                "url": "https://directory.example.invalid/profile/asteria-exampleton",
+                "content": "Ce profil concerne une autre personne fictive.",
+            },
+        ]
+
+        kept, dropped = taxonomy.filter_name_collisions(
+            [full_name, reversed_name, contact_only, *false_positives], spec
+        )
+
+        self.assertEqual(dropped, 3)
+        self.assertEqual(kept, [full_name, reversed_name, contact_only])
+
+    def test_search_outcome_helper_distinguishes_not_run_no_results_and_degraded(self):
+        summarize = investigation_service.summarize_search_outcome
+
+        self.assertEqual(summarize(0, 0, [], []), "not_run")
+        self.assertEqual(summarize(0, 2, [], []), "no_results")
+        self.assertEqual(summarize(1, 2, [], []), "results")
+        self.assertEqual(summarize(0, 2, [], [["synthetic-engine", "suspended"]]), "degraded")
+
+
+if __name__ == "__main__":
+    unittest.main()
