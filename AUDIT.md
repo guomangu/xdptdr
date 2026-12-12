@@ -89,6 +89,8 @@ La revue visuelle BrowserOS n’a pas été exécutée : le Hub n’était pas d
 
 34. **Documentation contradictoire sur la stack et MCP.** Le README annonce 10 conteneurs, puis décrit 9 services light + 3 full et mentionne 9 ailleurs; les nombres d’outils MCP varient entre 7 et 17. `README.md:3,11-12,21,23,51,72`; `docs/02_GUIDE_FORMATION_HUMAINS.md:10-11`; `docs/README.md:9`.
 
+35. **Clé secrète SearXNG fixe et génération de remplacement inopérante.** Une valeur statique est versionnée dans `searxng-data/settings.yml`; le script ne la remplace que si elle contient `__SEARXNG_SECRET_KEY__`, marqueur absent de la configuration versionnée. Toutes les installations qui gardent ce fichier partagent donc le même secret. `searxng-data/settings.yml:19-23`; `osint-stack.sh:160-167`.
+
 ## Plan de correction proposé
 
 1. Sécuriser les routes historiques, les URL sortantes, la validation HTTP et les contextes HTML/JavaScript.
