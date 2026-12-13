@@ -29,6 +29,8 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
+from dns_resolver import MAX_DNS_IPS, resolve_ipv4_host_groups
+
 CLI_BIN = os.environ.get("SENTINEL_CLI_BIN", "dvpncli")
 SENTINEL_HOME = os.environ.get("SENTINEL_HOME", "/root/.sentinelcli")
 WEB_PORT = int(os.environ.get("SENTINEL_WEB_PORT", "3845"))
@@ -1730,18 +1732,44 @@ def start_autoconnect(country="", max_attempts=7):
 
 
 def _resolve_ipv4_hosts(hosts, port):
-    """Resolve one static egress host class for TCP rules, without logging addresses."""
-    ips = set()
-    for host in hosts:
-        try:
-            for record in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
-                ip = ipaddress.ip_address(record[4][0])
-                if isinstance(ip, ipaddress.IPv4Address):
-                    ips.add(str(ip))
-        except Exception:
-            # Missing DNS answers fail closed: no destination rule is created.
-            continue
-    return sorted(ips)
+    """Resolve one host class through the killable bounded DNS helper."""
+    try:
+        return resolve_ipv4_host_groups({"hosts": hosts}, port).get("hosts", [])
+    except Exception:
+        # A resolver failure must not leak its details or create partial rules.
+        return []
+
+
+def _validate_dns_group_result(resolved, groups):
+    """Validate the complete grouped resolver result or discard it atomically."""
+    group_names = tuple(groups)
+    if not isinstance(resolved, dict) or set(resolved) != set(group_names):
+        return None
+    output = {}
+    total = 0
+    for group in group_names:
+        addresses = resolved.get(group)
+        if not isinstance(addresses, list) or (groups[group] and not addresses):
+            return None
+        validated = []
+        seen = set()
+        for raw_address in addresses:
+            if not isinstance(raw_address, str):
+                return None
+            try:
+                address = ipaddress.IPv4Address(raw_address)
+            except Exception:
+                return None
+            canonical = str(address)
+            if not address.is_global or canonical != raw_address or canonical in seen:
+                return None
+            seen.add(canonical)
+            validated.append(canonical)
+            total += 1
+            if total > MAX_DNS_IPS:
+                return None
+        output[group] = validated
+    return output
 
 
 def _killswitch_failure_response(status=None):
@@ -1765,10 +1793,28 @@ def _killswitch_failure_response(status=None):
 def set_killswitch(enable=True):
     try:
         if enable:
-            # Resolve all static destinations before closing outbound traffic.
-            sentinel_rpc_ips = _resolve_ipv4_hosts(SENTINEL_RPC_HOSTS, 443)
-            vpngate_ips = _resolve_ipv4_hosts(VPNGATE_HOSTS, 443)
-            lcd_ips = _resolve_ipv4_hosts(SENTINEL_LCD_HOSTS, 443)
+            # One child/deadline covers every static destination class. Any
+            # lookup failure discards all addresses but does not skip OUTPUT DROP.
+            dns_groups = {
+                "rpc": SENTINEL_RPC_HOSTS,
+                "vpngate": VPNGATE_HOSTS,
+                "lcd": SENTINEL_LCD_HOSTS,
+            }
+            try:
+                resolved = resolve_ipv4_host_groups(
+                    dns_groups,
+                    443,
+                )
+                validated = _validate_dns_group_result(resolved, dns_groups)
+                if validated is None:
+                    validated = {name: [] for name in dns_groups}
+                sentinel_rpc_ips = validated["rpc"]
+                vpngate_ips = validated["vpngate"]
+                lcd_ips = validated["lcd"]
+            except Exception:
+                sentinel_rpc_ips = []
+                vpngate_ips = []
+                lcd_ips = []
             cmds = [
                 ["iptables", "-P", "OUTPUT", "DROP"],
                 ["iptables", "-F", "OUTPUT"],
