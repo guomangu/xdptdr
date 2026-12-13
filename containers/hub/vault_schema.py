@@ -149,6 +149,33 @@ CREATE TABLE IF NOT EXISTS extracted_entities (
 CREATE INDEX IF NOT EXISTS idx_extracted_inv_norm ON extracted_entities(inv_id, value_norm);
 CREATE INDEX IF NOT EXISTS idx_extracted_finding ON extracted_entities(finding_id);
 
+-- Contact candidates are reviewed independently from their source finding.
+-- Keeping this table separate prevents a contact decision from promoting
+-- unrelated extracted entities or adding a candidate to the global term index.
+CREATE TABLE IF NOT EXISTS identity_contact_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inv_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('type:email', 'type:phone')),
+    value_raw TEXT NOT NULL,
+    value_norm TEXT NOT NULL,
+    identity_match TEXT NOT NULL DEFAULT 'unclassified',
+    source_url TEXT NOT NULL,
+    engine TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    snippet_ctx TEXT NOT NULL DEFAULT '',
+    review_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (review_status IN ('pending', 'validated', 'rejected')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(inv_id, finding_id, entity_type, value_norm)
+);
+CREATE INDEX IF NOT EXISTS idx_identity_contact_reviews_inv_status
+    ON identity_contact_reviews(inv_id, review_status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_identity_contact_reviews_finding
+    ON identity_contact_reviews(finding_id);
+
 CREATE TABLE IF NOT EXISTS pivot_queue (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     inv_id TEXT NOT NULL,
