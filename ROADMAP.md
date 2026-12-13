@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T10:58:27+01:00_
+_Dernière mise à jour : 2026-12-13T11:32:48+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T10:58:27+01:00)
-  - Reprise du 13/12: aucun appel de recherche envoyé. Le diagnostic réseau a été interrompu avant tunnel: /health local du conteneur Sentinel temporaire n’a pas répondu sous 30 s; aucune connexion VPN ni requête identité n’a été lancée. Conteneur, image et dossier temporaires supprimés; aucun volume persistant monté. Plan local vérifié: trois requêtes conservent le nom complet et DOB non ambiguë. Reprise: diagnostiquer le démarrage/endpoint health du conteneur Sentinel dans un environnement temporaire, puis vérifier kill switch et tunnel avant API.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T11:32:48+01:00)
+  - Reprise live du 13/12: quatre moteurs (Mojeek, Startpage, DuckDuckGo, Google CSE) actifs au préflight ont été essayés via VPN Gate/OpenVPN dans une stack isolée temporaire; chacun a conduit à une réponse HTTP 200 `degraded`, zéro source probante, aucun e-mail/téléphone attribuable. Recherche strictement nom complet + DOB, enrichissements externes et connecteurs secondaires désactivés. Tunnel et kill switch vérifiés; aucun volume persistant, secret ou IP exposé; tout conteneur/tag/tempdir supprimé. Découverte: image locale Sentinel obsolète, une source actuelle a été bâtie sous tags temporaires; le script `osint-stack.sh` contrôle déjà l’empreinte avant `--no-build`, mais `podman-compose up` direct n’a pas été vérifié. Poursuivre par l’audit des requêtes et de la disponibilité moteur, sans relâcher l’ancrage d’identité ni attribuer de contact sans source claire.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
