@@ -127,7 +127,23 @@ def _lock_file(container_dir, lock_reference):
 
 def _assert_hashed_requirements(test_case, lock_path):
     test_case.assertIsNotNone(lock_path, "pip -r target must be present in the build context")
-    text = lock_path.read_text(encoding="utf-8")
+    requirements = _parse_requirement_statements(lock_path.read_text(encoding="utf-8"))
+    test_case.assertTrue(requirements, f"{lock_path} has no locked requirements")
+    for requirement in requirements:
+        test_case.assertRegex(
+            requirement,
+            r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[A-Za-z0-9_,.-]+\])?==[^\s;]+",
+            f"requirement is not version-pinned with ==: {requirement}",
+        )
+        test_case.assertRegex(
+            requirement,
+            r"--hash=sha256:[0-9a-f]{64}",
+            f"requirement has no SHA-256 lock hash: {requirement}",
+        )
+    return requirements
+
+
+def _parse_requirement_statements(text):
     statements = []
     current = ""
     for raw_line in text.splitlines():
@@ -143,20 +159,33 @@ def _assert_hashed_requirements(test_case, lock_path):
         current = ""
     if current:
         statements.append(current)
-    requirements = [line for line in statements if not line.startswith("-")]
-    test_case.assertTrue(requirements, f"{lock_path} has no locked requirements")
+    return [line for line in statements if not line.startswith("-")]
+
+
+def _requirements_by_name(requirements):
+    parsed = {}
     for requirement in requirements:
-        test_case.assertRegex(
-            requirement,
-            r"^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\[[A-Za-z0-9_,.-]+\])?==[^\s;]+",
-            f"requirement is not version-pinned with ==: {requirement}",
+        match = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([^\s;]+)", requirement)
+        if not match:
+            continue
+        parsed[match.group(1).lower()] = (
+            match.group(2),
+            frozenset(re.findall(r"--hash=sha256:([0-9a-f]{64})", requirement)),
         )
-        test_case.assertRegex(
-            requirement,
-            r"--hash=sha256:[0-9a-f]{64}",
-            f"requirement has no SHA-256 lock hash: {requirement}",
-        )
-    return requirements
+    return parsed
+
+
+def _extract_printf_lock(text, output_path):
+    match = re.search(
+        rf"(?ms)^RUN\s+printf\s+'%s\\n'(?P<body>.*?)>\s*{re.escape(output_path)}\b",
+        text,
+    )
+    if not match:
+        return None
+    arguments = re.findall(r"'([^']*)'", match.group(0))
+    if not arguments or arguments[0] != r"%s\n":
+        return None
+    return arguments[1:]
 
 
 def _assert_alpine_package_closure_lock(test_case, containerfile_path):
@@ -280,6 +309,30 @@ class ReproducibleBuildInputTests(unittest.TestCase):
         for lock_path in lock_files:
             with self.subTest(path=lock_path.relative_to(REPO_ROOT)):
                 _assert_hashed_requirements(self, lock_path)
+
+    def test_printf_bootstrap_lock_parser_keeps_multihash_package_entries(self):
+        printf_block = (
+            "RUN printf '%s\\n' \\\n"
+            "    '--index-url https://pypi.org/simple' \\\n"
+            "    'setuptools==84.2.1 \\' \\\n"
+            "    '    --hash=sha256:" + "a" * 64 + " \\' \\\n"
+            "    '    --hash=sha256:" + "b" * 64 + "' \\\n"
+            "    'wheel==0.48.0 \\' \\\n"
+            "    '    --hash=sha256:" + "c" * 64 + " \\' \\\n"
+            "    '    --hash=sha256:" + "d" * 64 + "' \\\n"
+            "    > /tmp/build-requirements.lock"
+        )
+        arguments = _extract_printf_lock(printf_block, "/tmp/build-requirements.lock")
+        self.assertIsNotNone(arguments)
+        self.assertEqual(arguments[0], "--index-url https://pypi.org/simple")
+        parsed = _requirements_by_name(_parse_requirement_statements("\n".join(arguments)))
+        self.assertEqual(
+            parsed,
+            {
+                "setuptools": ("84.2.1", frozenset({"a" * 64, "b" * 64})),
+                "wheel": ("0.48.0", frozenset({"c" * 64, "d" * 64})),
+            },
+        )
 
     def test_netrecon_compose_and_script_context_enclose_go_manifests(self):
         services, _ = _compose_service_images()
@@ -417,11 +470,6 @@ class ReproducibleBuildInputTests(unittest.TestCase):
                     lock_reference = match.group(1)
                     if Path(lock_reference).name == "build-requirements.lock":
                         lock_path = _lock_file(path.parent, "requirements.lock")
-                        self.assertRegex(
-                            container_text,
-                            r"(?s)awk\b.*setuptools.*wheel.*build-requirements\.lock",
-                            "generated build lock must be extracted from the hashed source lock",
-                        )
                     else:
                         lock_path = _lock_file(path.parent, lock_reference)
                     self.assertIsNotNone(lock_path, f"lock file missing: {match.group(1)}")
@@ -475,15 +523,22 @@ class ReproducibleBuildInputTests(unittest.TestCase):
             ),
             "SpiderFoot pip install must use no-build-isolation and the copied hashed lock",
         )
+        emitted_lock_args = _extract_printf_lock(text, "/tmp/build-requirements.lock")
+        self.assertIsNotNone(emitted_lock_args, "build lock must be emitted by the Containerfile printf block")
+        self.assertIn("--index-url https://pypi.org/simple", emitted_lock_args)
+        mini_lock_requirements = _parse_requirement_statements("\n".join(emitted_lock_args))
+        mini_lock = _requirements_by_name(mini_lock_requirements)
         locked_requirements = _assert_hashed_requirements(self, lock_path)
-        locked_names = {
-            match.group(1).lower()
-            for requirement in locked_requirements
-            if (match := re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==", requirement))
-        }
-        self.assertTrue({"setuptools", "wheel"}.issubset(locked_names))
-        self.assertRegex(normalized, r"(?s)awk\b.*setuptools.*wheel.*build-requirements\.lock")
-        self.assertIn("https://pypi.org/simple", normalized)
+        source_lock = _requirements_by_name(locked_requirements)
+        self.assertEqual(set(mini_lock), {"setuptools", "wheel"})
+        for package in ("setuptools", "wheel"):
+            with self.subTest(build_tool=package):
+                self.assertIn(package, source_lock)
+                self.assertEqual(
+                    mini_lock[package],
+                    source_lock[package],
+                    f"emitted {package} requirement and hashes must match requirements.lock",
+                )
 
     def test_netrecon_go_modules_are_versioned_and_sum_locked(self):
         context = CONTAINERS_ROOT / "netrecon"
