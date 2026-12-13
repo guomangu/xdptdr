@@ -18,6 +18,7 @@ SAFE_MODULES = (
     "test_contact_review_journey",
     "test_drawer_focus_runtime",
     "test_identity_search_reliability",
+    "test_keyless_cache_security",
     "test_mobile_overflow_runtime",
     "test_modular_ui",
     "test_phase4_storage_security",
