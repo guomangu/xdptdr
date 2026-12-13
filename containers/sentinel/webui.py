@@ -73,6 +73,21 @@ VPNGATE_OVPN_MAX_PROFILE_BYTES = 256 * 1024
 VPNGATE_OVPN_MAX_LINE_BYTES = 4 * 1024
 VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES = 128 * 1024
 VPNGATE_OVPN_CONFIG_PATH = "/tmp/osint_free_vpn.ovpn"
+VPNGATE_PROFILE_REJECTION_KINDS = frozenset({
+    "none",
+    "base64_invalid",
+    "utf8_invalid",
+    "candidate_invalid",
+    "remote_invalid",
+    "remote_candidate_mismatch",
+    "directive_rejected",
+    "inline_invalid",
+    "size_limit",
+    "required_fields_missing",
+    "configuration_invalid",
+    "internal_error",
+    "cleanup_failed",
+})
 
 
 class VPNGateFeedError(RuntimeError):
@@ -85,14 +100,20 @@ class VPNGateFeedError(RuntimeError):
 class VPNGateProfileError(ValueError):
     """Generic rejection of an untrusted VPN Gate OpenVPN profile."""
 
-    def __init__(self):
+    def __init__(self, kind="configuration_invalid"):
+        self.kind = (
+            kind if isinstance(kind, str) and kind in VPNGATE_PROFILE_REJECTION_KINDS
+            else "internal_error"
+        )
         super().__init__("VPN Gate profile rejected")
 
 
 def _validate_vpngate_inline_block(name, lines):
     """Validate one bounded PEM/static-key block without interpreting it as config."""
-    if not lines or len("\n".join(lines).encode("utf-8")) > VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES:
-        raise VPNGateProfileError()
+    if not lines:
+        raise VPNGateProfileError("inline_invalid")
+    if len("\n".join(lines).encode("utf-8")) > VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES:
+        raise VPNGateProfileError("size_limit")
 
     if name in {"ca", "cert"}:
         allowed_markers = {"CERTIFICATE"}
@@ -109,10 +130,10 @@ def _validate_vpngate_inline_block(name, lines):
     for line in lines:
         if line.startswith("-----BEGIN ") and line.endswith("-----"):
             if open_marker is not None:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("inline_invalid")
             marker = line[len("-----BEGIN "):-5]
             if marker not in allowed_markers:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("inline_invalid")
             open_marker = marker
             payload = []
             output.append(line)
@@ -120,17 +141,17 @@ def _validate_vpngate_inline_block(name, lines):
         if line.startswith("-----END ") and line.endswith("-----"):
             marker = line[len("-----END "):-5]
             if open_marker is None or marker != open_marker:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("inline_invalid")
             if name in {"ca", "cert", "key"}:
                 encoded = "".join(payload)
                 if not encoded:
-                    raise VPNGateProfileError()
+                    raise VPNGateProfileError("inline_invalid")
                 try:
                     base64.b64decode(encoded, validate=True)
                 except Exception:
-                    raise VPNGateProfileError() from None
+                    raise VPNGateProfileError("inline_invalid") from None
             elif not payload or any(not re.fullmatch(r"[0-9A-Fa-f]+", item) for item in payload):
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("inline_invalid")
             else:
                 static_key_char_count = sum(len(item) for item in payload)
             open_marker = None
@@ -144,23 +165,23 @@ def _validate_vpngate_inline_block(name, lines):
             # blocks do not; reject anything else rather than preserve it.
             if name in {"tls-auth", "tls-crypt"} and (not line or line.startswith("#")):
                 continue
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("inline_invalid")
         if name in {"ca", "cert", "key"}:
             if not re.fullmatch(r"[A-Za-z0-9+/=]+", line):
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("inline_invalid")
             payload.append(line)
         else:
             if not re.fullmatch(r"[0-9A-Fa-f]+", line):
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("inline_invalid")
             payload.append(line)
         output.append(line)
 
     if open_marker is not None or not pem_count:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("inline_invalid")
     if name != "ca" and pem_count != 1:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("inline_invalid")
     if name in {"tls-auth", "tls-crypt"} and static_key_char_count != 512:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("inline_invalid")
     return output
 
 
@@ -171,33 +192,42 @@ def _sanitize_vpngate_profile(profile_b64, candidate_ip):
     transport selection, a small set of client/TLS settings, and inline crypto
     material. No input line is copied into the resulting config verbatim.
     """
+    if not isinstance(candidate_ip, str):
+        raise VPNGateProfileError("candidate_invalid")
     try:
         candidate = ipaddress.IPv4Address(candidate_ip)
-        if not candidate.is_global:
-            raise VPNGateProfileError()
-        if not isinstance(profile_b64, str):
-            raise VPNGateProfileError()
-        max_encoded = 4 * ((VPNGATE_OVPN_MAX_PROFILE_BYTES + 2) // 3)
-        if len(profile_b64) > max_encoded:
-            raise VPNGateProfileError()
-        encoded = profile_b64.strip()
-        if not encoded or len(encoded) > max_encoded or not encoded.isascii():
-            raise VPNGateProfileError()
-        raw = base64.b64decode(encoded, validate=True)
-        if not raw or len(raw) > VPNGATE_OVPN_MAX_PROFILE_BYTES:
-            raise VPNGateProfileError()
-        text = raw.decode("utf-8", errors="strict")
-    except VPNGateProfileError:
-        raise
     except Exception:
-        raise VPNGateProfileError() from None
+        raise VPNGateProfileError("candidate_invalid") from None
+    if not candidate.is_global:
+        raise VPNGateProfileError("candidate_invalid")
+
+    if not isinstance(profile_b64, str):
+        raise VPNGateProfileError("base64_invalid")
+    max_encoded = 4 * ((VPNGATE_OVPN_MAX_PROFILE_BYTES + 2) // 3)
+    if len(profile_b64) > max_encoded:
+        raise VPNGateProfileError("size_limit")
+    encoded = profile_b64.strip()
+    if not encoded or len(encoded) > max_encoded or not encoded.isascii():
+        raise VPNGateProfileError("base64_invalid")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except Exception:
+        raise VPNGateProfileError("base64_invalid") from None
+    if not raw:
+        raise VPNGateProfileError("base64_invalid")
+    if len(raw) > VPNGATE_OVPN_MAX_PROFILE_BYTES:
+        raise VPNGateProfileError("size_limit")
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise VPNGateProfileError("utf8_invalid") from None
 
     if "\x00" in text or "\ufeff" in text or "\r" in text.replace("\r\n", ""):
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("utf8_invalid")
     text = text.replace("\r\n", "\n")
     lines = text.split("\n")
     if len(lines) > 4096:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("size_limit")
 
     values = {}
     blocks = {}
@@ -207,18 +237,18 @@ def _sanitize_vpngate_profile(profile_b64, candidate_ip):
         line = lines[index]
         index += 1
         if len(line.encode("utf-8")) > VPNGATE_OVPN_MAX_LINE_BYTES:
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("size_limit")
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", ";")):
             continue
         if any(char in stripped for char in ('"', "'", "\\", "\t")):
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("directive_rejected")
 
         block_open = re.fullmatch(r"<(ca|cert|key|tls-auth|tls-crypt)>", stripped)
         if block_open:
             name = block_open.group(1)
             if name in blocks:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("configuration_invalid")
             block_lines = []
             block_bytes = 0
             close_tag = f"</{name}>"
@@ -226,54 +256,56 @@ def _sanitize_vpngate_profile(profile_b64, candidate_ip):
                 block_line = lines[index]
                 index += 1
                 if len(block_line.encode("utf-8")) > VPNGATE_OVPN_MAX_LINE_BYTES:
-                    raise VPNGateProfileError()
+                    raise VPNGateProfileError("size_limit")
                 if block_line.strip() == close_tag:
                     break
                 if any(ord(char) < 32 and char != "\t" for char in block_line):
-                    raise VPNGateProfileError()
+                    raise VPNGateProfileError("inline_invalid")
                 block_bytes += len(block_line.encode("utf-8")) + 1
                 if block_bytes > VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES:
-                    raise VPNGateProfileError()
+                    raise VPNGateProfileError("size_limit")
                 # Inline material is never parsed as directives. It is later
                 # checked for a single expected PEM/static-key structure.
                 block_lines.append(block_line.strip())
             else:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("inline_invalid")
             blocks[name] = _validate_vpngate_inline_block(name, block_lines)
             continue
 
         if stripped.startswith("<") or stripped.startswith("</"):
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("inline_invalid")
         if any(char in stripped for char in "#;"):
             # Comments are supported only as whole lines above; OpenVPN's
             # escaping/quote rules are deliberately not emulated here.
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("directive_rejected")
 
         parts = stripped.split()
         key = parts[0].lower()
         args = parts[1:]
         if key in values:
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("configuration_invalid")
 
         if key == "remote":
             if len(args) not in {1, 2, 3}:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("remote_invalid")
             try:
                 remote = ipaddress.IPv4Address(args[0])
             except Exception:
-                raise VPNGateProfileError() from None
-            if not remote.is_global or remote != candidate:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("remote_invalid") from None
+            if not remote.is_global:
+                raise VPNGateProfileError("remote_invalid")
+            if remote != candidate:
+                raise VPNGateProfileError("remote_candidate_mismatch")
             port = None
             if len(args) >= 2:
                 if not args[1].isascii() or not args[1].isdigit():
-                    raise VPNGateProfileError()
+                    raise VPNGateProfileError("remote_invalid")
                 try:
                     port = int(args[1], 10)
                 except Exception:
-                    raise VPNGateProfileError() from None
+                    raise VPNGateProfileError("remote_invalid") from None
                 if not 1 <= port <= 65535:
-                    raise VPNGateProfileError()
+                    raise VPNGateProfileError("remote_invalid")
             inline_proto = None
             if len(args) == 3:
                 proto_map = {
@@ -283,21 +315,21 @@ def _sanitize_vpngate_profile(profile_b64, candidate_ip):
                 }
                 inline_proto = proto_map.get(args[2].lower())
                 if inline_proto is None:
-                    raise VPNGateProfileError()
+                    raise VPNGateProfileError("remote_invalid")
             values[key] = (str(remote), port, inline_proto)
         elif key == "port":
             if len(args) != 1 or not args[0].isascii() or not args[0].isdigit():
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("remote_invalid")
             try:
                 port = int(args[0], 10)
             except Exception:
-                raise VPNGateProfileError() from None
+                raise VPNGateProfileError("remote_invalid") from None
             if not 1 <= port <= 65535:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("remote_invalid")
             values[key] = port
         elif key == "proto":
             if len(args) != 1:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("remote_invalid")
             proto_map = {
                 "udp": "udp", "udp4": "udp",
                 "tcp": "tcp", "tcp4": "tcp",
@@ -305,85 +337,87 @@ def _sanitize_vpngate_profile(profile_b64, candidate_ip):
             }
             proto = proto_map.get(args[0].lower())
             if proto is None:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("remote_invalid")
             values[key] = proto
         elif key in {"client", "tls-client", "nobind", "persist-key", "persist-tun"}:
             if args:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = True
         elif key == "dev":
             if args != ["tun"]:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = "tun"
         elif key == "remote-cert-tls":
             if [arg.lower() for arg in args] != ["server"]:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = "server"
         elif key == "resolv-retry":
             if [arg.lower() for arg in args] != ["infinite"]:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = "infinite"
         elif key == "key-direction":
             if len(args) != 1 or args[0] not in {"0", "1"}:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = args[0]
         elif key == "cipher":
             allowed = {"AES-128-CBC", "AES-256-CBC", "AES-128-GCM", "AES-256-GCM"}
             cipher = args[0].upper() if len(args) == 1 else ""
             if cipher not in allowed:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = cipher
         elif key == "auth":
             allowed = {"SHA1", "SHA256", "SHA384", "SHA512"}
             auth = args[0].upper() if len(args) == 1 else ""
             if auth not in allowed:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = auth
         elif key == "verb":
             if len(args) != 1 or args[0] not in {"0", "1", "2", "3", "4"}:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = args[0]
         elif key == "redirect-gateway":
             if len(args) > 1 or (args and args[0].lower() != "def1"):
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             values[key] = "def1"
         elif key == "comp-lzo":
             if args and [arg.lower() for arg in args] not in (["yes"], ["no"], ["adaptive"]):
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             if compression_seen:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("configuration_invalid")
             compression_seen = True
         elif key == "compress":
             if args and [arg.lower() for arg in args] not in (["stub"], ["stub-v2"], ["lzo"], ["lz4"], ["lz4-v2"], ["migrate"]):
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("directive_rejected")
             if compression_seen:
-                raise VPNGateProfileError()
+                raise VPNGateProfileError("configuration_invalid")
             compression_seen = True
         else:
             # Includes script/plugin hooks, config/include paths and every
             # directive whose semantics are not explicitly reconstructed.
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("directive_rejected")
 
         if key in {"client", "tls-client", "nobind", "persist-key", "persist-tun"} and values[key] is not True:
-            raise VPNGateProfileError()
+            raise VPNGateProfileError("configuration_invalid")
 
     if not {"dev", "remote", "remote-cert-tls"}.issubset(values) or "ca" not in blocks:
-        raise VPNGateProfileError()
-    if ("client" in values) == ("tls-client" in values):
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("required_fields_missing")
+    if "client" not in values and "tls-client" not in values:
+        raise VPNGateProfileError("required_fields_missing")
+    if "client" in values and "tls-client" in values:
+        raise VPNGateProfileError("configuration_invalid")
     remote_ip, remote_port, inline_proto = values["remote"]
     if "proto" in values and inline_proto is not None:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("configuration_invalid")
     if "port" in values and remote_port is not None:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("configuration_invalid")
     remote_port = remote_port if remote_port is not None else values.get("port", 1194)
     remote_proto = values.get("proto") or inline_proto or "udp"
     if ("cert" in blocks) != ("key" in blocks):
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("configuration_invalid")
     if "tls-auth" in blocks and "tls-crypt" in blocks:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("configuration_invalid")
     if "key-direction" in values and "tls-auth" not in blocks:
-        raise VPNGateProfileError()
+        raise VPNGateProfileError("configuration_invalid")
 
     config = [
         "client",
@@ -493,6 +527,7 @@ AUTOCONNECT_STATE = {
     "connected": False,
     "active_tunnel": None,
     "error_kind": "none",
+    "profile_rejection_kind": "none",
     "log": [],
 }
 
@@ -501,6 +536,14 @@ def _set_autoconnect_error_kind(kind):
     """Store only a stable, non-sensitive failure category in the public state."""
     AUTOCONNECT_STATE["error_kind"] = (
         kind if isinstance(kind, str) and kind in AUTOCONNECT_ERROR_KINDS
+        else "internal_error"
+    )
+
+
+def _set_profile_rejection_kind(kind):
+    """Store only an allowlisted parser/cleanup category in public status."""
+    AUTOCONNECT_STATE["profile_rejection_kind"] = (
+        kind if isinstance(kind, str) and kind in VPNGATE_PROFILE_REJECTION_KINDS
         else "internal_error"
     )
 
@@ -1644,6 +1687,21 @@ def _finish_vpngate_failure(kind, *, stop_process=False, remove_rule=False, remo
         _set_autoconnect_error_kind("cleanup_failed")
 
 
+def _finish_vpngate_profile_rejection(kind):
+    safe_kind = (
+        kind if isinstance(kind, str) and kind in VPNGATE_PROFILE_REJECTION_KINDS
+        else "internal_error"
+    )
+    _finish_vpngate_failure(
+        "profile_rejected", stop_process=True,
+        remove_rule=True, remove_profile=True,
+    )
+    if AUTOCONNECT_STATE.get("error_kind") == "cleanup_failed":
+        _set_profile_rejection_kind("cleanup_failed")
+    else:
+        _set_profile_rejection_kind(safe_kind)
+
+
 def _connect_vpngate_profile(safe_profile):
     global VPN_PROC
     ovpn_path = VPNGATE_OVPN_CONFIG_PATH
@@ -1757,17 +1815,21 @@ def _connect_vpngate_profile(safe_profile):
 def _try_ovpn_candidate(cand):
     """Validate candidate input and leave no partial profile/process on errors."""
     _set_autoconnect_error_kind("none")
+    _set_profile_rejection_kind("none")
     if not _remove_vpngate_profile_file():
         _set_autoconnect_error_kind("profile_cleanup_failed")
         return False, "Impossible de nettoyer le profil VPN Gate précédent."
     try:
+        if not isinstance(cand, dict) or not {"ovpn_b64", "ip"}.issubset(cand):
+            raise VPNGateProfileError("required_fields_missing")
         safe_profile = _sanitize_vpngate_profile(cand["ovpn_b64"], cand["ip"])
-    except Exception:
+    except VPNGateProfileError as exc:
         # Never echo the profile, decode exception, candidate, or subprocess output.
-        _finish_vpngate_failure(
-            "profile_rejected", stop_process=True,
-            remove_rule=True, remove_profile=True,
-        )
+        _finish_vpngate_profile_rejection(exc.kind)
+        return False, "Profil VPN Gate invalide ou connexion impossible."
+    except Exception:
+        # Unexpected parser failures are observable only as a stable enum.
+        _finish_vpngate_profile_rejection("internal_error")
         return False, "Profil VPN Gate invalide ou connexion impossible."
     try:
         return _connect_vpngate_profile(safe_profile)
@@ -1790,6 +1852,7 @@ def _run_autoconnect_worker(country="", max_attempts=7):
             "connected": False,
             "active_tunnel": None,
             "error_kind": "none",
+            "profile_rejection_kind": "none",
             "log": [],
         })
         try:
