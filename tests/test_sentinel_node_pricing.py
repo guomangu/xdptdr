@@ -138,6 +138,8 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertEqual(result["status"], status)
         self.assertEqual(result["error"], "Curseur invalide ou expiré." if status == "invalid_cursor" else "Impossible de lire la liste des nœuds Sentinel.")
         self.assertEqual(result.get("output"), result["error"])
+        if status == "invalid_cursor":
+            self.assertNotIn("error_kind", result)
         for field in (
             "nodes_checked",
             "verified_free_node_count",
@@ -146,6 +148,27 @@ class SentinelNodePricingTests(unittest.TestCase):
             "next_cursor",
         ):
             self.assertNotIn(field, result)
+
+    def assert_page_error(self, result, *, error_kind, sensitive_values=()):
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "page_error")
+        self.assertEqual(result["error_kind"], error_kind)
+        self.assertEqual(result["error"], "Impossible de lire la liste des nœuds Sentinel.")
+        self.assertEqual(result.get("output"), result["error"])
+        for field in (
+            "nodes_checked",
+            "verified_free_node_count",
+            "unknown_price_count",
+            "truncated",
+            "next_cursor",
+            "nodes",
+            "address",
+            "remote_addrs",
+        ):
+            self.assertNotIn(field, result)
+        encoded_result = json.dumps(result)
+        for value in sensitive_values:
+            self.assertNotIn(value, encoded_result)
 
     @staticmethod
     def http_error(status=503, marker="synthetic HTTP body with node.secret.invalid"):
@@ -551,7 +574,11 @@ class SentinelNodePricingTests(unittest.TestCase):
 
         result = webui.query_nodes(free_only=True)
 
-        self.assert_cursor_error(result, status="page_error")
+        self.assert_page_error(
+            result,
+            error_kind="command_failed",
+            sensitive_values=("paid-first.synthetic.invalid", "node.secret.invalid", "synthetic-secret-marker"),
+        )
         self.assertNotIn("paid-first.synthetic.invalid", result["output"])
         self.assertNotIn("node.secret.invalid", result["output"])
         self.assertNotIn("synthetic-secret-marker", result["output"])
@@ -560,6 +587,80 @@ class SentinelNodePricingTests(unittest.TestCase):
             [self.request_info(call)[0].hostname for call in calls],
             [DOCUMENTED_LCD_HOSTS[0], DOCUMENTED_LCD_HOSTS[0]],
         )
+
+    def test_partial_page_errors_preserve_only_the_whitelisted_error_kind(self):
+        raw_body = "synthetic private raw response body"
+        page_cases = (
+            ("command_failed", self.http_error(503, raw_body)),
+            ("json_missing", FakeResponse(raw_body, content_type="text/plain")),
+            ("json_invalid", FakeResponse("{synthetic invalid json private marker", content_type="application/json")),
+            ("schema_invalid", {"nodes": "synthetic-private-address", "pagination": {"next_key": "synthetic-private-cursor"}}),
+        )
+        partial_nodes = [
+            node(
+                f"partial-error-{index}.synthetic.invalid",
+                [price("0")],
+                [price("0")],
+            )
+            for index in range(10)
+        ]
+        first_page = self.page(partial_nodes, next_key="synthetic-partial-page-key", total=20)
+        sensitive_values = (
+            raw_body,
+            "synthetic invalid json private marker",
+            "synthetic-private-address",
+            "synthetic-private-cursor",
+            "synthetic-partial-page-key",
+            "partial-error-0.synthetic.invalid",
+            "vpn.synthetic.invalid:1194",
+        )
+
+        for error_kind, failed_page in page_cases:
+            with self.subTest(error_kind=error_kind):
+                calls = self.use_responses(first_page, failed_page)
+                calls_before = len(calls)
+
+                result = webui.query_nodes(free_only=True)
+
+                self.assert_page_error(result, error_kind=error_kind, sensitive_values=sensitive_values)
+                self.assertEqual(len(calls) - calls_before, 2)
+                self.assertEqual(
+                    [self.request_info(call)[0].hostname for call in calls[calls_before:]],
+                    [DOCUMENTED_LCD_HOSTS[0], DOCUMENTED_LCD_HOSTS[0]],
+                )
+
+    def test_unexpected_internal_exception_maps_to_redacted_internal_error(self):
+        page_key = "synthetic-internal-exception-cursor"
+        partial_nodes = [
+            node("internal-first-page-address.synthetic.invalid", [price("0")], [price("0")])
+            for _ in range(10)
+        ]
+        first_page = (
+            partial_nodes,
+            page_key,
+            20,
+            None,
+            webui.SENTINEL_LCD_BASE_URLS[0],
+        )
+        with mock.patch.object(
+            webui,
+            "_query_nodes_page",
+            side_effect=(first_page, RuntimeError("synthetic exception details")),
+        ) as query_page:
+            result = webui.query_nodes(free_only=True)
+
+        self.assert_page_error(
+            result,
+            error_kind="internal_error",
+            sensitive_values=(
+                page_key,
+                "synthetic exception details",
+                "internal-first-page-address.synthetic.invalid",
+                "vpn.synthetic.invalid:1194",
+            ),
+        )
+        self.assertEqual(query_page.call_count, 2)
+        self.assertEqual(self.fake_opener.calls, [])
 
     def test_page_zero_fallback_provider_is_pinned_for_next_page(self):
         paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
@@ -590,7 +691,11 @@ class SentinelNodePricingTests(unittest.TestCase):
 
         result = webui.query_nodes(free_only=True)
 
-        self.assert_cursor_error(result, status="page_error")
+        self.assert_page_error(
+            result,
+            error_kind="command_failed",
+            sensitive_values=("paid-00.synthetic.invalid", "synthetic-secret-marker", "synthetic page two failure"),
+        )
         self.assertEqual(
             [self.request_info(call)[0].hostname for call in calls],
             [DOCUMENTED_LCD_HOSTS[0], DOCUMENTED_LCD_HOSTS[1], DOCUMENTED_LCD_HOSTS[1]],
@@ -663,7 +768,11 @@ class SentinelNodePricingTests(unittest.TestCase):
 
         result = webui.query_nodes(free_only=True)
 
-        self.assert_cursor_error(result, status="page_error")
+        self.assert_page_error(
+            result,
+            error_kind="json_invalid",
+            sensitive_values=("invalid-json",),
+        )
         self.assertEqual(len(calls), len(DOCUMENTED_LCD_HOSTS))
         self.assertNotIn("invalid-json", result["output"])
 
