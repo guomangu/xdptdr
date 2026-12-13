@@ -5,6 +5,7 @@ import io
 import json
 from email.message import Message
 from pathlib import Path
+import socket
 import sys
 import unittest
 from urllib.error import HTTPError, URLError
@@ -440,6 +441,94 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertIn("unknown-prices-visible.synthetic.invalid", result["output"])
         self.assertEqual(len(calls), 1)
         self.assert_bounded_request(calls[0])
+
+
+class SentinelLCDKillSwitchTests(unittest.TestCase):
+    def run_killswitch_with_fakes(self, *, fail_lcd_dns=False):
+        hosts = list(dict.fromkeys((*webui.RPC_HOSTS, *webui.SENTINEL_LCD_HOSTS)))
+        ip_by_host = {host: f"192.0.2.{index}" for index, host in enumerate(hosts, start=1)}
+        dns_calls = []
+        commands = []
+
+        def fake_getaddrinfo(host, port, family, *args):
+            dns_calls.append((host, port, family, args))
+            if fail_lcd_dns and host in webui.SENTINEL_LCD_HOSTS:
+                raise OSError("synthetic DNS failure")
+            return [(family, args[0] if args else socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip_by_host[host], port))]
+
+        def fake_run_cmd(args, timeout=15):
+            command = list(args)
+            commands.append(command)
+            if command == ["iptables", "-S", "OUTPUT"]:
+                return {"ok": True, "stdout": "-P OUTPUT DROP", "stderr": ""}
+            return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(webui.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch.object(webui, "run_cmd", side_effect=fake_run_cmd):
+            result = webui.set_killswitch(True)
+        return result, dns_calls, commands, ip_by_host
+
+    def test_killswitch_resolves_lcd_hosts_separately_and_allows_only_ip_443(self):
+        result, dns_calls, commands, ip_by_host = self.run_killswitch_with_fakes()
+
+        self.assertTrue(result["active"])
+        self.assertTrue(set(webui.SENTINEL_LCD_HOSTS).isdisjoint(webui.RPC_HOSTS))
+        self.assertTrue(all(host not in webui.RPC_ADDRS for host in webui.SENTINEL_LCD_HOSTS))
+        lcd_dns_calls = [call for call in dns_calls if call[0] in webui.SENTINEL_LCD_HOSTS]
+        self.assertEqual({call[0] for call in lcd_dns_calls}, set(webui.SENTINEL_LCD_HOSTS))
+        for host, port, family, args in lcd_dns_calls:
+            self.assertEqual((port, family, args), (443, socket.AF_INET, (socket.SOCK_STREAM,)))
+
+        drop = ["iptables", "-P", "OUTPUT", "DROP"]
+        self.assertIn(drop, commands)
+        drop_index = commands.index(drop)
+        rules = [command for command in commands if command[:3] == ["iptables", "-A", "OUTPUT"]]
+        https_rules = [command for command in rules if "--dport" in command and command[command.index("--dport") + 1] == "443"]
+        for host in webui.SENTINEL_LCD_HOSTS:
+            expected = ["iptables", "-A", "OUTPUT", "-d", ip_by_host[host], "-p", "tcp", "--dport", "443", "-j", "ACCEPT"]
+            self.assertIn(expected, commands)
+            self.assertGreater(commands.index(expected), drop_index)
+        self.assertTrue(https_rules)
+        self.assertTrue(all("-d" in command for command in https_rules))
+        self.assertNotIn(["iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", "443", "-j", "ACCEPT"], commands)
+        self.assertNotIn(["iptables", "-P", "OUTPUT", "ACCEPT"], commands)
+
+    def test_lcd_dns_failures_leave_output_policy_drop_without_global_https_allow(self):
+        result, _dns_calls, commands, _ip_by_host = self.run_killswitch_with_fakes(fail_lcd_dns=True)
+
+        self.assertTrue(result["active"])
+        self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
+        self.assertNotIn(["iptables", "-P", "OUTPUT", "ACCEPT"], commands)
+        https_rules = [
+            command for command in commands
+            if command[:3] == ["iptables", "-A", "OUTPUT"]
+            and "--dport" in command and command[command.index("--dport") + 1] == "443"
+        ]
+        self.assertTrue(https_rules)  # Existing RPC allowlist remains destination-scoped.
+        self.assertTrue(all("-d" in command for command in https_rules))
+        lcd_ips = {f"192.0.2.{index}" for index, _host in enumerate(
+            list(dict.fromkeys((*webui.RPC_HOSTS, *webui.SENTINEL_LCD_HOSTS))), start=1
+        ) if _host in webui.SENTINEL_LCD_HOSTS}
+        self.assertTrue(all(command[command.index("-d") + 1] not in lcd_ips for command in https_rules))
+
+    def test_entrypoint_resolves_lcd_hosts_before_drop_and_allows_only_destination_ips(self):
+        script_path = Path(__file__).resolve().parent.parent / "sentinel-entrypoint.sh"
+        source = script_path.read_text(encoding="utf-8")
+        drop_index = source.index("iptables -P OUTPUT DROP")
+        lcd_list_index = source.index("SENTINEL_LCD_HOSTS=")
+        lcd_resolve_index = source.index('LCD_IPS="$(SENTINEL_LCD_HOSTS=')
+        before_drop = source[:drop_index]
+
+        self.assertLess(lcd_list_index, lcd_resolve_index)
+        self.assertLess(lcd_resolve_index, drop_index)
+        self.assertIn("socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)", before_drop)
+        for host in webui.SENTINEL_LCD_HOSTS:
+            self.assertIn(host, before_drop)
+        self.assertIn('iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT', source)
+        for line in source.splitlines():
+            if "iptables -A OUTPUT" in line and "--dport 443" in line:
+                self.assertIn("-d", line)
+        self.assertNotIn("iptables -A OUTPUT -p tcp --dport 443 -j ACCEPT", source)
 
 
 if __name__ == "__main__":
