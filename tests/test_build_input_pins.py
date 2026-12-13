@@ -156,6 +156,74 @@ def _assert_hashed_requirements(test_case, lock_path):
             r"--hash=sha256:[0-9a-f]{64}",
             f"requirement has no SHA-256 lock hash: {requirement}",
         )
+    return requirements
+
+
+def _assert_alpine_package_closure_lock(test_case, containerfile_path):
+    lock_path = containerfile_path.parent / "apk.lock"
+    test_case.assertTrue(lock_path.is_file(), "Alpine package closure lock is required")
+    rows = []
+    header_seen = False
+    for raw_line in lock_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        header_text = line.lstrip("# ").split()
+        if [part.lower() for part in header_text[:4]] in (
+            ["arch", "package", "version", "sha256"],
+            ["apk_arch", "package", "version", "sha256"],
+        ):
+            header_seen = True
+            continue
+        if line.startswith("#"):
+            continue
+        fields = line.split()
+        test_case.assertEqual(len(fields), 4, f"malformed APK lock row: {line}")
+        arch, package, version, digest = fields
+        test_case.assertIn(arch, {"x86_64", "aarch64"})
+        test_case.assertRegex(package, r"^[A-Za-z0-9][A-Za-z0-9+_.-]*$")
+        test_case.assertRegex(version, r"^[A-Za-z0-9][A-Za-z0-9+_.~-]*$")
+        test_case.assertRegex(digest, r"^[0-9a-f]{64}$")
+        rows.append((arch, package, version, digest.lower()))
+
+    test_case.assertTrue(header_seen, "APK lock must declare APK_ARCH package version SHA256 columns")
+    for arch in ("x86_64", "aarch64"):
+        arch_rows = [row for row in rows if row[0] == arch]
+        test_case.assertEqual(len(arch_rows), 22, f"expected 22 locked APKs for {arch}")
+        test_case.assertEqual(
+            len({row[1] for row in arch_rows}),
+            len(arch_rows),
+            f"duplicate APK names in {arch} lock closure",
+        )
+    x86_packages = {row[1] for row in rows if row[0] == "x86_64"}
+    arm_packages = {row[1] for row in rows if row[0] == "aarch64"}
+    test_case.assertEqual(x86_packages, arm_packages, "APK closure must cover the same packages per architecture")
+
+    text = containerfile_path.read_text(encoding="utf-8")
+    normalized = re.sub(r"\\\s*\n", " ", text)
+    test_case.assertRegex(
+        text,
+        r"(?m)^COPY\s+apk\.lock\s+",
+        "APK closure lock must be copied into the container build",
+    )
+    test_case.assertRegex(
+        normalized,
+        r"https://dl-cdn\.alpinelinux\.org/alpine/v3\.24/main/\$\{?(?:apk_)?arch\}?/\$\{?package\}?-\$\{?version\}?\.apk",
+        "APK archive URLs must use the official Alpine v3.24/main repository",
+    )
+    test_case.assertRegex(normalized, r"\b(?:apk_arch|arch)\b")
+    test_case.assertRegex(normalized, r"\bTARGETARCH\b")
+    test_case.assertRegex(normalized, r"\bamd64\b")
+    test_case.assertRegex(normalized, r"\barm64\b")
+    test_case.assertRegex(normalized, r"\bbusybox\s+sha256sum\s+-c\s+-")
+    test_case.assertNotRegex(normalized, r"\b--allow-untrusted\b")
+    apk_adds = [
+        line for line in _logical_lines(text)
+        if re.match(r"^\s*RUN\s+", line) and re.search(r"\bapk\s+add\b", line)
+    ]
+    test_case.assertTrue(apk_adds, "APK closure must be installed")
+    for command in apk_adds:
+        test_case.assertIn("--no-network", command, "apk must not resolve unpinned dependencies online")
 
 
 class ReproducibleBuildInputTests(unittest.TestCase):
@@ -234,6 +302,24 @@ class ReproducibleBuildInputTests(unittest.TestCase):
                         f"external Compose image must use a version tag and sha256 digest: {image}",
                     )
 
+    def test_active_compose_stack_and_base_image_refs_never_use_latest(self):
+        _, compose_images = _compose_service_images()
+        for service, image in compose_images.items():
+            with self.subTest(source="compose", service=service):
+                self.assertNotRegex(image, r":latest(?:@|$)")
+        for name, image in _stack_image_variables().items():
+            if not name.startswith("IMG_"):
+                continue
+            with self.subTest(source="osint-stack.sh", image=name):
+                self.assertNotRegex(image, r":latest(?:@|$)")
+        for path in sorted(CONTAINERS_ROOT.rglob("Containerfile")):
+            text = path.read_text(encoding="utf-8")
+            for line_number, line in enumerate(text.splitlines(), start=1):
+                match = re.match(r"^\s*FROM\s+(?:(?:--platform=\S+)\s+)?(\S+)", line)
+                if match:
+                    with self.subTest(source=str(path.relative_to(REPO_ROOT)), line=line_number):
+                        self.assertNotRegex(match.group(1), r":latest(?:@|$)")
+
     def test_every_containerfile_from_uses_version_and_sha256_digest(self):
         containerfiles = sorted(CONTAINERS_ROOT.rglob("Containerfile"))
         self.assertTrue(containerfiles, "no Containerfiles found")
@@ -264,6 +350,8 @@ class ReproducibleBuildInputTests(unittest.TestCase):
                     continue
                 with self.subTest(path=path.relative_to(REPO_ROOT), manager=manager):
                     packages = [package for command in commands for package in command]
+                    if manager == "apk" and (path.parent / "apk.lock").is_file():
+                        continue
                     self.assertTrue(packages, f"no packages parsed from {manager} install")
                     for package in packages:
                         self.assertRegex(
@@ -296,6 +384,10 @@ class ReproducibleBuildInputTests(unittest.TestCase):
                         f"{manager} must use an explicit dated official snapshot source",
                     )
 
+    def test_sentinel_apk_lock_is_arch_specific_hashed_and_offline(self):
+        containerfile = CONTAINERS_ROOT / "sentinel" / "Containerfile"
+        _assert_alpine_package_closure_lock(self, containerfile)
+
     def test_every_pip_install_consumes_a_hashed_lock(self):
         install_count = 0
         for path in sorted(CONTAINERS_ROOT.rglob("Containerfile")):
@@ -308,7 +400,16 @@ class ReproducibleBuildInputTests(unittest.TestCase):
                     self.assertIn("--require-hashes", line)
                     match = re.search(r"(?:^|\s)(?:-r|--requirement)\s+([^\s]+)", line)
                     self.assertIsNotNone(match, "pip install must refer to a lock file")
-                    lock_path = _lock_file(path.parent, match.group(1))
+                    lock_reference = match.group(1)
+                    if Path(lock_reference).name == "build-requirements.lock":
+                        lock_path = _lock_file(path.parent, "requirements.lock")
+                        self.assertRegex(
+                            container_text,
+                            r"(?s)awk\b.*setuptools.*wheel.*build-requirements\.lock",
+                            "generated build lock must be extracted from the hashed source lock",
+                        )
+                    else:
+                        lock_path = _lock_file(path.parent, lock_reference)
                     self.assertIsNotNone(lock_path, f"lock file missing: {match.group(1)}")
                     self.assertRegex(lock_path.name, r"(?:lock|requirements)(?:\.|$)")
                     _assert_hashed_requirements(self, lock_path)
@@ -318,11 +419,8 @@ class ReproducibleBuildInputTests(unittest.TestCase):
         path = CONTAINERS_ROOT / "spiderfoot" / "Containerfile"
         text = path.read_text(encoding="utf-8")
         normalized = re.sub(r"\\\s*\n", " ", text)
-        commit_match = re.search(
-            r"(?m)^ARG\s+SPIDERFOOT_COMMIT=(?:['\"])?([0-9a-f]{40})(?:['\"])?\s*$",
-            text,
-        )
-        self.assertIsNotNone(commit_match, "SpiderFoot must declare an exact 40-hex commit")
+        commit = "0f815a203afebf05c98b605dba5cf0475a0ee5fd"
+        self.assertNotRegex(text, r"(?m)^ARG\s+SPIDERFOOT_COMMIT\b")
         self.assertRegex(normalized, r"\bgit\s+init\b")
         self.assertRegex(
             normalized,
@@ -331,26 +429,47 @@ class ReproducibleBuildInputTests(unittest.TestCase):
         )
         self.assertRegex(
             normalized,
-            r"\bgit\s+fetch\s+--depth(?:=|\s+)1\s+origin\s+\"?\$\{?SPIDERFOOT_COMMIT\}?\"?",
-            "SpiderFoot must fetch the exact commit argument from origin",
+            rf"\bgit\s+fetch\s+--depth(?:=|\s+)1\s+origin\s+{commit}\b",
+            "SpiderFoot must fetch the fixed commit from origin",
         )
         self.assertRegex(
             normalized,
             r"\bgit\s+checkout\s+--detach\s+FETCH_HEAD\b",
             "SpiderFoot must check out the fetched commit detached",
         )
-        self.assertRegex(text, r"(?m)^COPY\s+requirements\.lock\s+/opt/spiderfoot/requirements\.lock\s*$")
+        self.assertRegex(text, r"(?m)^COPY\s+requirements\.lock\s+/tmp/requirements\.lock\s*$")
         lock_path = path.parent / "requirements.lock"
         self.assertTrue(lock_path.is_file(), "SpiderFoot requirements lock must be in build context")
         pip_commands = [
             line for line in _logical_lines(text)
             if re.match(r"^\s*RUN\s+", line) and re.search(r"\bpip\s+install\b", line)
         ]
-        self.assertTrue(
-            any("--require-hashes" in line and "/opt/spiderfoot/requirements.lock" in line for line in pip_commands),
-            "SpiderFoot pip install must consume the copied hashed lock",
+        build_lock_command = next(
+            (line for line in pip_commands if "/tmp/build-requirements.lock" in line),
+            "",
         )
-        _assert_hashed_requirements(self, lock_path)
+        self.assertTrue(build_lock_command, "build tools must be installed from the generated build lock")
+        for flag in ("--no-deps", "--require-hashes", "--only-binary=:all:", "--no-compile"):
+            self.assertIn(flag, build_lock_command)
+        self.assertTrue(
+            any(
+                "--require-hashes" in line
+                and "--no-build-isolation" in line
+                and "--no-compile" in line
+                and "/tmp/requirements.lock" in line
+                for line in pip_commands
+            ),
+            "SpiderFoot pip install must use no-build-isolation and the copied hashed lock",
+        )
+        locked_requirements = _assert_hashed_requirements(self, lock_path)
+        locked_names = {
+            match.group(1).lower()
+            for requirement in locked_requirements
+            if (match := re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==", requirement))
+        }
+        self.assertTrue({"setuptools", "wheel"}.issubset(locked_names))
+        self.assertRegex(normalized, r"(?s)awk\b.*setuptools.*wheel.*build-requirements\.lock")
+        self.assertIn("https://pypi.org/simple", normalized)
 
     def test_netrecon_go_modules_are_versioned_and_sum_locked(self):
         context = CONTAINERS_ROOT / "netrecon"
