@@ -107,6 +107,13 @@ def get_keys():
 NODE_PAGE_SIZE = 10
 MAX_FREE_NODE_SCAN = 100
 
+NODE_PAGE_ERROR_MESSAGES = {
+    "command_failed": "La commande Sentinel a échoué.",
+    "json_missing": "Sentinel n’a pas émis de JSON exploitable.",
+    "json_invalid": "Sentinel a émis un JSON invalide.",
+    "schema_invalid": "Le JSON de Sentinel ne contient pas la liste de nœuds attendue.",
+}
+
 
 def _read_node_prices(node):
     """Return (free_state, display) without treating absent or malformed prices as free."""
@@ -179,19 +186,32 @@ def _query_nodes_page(limit, offset):
     ]
     res = run_cmd(args, timeout=45)
     if not res.get("ok"):
-        return None
+        return None, "command_failed"
 
     raw = str(res.get("stdout") or "")
     # dvpncli may prefix JSON with a log line (for example, configuration validation).
+    stripped = raw.strip()
+    if stripped.startswith("["):
+        try:
+            json.loads(stripped)
+        except (json.JSONDecodeError, TypeError):
+            return None, "json_invalid"
+        return None, "schema_invalid"
     json_start = raw.find("{")
     if json_start < 0:
-        return None
+        # A valid JSON value with another top-level shape is a schema error;
+        # arbitrary CLI text/logs are not parsed or returned to the caller.
+        try:
+            json.loads(stripped)
+        except (json.JSONDecodeError, TypeError):
+            return None, "json_missing"
+        return None, "schema_invalid"
     try:
         parsed = json.loads(raw[json_start:])
     except (json.JSONDecodeError, TypeError):
-        return None
+        return None, "json_invalid"
     items = parsed.get("items") if isinstance(parsed, dict) else None
-    return items if isinstance(items, list) else None
+    return (items, None) if isinstance(items, list) else (None, "schema_invalid")
 
 
 def _node_table(rows):
@@ -220,12 +240,16 @@ def query_nodes(free_only=True, limit=10):
     last_page_size = 0
     for offset in offsets:
         request_size = min(NODE_PAGE_SIZE, max_nodes - offset)
-        items = _query_nodes_page(request_size, offset)
+        items, error_kind = _query_nodes_page(request_size, offset)
         if items is None:
             return {
                 "ok": False,
                 "status": "page_error",
-                "output": f"Erreur de lecture de la page à l’offset {offset}; aucun nœud affiché.",
+                "error_kind": error_kind,
+                "output": (
+                    f"Erreur de lecture de la page à l’offset {offset}: "
+                    f"{NODE_PAGE_ERROR_MESSAGES[error_kind]} Aucun nœud affiché."
+                ),
                 "nodes_checked": checked,
             }
         last_page_size = len(items)
