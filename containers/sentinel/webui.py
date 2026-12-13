@@ -470,14 +470,39 @@ VPN_PROC = None
 ACTIVE_OVPN_RULE = None  # tuple (ip, proto, port)
 ACTIVE_TUNNEL = None
 AUTOCONNECT_LOCK = threading.Lock()
+AUTOCONNECT_ERROR_KINDS = frozenset({
+    "none",
+    "catalogue_unavailable",
+    "catalogue_empty",
+    "profile_rejected",
+    "profile_cleanup_failed",
+    "profile_write_failed",
+    "firewall_rule_failed",
+    "openvpn_start_failed",
+    "openvpn_exited_early",
+    "tun_state_check_failed",
+    "tun_timeout",
+    "egress_verification_failed",
+    "cleanup_failed",
+    "internal_error",
+})
 AUTOCONNECT_STATE = {
     "running": False,
     "attempt": 0,
     "max_attempts": 7,
     "connected": False,
     "active_tunnel": None,
+    "error_kind": "none",
     "log": [],
 }
+
+
+def _set_autoconnect_error_kind(kind):
+    """Store only a stable, non-sensitive failure category in the public state."""
+    AUTOCONNECT_STATE["error_kind"] = (
+        kind if isinstance(kind, str) and kind in AUTOCONNECT_ERROR_KINDS
+        else "internal_error"
+    )
 
 
 def run_cmd(args, timeout=15):
@@ -1219,17 +1244,39 @@ def connect_node(node_or_session_id):
 
 def _remove_ovpn_rule():
     global ACTIVE_OVPN_RULE
-    if ACTIVE_OVPN_RULE:
-        ip, proto, port = ACTIVE_OVPN_RULE
-        run_cmd(["iptables", "-D", "OUTPUT", "-d", ip, "-p", proto, "--dport", str(port), "-j", "ACCEPT"], timeout=5)
-        ACTIVE_OVPN_RULE = None
+    if not ACTIVE_OVPN_RULE:
+        return True
+    ip, proto, port = ACTIVE_OVPN_RULE
+    try:
+        result = run_cmd(
+            ["iptables", "-D", "OUTPUT", "-d", ip, "-p", proto, "--dport", str(port), "-j", "ACCEPT"],
+            timeout=5,
+        )
+    except Exception:
+        result = None
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        _set_autoconnect_error_kind("cleanup_failed")
+        return False
+    ACTIVE_OVPN_RULE = None
+    return True
 
 
 def _add_ovpn_rule(ip, proto, port):
     global ACTIVE_OVPN_RULE
-    _remove_ovpn_rule()
-    run_cmd(["iptables", "-A", "OUTPUT", "-d", ip, "-p", proto, "--dport", str(port), "-j", "ACCEPT"], timeout=5)
+    if not _remove_ovpn_rule():
+        return False
+    try:
+        result = run_cmd(
+            ["iptables", "-A", "OUTPUT", "-d", ip, "-p", proto, "--dport", str(port), "-j", "ACCEPT"],
+            timeout=5,
+        )
+    except Exception:
+        result = None
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        _set_autoconnect_error_kind("firewall_rule_failed")
+        return False
     ACTIVE_OVPN_RULE = (ip, proto, str(port))
+    return True
 
 
 def _remove_vpngate_profile_file():
@@ -1277,35 +1324,41 @@ def _write_vpngate_profile_file(config_text):
 def _stop_vpngate_openvpn_process():
     global VPN_PROC
     process = VPN_PROC
-    if process is not None:
-        try:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-        except Exception:
+    if process is None:
+        return True
+    try:
+        if process.poll() is None:
+            process.terminate()
             try:
+                process.wait(timeout=4)
+            except subprocess.TimeoutExpired:
                 process.kill()
-            except Exception:
-                pass
+                process.wait(timeout=4)
+        if process.poll() is None:
+            return False
         VPN_PROC = None
+        return True
+    except Exception:
+        # A failed stop remains represented so a later cleanup can retry it.
+        return False
 
 
 def disconnect_vpn():
     global VPN_PROC, ACTIVE_TUNNEL
-    _stop_vpngate_openvpn_process()
+    process_stopped = _stop_vpngate_openvpn_process()
     run_cmd(["pkill", "-TERM", "-f", "dvpncli connect"], timeout=5)
     run_cmd(["pkill", "-TERM", "-f", "openvpn --config /tmp/osint_free_vpn.ovpn"], timeout=5)
-    _remove_ovpn_rule()
+    rule_removed = _remove_ovpn_rule()
     profile_removed = _remove_vpngate_profile_file()
     ACTIVE_TUNNEL = None
     AUTOCONNECT_STATE["connected"] = False
     AUTOCONNECT_STATE["active_tunnel"] = None
+    cleanup_ok = process_stopped and rule_removed and profile_removed
+    if not cleanup_ok:
+        _set_autoconnect_error_kind("cleanup_failed")
     return {
-        "ok": profile_removed,
-        "output": "Tunnel VPN déconnecté; profil temporaire supprimé." if profile_removed else "Nettoyage du profil temporaire impossible.",
+        "ok": cleanup_ok,
+        "output": "Tunnel VPN déconnecté; profil temporaire supprimé." if cleanup_ok else "Nettoyage temporaire impossible.",
     }
 
 
@@ -1556,15 +1609,50 @@ def _autoconnect_log(msg):
         AUTOCONNECT_STATE["log"] = AUTOCONNECT_STATE["log"][-60:]
 
 
+def _cleanup_vpngate_attempt(*, stop_process=False, remove_rule=False, remove_profile=False):
+    """Best-effort cleanup with a boolean result and no sensitive diagnostics."""
+    clean = True
+    if stop_process:
+        try:
+            if not _stop_vpngate_openvpn_process():
+                clean = False
+        except Exception:
+            clean = False
+    if remove_rule:
+        try:
+            if not _remove_ovpn_rule():
+                clean = False
+        except Exception:
+            clean = False
+    if remove_profile:
+        try:
+            if not _remove_vpngate_profile_file():
+                clean = False
+        except Exception:
+            clean = False
+    return clean
+
+
+def _finish_vpngate_failure(kind, *, stop_process=False, remove_rule=False, remove_profile=False):
+    if _cleanup_vpngate_attempt(
+        stop_process=stop_process,
+        remove_rule=remove_rule,
+        remove_profile=remove_profile,
+    ):
+        _set_autoconnect_error_kind(kind)
+    else:
+        _set_autoconnect_error_kind("cleanup_failed")
+
+
 def _connect_vpngate_profile(safe_profile):
     global VPN_PROC
     ovpn_path = VPNGATE_OVPN_CONFIG_PATH
     try:
         if not _write_vpngate_profile_file(safe_profile["config"]):
-            _remove_vpngate_profile_file()
+            _finish_vpngate_failure("profile_write_failed", remove_profile=True)
             return False, "Impossible de préparer le profil VPN Gate."
     except Exception:
-        _remove_vpngate_profile_file()
+        _finish_vpngate_failure("profile_write_failed", remove_profile=True)
         return False, "Impossible de préparer le profil VPN Gate."
 
     remote_ip = safe_profile["remote_ip"]
@@ -1572,7 +1660,19 @@ def _connect_vpngate_profile(safe_profile):
     remote_proto = safe_profile["remote_proto"]
 
     # Autorisation chirurgicale dans le Kill Switch uniquement pour cet endpoint VPN
-    _add_ovpn_rule(remote_ip, remote_proto, remote_port)
+    try:
+        rule_added = _add_ovpn_rule(remote_ip, remote_proto, remote_port)
+    except Exception:
+        rule_added = False
+        _set_autoconnect_error_kind("firewall_rule_failed")
+    if not rule_added:
+        if not _cleanup_vpngate_attempt(remove_profile=True):
+            _set_autoconnect_error_kind("cleanup_failed")
+        elif AUTOCONNECT_STATE.get("error_kind") not in {
+            "firewall_rule_failed", "cleanup_failed"
+        }:
+            _set_autoconnect_error_kind("firewall_rule_failed")
+        return False, "Impossible d'autoriser le tunnel dans le pare-feu."
 
     cmd = [
         "openvpn",
@@ -1589,9 +1689,10 @@ def _connect_vpngate_profile(safe_profile):
     try:
         VPN_PROC = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except Exception:
-        _remove_ovpn_rule()
         VPN_PROC = None
-        _remove_vpngate_profile_file()
+        _finish_vpngate_failure(
+            "openvpn_start_failed", remove_rule=True, remove_profile=True
+        )
         return False, "OpenVPN n'a pas pu démarrer."
 
     # Attendre l'interface tun* (jusqu'à 12s)
@@ -1599,31 +1700,35 @@ def _connect_vpngate_profile(safe_profile):
     try:
         for _ in range(12):
             if VPN_PROC.poll() is not None:
-                _remove_ovpn_rule()
                 VPN_PROC = None
-                _remove_vpngate_profile_file()
+                _finish_vpngate_failure(
+                    "openvpn_exited_early", remove_rule=True, remove_profile=True
+                )
                 return False, "OpenVPN s'est arrêté avant d'établir le tunnel."
             if any(i["name"].startswith("tun") and i["state"] == "UP" for i in get_vpn_interfaces()):
                 tun_ready = True
                 break
             time.sleep(1)
     except Exception:
-        _stop_vpngate_openvpn_process()
-        _remove_ovpn_rule()
-        _remove_vpngate_profile_file()
+        _finish_vpngate_failure(
+            "tun_state_check_failed", stop_process=True,
+            remove_rule=True, remove_profile=True,
+        )
         return False, "Impossible de vérifier l'état du tunnel VPN Gate."
 
     if not tun_ready:
-        _stop_vpngate_openvpn_process()
-        _remove_ovpn_rule()
-        _remove_vpngate_profile_file()
+        _finish_vpngate_failure(
+            "tun_timeout", stop_process=True,
+            remove_rule=True, remove_profile=True,
+        )
         return False, "Délai de connexion OpenVPN dépassé."
 
     # OpenVPN parsed the configuration before opening the tunnel. Keep no
     # reusable profile file once that point has been reached.
     if not _remove_vpngate_profile_file():
-        _stop_vpngate_openvpn_process()
-        _remove_ovpn_rule()
+        _finish_vpngate_failure(
+            "profile_cleanup_failed", stop_process=True, remove_rule=True
+        )
         return False, "Impossible de nettoyer le profil VPN Gate temporaire."
 
     # Vérifier la connectivité réelle et la nouvelle IP publique à travers le tunnel
@@ -1639,32 +1744,38 @@ def _connect_vpngate_profile(safe_profile):
         ):
             raise ValueError()
     except Exception:
-        _stop_vpngate_openvpn_process()
-        _remove_ovpn_rule()
-        _remove_vpngate_profile_file()
+        _finish_vpngate_failure(
+            "egress_verification_failed", stop_process=True,
+            remove_rule=True, remove_profile=True,
+        )
         return False, "Vérification de la connectivité du tunnel impossible."
 
+    _set_autoconnect_error_kind("none")
     return True, ip_info["ip"].strip()
 
 
 def _try_ovpn_candidate(cand):
     """Validate candidate input and leave no partial profile/process on errors."""
+    _set_autoconnect_error_kind("none")
     if not _remove_vpngate_profile_file():
+        _set_autoconnect_error_kind("profile_cleanup_failed")
         return False, "Impossible de nettoyer le profil VPN Gate précédent."
     try:
         safe_profile = _sanitize_vpngate_profile(cand["ovpn_b64"], cand["ip"])
-        return _connect_vpngate_profile(safe_profile)
     except Exception:
         # Never echo the profile, decode exception, candidate, or subprocess output.
-        try:
-            _stop_vpngate_openvpn_process()
-        except Exception:
-            pass
-        try:
-            _remove_ovpn_rule()
-        except Exception:
-            pass
-        _remove_vpngate_profile_file()
+        _finish_vpngate_failure(
+            "profile_rejected", stop_process=True,
+            remove_rule=True, remove_profile=True,
+        )
+        return False, "Profil VPN Gate invalide ou connexion impossible."
+    try:
+        return _connect_vpngate_profile(safe_profile)
+    except Exception:
+        _finish_vpngate_failure(
+            "internal_error", stop_process=True,
+            remove_rule=True, remove_profile=True,
+        )
         return False, "Profil VPN Gate invalide ou connexion impossible."
 
 
@@ -1678,13 +1789,27 @@ def _run_autoconnect_worker(country="", max_attempts=7):
             "max_attempts": max_attempts,
             "connected": False,
             "active_tunnel": None,
+            "error_kind": "none",
             "log": [],
         })
         try:
-            disconnect_vpn()
+            cleanup = disconnect_vpn()
+            if not isinstance(cleanup, dict) or cleanup.get("ok") is not True:
+                _set_autoconnect_error_kind("cleanup_failed")
+                _autoconnect_log("Nettoyage préalable impossible; connexion arrêtée.")
+                return
             _autoconnect_log("Recherche des tunnels gratuits les plus performants (classement débit/latence)...")
-            candidates = fetch_ranked_free_tunnels(country=country, exclude_ips=[prev_ip] if prev_ip else [])
+            try:
+                candidates = _fetch_ranked_free_tunnels(
+                    country=country,
+                    exclude_ips=[prev_ip] if prev_ip else [],
+                )
+            except Exception:
+                _set_autoconnect_error_kind("catalogue_unavailable")
+                _autoconnect_log("Catalogue VPN Gate indisponible; détails masqués.")
+                return
             if not candidates:
+                _set_autoconnect_error_kind("catalogue_empty")
                 _autoconnect_log("Aucun tunnel gratuit disponible pour ce filtre.")
                 return
 
@@ -1710,13 +1835,17 @@ def _run_autoconnect_worker(country="", max_attempts=7):
                     }
                     AUTOCONNECT_STATE["connected"] = True
                     AUTOCONNECT_STATE["active_tunnel"] = ACTIVE_TUNNEL
+                    _set_autoconnect_error_kind("none")
                     _autoconnect_log(f"Tunnel VPN Gate #{idx} connecté; egress vérifié.")
                     return
                 else:
+                    if AUTOCONNECT_STATE.get("error_kind") == "none":
+                        _set_autoconnect_error_kind("internal_error")
                     _autoconnect_log(f"Échec générique de l’essai {idx}/{len(top_n)}.")
 
             _autoconnect_log(f"❌ Les {len(top_n)} tentatives ont échoué. Kill Switch toujours actif (aucune fuite IP).")
         except Exception:
+            _set_autoconnect_error_kind("internal_error")
             _autoconnect_log("❌ Échec générique de l’auto-connexion VPN Gate.")
         finally:
             AUTOCONNECT_STATE["running"] = False
@@ -1905,6 +2034,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="card">
       <h2>État du Tunnel VPN</h2>
       <div id="vpn-status">Chargement...</div>
+      <p id="autoconnect-error" role="status" aria-live="polite" hidden></p>
       <div class="row">
         <button class="sec" onclick="refreshStatus()">Actualiser</button>
         <button class="danger" onclick="disconnectVpn()">Déconnecter</button>
@@ -1954,6 +2084,32 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
+const AUTOCONNECT_ERROR_MESSAGES = Object.freeze({
+  none: '',
+  catalogue_unavailable: 'Le catalogue VPN Gate est temporairement indisponible.',
+  catalogue_empty: 'Aucun tunnel gratuit n’est disponible pour ce filtre.',
+  profile_rejected: 'Le profil VPN proposé a été rejeté.',
+  profile_cleanup_failed: 'Impossible de nettoyer le profil VPN temporaire.',
+  profile_write_failed: 'Impossible de préparer le profil VPN temporaire.',
+  firewall_rule_failed: 'Le pare-feu n’a pas autorisé le tunnel.',
+  openvpn_start_failed: 'OpenVPN n’a pas pu démarrer.',
+  openvpn_exited_early: 'OpenVPN s’est arrêté avant l’établissement du tunnel.',
+  tun_state_check_failed: 'Impossible de vérifier l’interface du tunnel.',
+  tun_timeout: 'Le tunnel ne s’est pas établi dans le délai prévu.',
+  egress_verification_failed: 'La connectivité via le tunnel n’a pas pu être vérifiée.',
+  cleanup_failed: 'Le nettoyage sécurisé du tunnel a échoué.',
+  internal_error: 'La connexion a échoué; les détails sont masqués.'
+});
+
+function renderAutoconnectError(kind) {
+  const status = document.getElementById('autoconnect-error');
+  const message = Object.prototype.hasOwnProperty.call(AUTOCONNECT_ERROR_MESSAGES, kind)
+    ? AUTOCONNECT_ERROR_MESSAGES[kind]
+    : AUTOCONNECT_ERROR_MESSAGES.internal_error;
+  status.textContent = message;
+  status.hidden = !message;
+}
+
 async function api(path, opts) {
   const r = await fetch(path, opts);
   return await r.json();
@@ -1961,6 +2117,7 @@ async function api(path, opts) {
 
 async function refreshStatus() {
   const data = await api('/api/status');
+  renderAutoconnectError(data.autoconnect && data.autoconnect.error_kind);
   const ifaces = data.interfaces || [];
   document.getElementById('vpn-status').innerHTML = ifaces.length
     ? ifaces.map(i => `<span class="badge b-ok">${i.name} (${i.state})</span>`).join(' ')
