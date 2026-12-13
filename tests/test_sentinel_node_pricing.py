@@ -268,7 +268,7 @@ class SentinelNodePricingTests(unittest.TestCase):
         ) for _ in range(10)], next_key="synthetic-cursor-1", total=100)
         calls = self.use_responses(
             first_page,
-            *(self.http_error(503, raw_error) for _ in DOCUMENTED_LCD_HOSTS),
+            self.http_error(503, raw_error),
         )
 
         result = webui.query_nodes(free_only=True)
@@ -279,7 +279,50 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertNotIn("paid-first.synthetic.invalid", result["output"])
         self.assertNotIn("node.secret.invalid", result["output"])
         self.assertNotIn("synthetic-secret-marker", result["output"])
-        self.assertEqual(len(calls), 1 + len(DOCUMENTED_LCD_HOSTS))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            [self.request_info(call)[0].hostname for call in calls],
+            [DOCUMENTED_LCD_HOSTS[0], DOCUMENTED_LCD_HOSTS[0]],
+        )
+
+    def test_page_zero_fallback_provider_is_pinned_for_next_page(self):
+        paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
+        cursor = "synthetic-cursor-pinned"
+        calls = self.use_responses(
+            self.http_error(403, "synthetic-secret-marker"),
+            self.page(paid, next_key=cursor, total=11),
+            self.page([node("later-free.synthetic.invalid", [price("0")], [])], total=11),
+        )
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertEqual(result["status"], "free_found")
+        self.assertIn("later-free.synthetic.invalid", result["output"])
+        hosts = [self.request_info(call)[0].hostname for call in calls]
+        self.assertEqual(hosts, [DOCUMENTED_LCD_HOSTS[0], DOCUMENTED_LCD_HOSTS[1], DOCUMENTED_LCD_HOSTS[1]])
+        _, second_page_query = self.assert_bounded_request(calls[2])
+        self.assertEqual(second_page_query.get("pagination.key"), [cursor])
+        self.assertNotIn("synthetic-secret-marker", result["output"])
+
+    def test_pinned_provider_failure_fails_closed_without_trying_a_third_host(self):
+        paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
+        calls = self.use_responses(
+            self.http_error(403, "synthetic-secret-marker"),
+            self.page(paid, next_key="synthetic-cursor-pinned", total=20),
+            self.http_error(503, "synthetic page two failure"),
+        )
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "page_error")
+        self.assertEqual(result["error_kind"], "command_failed")
+        self.assertEqual(
+            [self.request_info(call)[0].hostname for call in calls],
+            [DOCUMENTED_LCD_HOSTS[0], DOCUMENTED_LCD_HOSTS[1], DOCUMENTED_LCD_HOSTS[1]],
+        )
+        self.assertNotIn("paid-00.synthetic.invalid", result["output"])
+        self.assertNotIn("synthetic page two failure", result["output"])
 
     def test_http_failure_fails_over_to_next_documented_provider(self):
         calls = self.use_responses(
@@ -308,6 +351,26 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual([self.request_info(call)[0].hostname for call in calls], list(DOCUMENTED_LCD_HOSTS[:2]))
         self.assertNotIn("synthetic-secret-marker", result["output"])
+
+    def test_page_with_more_nodes_than_requested_is_rejected_then_fails_over(self):
+        excessive = [node(f"over-limit-{index:02d}.synthetic.invalid", [price("0")], []) for index in range(11)]
+        calls = self.use_responses(
+            self.page(excessive, next_key="synthetic-over-limit-cursor", total=11),
+            self.page([node("valid-fallback.synthetic.invalid", [price("0")], [])]),
+        )
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertEqual(result["status"], "free_found")
+        self.assertEqual(result["nodes_checked"], 1)
+        self.assertIn("valid-fallback.synthetic.invalid", result["output"])
+        for index in range(11):
+            self.assertNotIn(f"over-limit-{index:02d}.synthetic.invalid", result["output"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            [self.request_info(call)[0].hostname for call in calls],
+            list(DOCUMENTED_LCD_HOSTS[:2]),
+        )
 
     def test_only_documented_hosts_are_used_when_all_providers_fail(self):
         calls = self.use_responses(*(self.http_error(503) for _ in DOCUMENTED_LCD_HOSTS))
