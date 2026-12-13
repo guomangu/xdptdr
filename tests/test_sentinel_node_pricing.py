@@ -175,28 +175,67 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertLessEqual(max(self.offsets(calls)), 90)
 
     def test_page_error_fails_closed_without_any_node_rows(self):
+        raw_error = "synthetic failure for node.synthetic.invalid with token synthetic-secret-marker"
         calls = self.use_pages({
             0: self.page([node("paid-first.synthetic.invalid", [price("1")], []) for _ in range(10)]),
-            10: self.error(),
+            10: self.error(raw_error),
         })
 
         result = webui.query_nodes(free_only=True)
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "page_error")
+        self.assertEqual(result["error_kind"], "command_failed")
         self.assertNotIn("paid-first.synthetic.invalid", result["output"])
+        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertNotIn("synthetic-secret-marker", result["output"])
         self.assertEqual(self.offsets(calls), [0, 10])
 
-    def test_malformed_page_json_fails_closed_without_node_rows(self):
-        calls = self.use_pages({
-            0: {"ok": True, "code": 0, "stdout": "not-json", "stderr": ""},
+    def test_non_json_stdout_is_reported_without_echoing_raw_output(self):
+        raw_output = "synthetic CLI log: node.synthetic.invalid token=synthetic-secret-marker"
+        self.use_pages({
+            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
         })
 
         result = webui.query_nodes(free_only=True)
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "page_error")
+        self.assertEqual(result["error_kind"], "json_missing")
+        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertNotIn("synthetic-secret-marker", result["output"])
+
+    def test_malformed_page_json_fails_closed_without_node_rows(self):
+        raw_output = '{"items": ["node.synthetic.invalid", "synthetic-secret-marker"'
+        calls = self.use_pages({
+            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
+        })
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "page_error")
+        self.assertEqual(result["error_kind"], "json_invalid")
+        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertNotIn("synthetic-secret-marker", result["output"])
         self.assertEqual(self.offsets(calls), [0])
+
+    def test_unexpected_json_schema_fails_closed_without_echoing_raw_output(self):
+        raw_output = json.dumps({
+            "nodes": [{"address": "node.synthetic.invalid"}],
+            "token": "synthetic-secret-marker",
+        })
+        self.use_pages({
+            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
+        })
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "page_error")
+        self.assertEqual(result["error_kind"], "schema_invalid")
+        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertNotIn("synthetic-secret-marker", result["output"])
 
     def test_scan_is_bounded_to_one_hundred_nodes(self):
         pages = {
