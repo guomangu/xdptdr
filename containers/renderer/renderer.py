@@ -9,8 +9,10 @@ import base64
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,96 @@ RENDERER_DATA_DIR = os.environ.get("RENDERER_DATA_DIR", "/data")
 TOR_SOCKS_HOST = os.environ.get("TOR_SOCKS_HOST", "127.0.0.1")
 TOR_SOCKS_PORT = int(os.environ.get("TOR_SOCKS_PORT", "9050"))
 _RENDER_SEMAPHORE = threading.Semaphore(2)
+_MAX_SNAPSHOT_FILE_BYTES = 32 * 1024 * 1024
+
+
+def _read_existing_snapshot(snapshot_fd, filename, expected_blob):
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    fd = os.open(filename, flags, dir_fd=snapshot_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _MAX_SNAPSHOT_FILE_BYTES:
+            raise ValueError("Destination snapshot existante non sûre.")
+        blob = bytearray()
+        while len(blob) <= _MAX_SNAPSHOT_FILE_BYTES:
+            chunk = os.read(fd, min(65536, _MAX_SNAPSHOT_FILE_BYTES + 1 - len(blob)))
+            if not chunk:
+                break
+            blob.extend(chunk)
+        if len(blob) > _MAX_SNAPSHOT_FILE_BYTES or bytes(blob) != expected_blob:
+            raise ValueError("Destination snapshot existante incohérente.")
+        os.fchmod(fd, 0o600)
+        return bytes(blob)
+    finally:
+        os.close(fd)
+
+
+def _store_snapshot_blob(data_dir, sha256, compressed):
+    """Store a content-addressed gzip under snapshots without following links."""
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise OSError("Cette plateforme ne garantit pas l'ouverture sans suivi de lien.")
+    if len(compressed) > _MAX_SNAPSHOT_FILE_BYTES:
+        raise ValueError("Snapshot trop volumineux.")
+    data_root = Path(os.path.abspath(os.fspath(data_dir)))
+    if data_root.is_symlink() or data_root.resolve(strict=False) != data_root:
+        raise ValueError("Racine de données snapshot non sûre.")
+    data_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if data_root.is_symlink() or data_root.resolve(strict=True) != data_root:
+        raise ValueError("Racine de données snapshot non sûre.")
+
+    directory_flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
+    data_fd = os.open(data_root, directory_flags)
+    try:
+        try:
+            os.mkdir("snapshots", mode=0o700, dir_fd=data_fd)
+        except FileExistsError:
+            pass
+        snapshot_fd = os.open("snapshots", directory_flags, dir_fd=data_fd)
+        try:
+            os.fchmod(snapshot_fd, 0o700)
+            filename = singlefile.snapshot_filename(sha256)
+            try:
+                existing = _read_existing_snapshot(snapshot_fd, filename, compressed)
+                return data_root / "snapshots" / filename, existing
+            except FileNotFoundError:
+                pass
+
+            temp_name = f".{filename}.{secrets.token_hex(8)}.tmp"
+            temp_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+            temp_fd = os.open(temp_name, temp_flags, 0o600, dir_fd=snapshot_fd)
+            link_created = False
+            try:
+                os.fchmod(temp_fd, 0o600)
+                stream = os.fdopen(temp_fd, "wb")
+                temp_fd = -1
+                with stream:
+                    stream.write(compressed)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                try:
+                    os.link(
+                        temp_name, filename,
+                        src_dir_fd=snapshot_fd, dst_dir_fd=snapshot_fd,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError:
+                    existing = _read_existing_snapshot(snapshot_fd, filename, compressed)
+                    return data_root / "snapshots" / filename, existing
+                link_created = True
+            finally:
+                if temp_fd >= 0:
+                    os.close(temp_fd)
+                try:
+                    os.unlink(temp_name, dir_fd=snapshot_fd)
+                except FileNotFoundError:
+                    pass
+                if link_created:
+                    os.fsync(snapshot_fd)
+            return data_root / "snapshots" / filename, compressed
+        finally:
+            os.close(snapshot_fd)
+    finally:
+        os.close(data_fd)
 
 
 def render_page(url, take_screenshot=True):
@@ -177,12 +269,11 @@ def snapshot_page(url, use_tor=False, data_dir=None):
     raw = single_html.encode("utf-8", errors="replace")
     sha = singlefile.sha256_hex(raw)
     gz = singlefile.gzip_bytes(raw)
-    file_sha = singlefile.sha256_hex(gz)
-
-    out_dir = Path(data_dir or RENDERER_DATA_DIR) / "snapshots"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / singlefile.snapshot_filename(sha)
-    out_path.write_bytes(gz)
+    try:
+        out_path, stored_gz = _store_snapshot_blob(data_dir or RENDERER_DATA_DIR, sha, gz)
+    except (OSError, ValueError):
+        return {"ok": False, "error": "Écriture sûre du snapshot refusée."}
+    file_sha = singlefile.sha256_hex(stored_gz)
 
     tm = re.search(r"<title[^>]*>(.*?)</title>", single_html, flags=re.IGNORECASE | re.DOTALL)
     title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", tm.group(1))).strip()[:200] if tm else ""
@@ -196,7 +287,7 @@ def snapshot_page(url, use_tor=False, data_dir=None):
         "sha256": sha,
         "file_sha256": file_sha,
         "path": str(out_path),
-        "size_bytes": len(gz),
+        "size_bytes": len(stored_gz),
         "raw_bytes": len(raw),
     }
 

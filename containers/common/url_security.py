@@ -340,10 +340,16 @@ class _FilteredProxyHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(target.url)
         request_target = urllib.parse.urlunsplit(("", "", path.path or "/", path.query, ""))
         headers = []
+        connection_named_headers = {
+            token.strip().lower()
+            for value in (self.headers.get_all("Connection", []) or [])
+            for token in value.split(",")
+            if token.strip()
+        }
         seen_host = False
         for key, value in self.headers.items():
             low = key.lower()
-            if low in (
+            if low in connection_named_headers or low in (
                 "proxy-connection", "proxy-authorization", "proxy-authenticate",
                 "connection", "keep-alive", "transfer-encoding", "host",
                 "content-length", "te", "trailer", "upgrade", "expect",
