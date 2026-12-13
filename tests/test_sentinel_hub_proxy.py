@@ -54,6 +54,7 @@ class SentinelHubCursorProxyTests(unittest.TestCase):
             "status": "free_found",
             "verified_free_node_count": 1,
             "nodes_checked": 100,
+            "unknown_price_count": 0,
             "truncated": True,
             "next_cursor": "next-opaque-token",
             "output": "Synthetic catalogue summary",
@@ -97,8 +98,96 @@ class SentinelHubCursorProxyTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertFalse(response["ok"])
                 self.assertEqual(response["status"], "invalid_cursor")
+                self.assertNotIn("error_kind", response)
                 self.assertEqual(response["output"], response["error"])
                 self.assertNotIn(cursor, str(response))
+
+    def test_hub_relay_preserves_whitelisted_page_error_kind_and_sanitizes_payload(self):
+        cursor = "B" * 43
+        private_values = (
+            "synthetic upstream exception",
+            "synthetic raw body",
+            "synthetic-private-address.invalid",
+            "synthetic-private-remote.invalid:1194",
+            "synthetic-upstream-cursor",
+        )
+        for error_kind in (
+            "command_failed",
+            "json_missing",
+            "json_invalid",
+            "schema_invalid",
+            "internal_error",
+        ):
+            with self.subTest(error_kind=error_kind):
+                upstream = {
+                    "ok": False,
+                    "status": "page_error",
+                    "error_kind": error_kind,
+                    "error": private_values[0],
+                    "output": private_values[1],
+                    "next_cursor": private_values[4],
+                    "nodes_checked": 10,
+                    "verified_free_node_count": 7,
+                    "unknown_price_count": 2,
+                    "address": private_values[2],
+                    "remote_addrs": [private_values[3]],
+                }
+                relay_app = FakeRelayApp(upstream)
+                handler = FakeHandler()
+                route = urlsplit("/api/sentinel/nodes?" + urlencode({"free": "1", "cursor": cursor}))
+                handled = system_routes.handle_get(handler, route, parse_qs(route.query), A=relay_app)
+
+                self.assertTrue(handled)
+                self.assertEqual(len(relay_app.calls), 1)
+                response = handler.responses[0][1]
+                self.assertEqual(response["ok"], False)
+                self.assertEqual(response["status"], "page_error")
+                self.assertEqual(response["error_kind"], error_kind)
+                self.assertEqual(response["error"], "Impossible de lire la liste des nœuds Sentinel.")
+                self.assertEqual(response["output"], response["error"])
+                self.assertEqual(set(response), {"ok", "status", "error_kind", "error", "output"})
+                for private_value in (*private_values, cursor):
+                    self.assertNotIn(private_value, str(response))
+
+    def test_hub_relay_omits_unknown_error_kind_and_untrusted_fields(self):
+        cursor = "C" * 43
+        private_values = (
+            "synthetic-unknown-kind",
+            "synthetic upstream secret error",
+            "synthetic untrusted output address.invalid",
+            "synthetic upstream cursor",
+            "synthetic remote endpoint.invalid:1194",
+        )
+        upstream = {
+            "ok": False,
+            "status": "page_error",
+            "error_kind": private_values[0],
+            "error": private_values[1],
+            "output": private_values[2],
+            "next_cursor": private_values[3],
+            "nodes_checked": 99,
+            "verified_free_node_count": 12,
+            "unknown_price_count": 3,
+            "address": "synthetic untrusted output address.invalid",
+            "remote_addrs": [private_values[4]],
+        }
+        relay_app = FakeRelayApp(upstream)
+        handler = FakeHandler()
+        route = urlsplit("/api/sentinel/nodes?" + urlencode({"free": "1", "cursor": cursor}))
+
+        handled = system_routes.handle_get(handler, route, parse_qs(route.query), A=relay_app)
+
+        self.assertTrue(handled)
+        self.assertEqual(len(relay_app.calls), 1)
+        response = handler.responses[0][1]
+        self.assertEqual(response, {
+            "ok": False,
+            "status": "page_error",
+            "error": "Impossible de lire la liste des nœuds Sentinel.",
+            "output": "Impossible de lire la liste des nœuds Sentinel.",
+        })
+        for private_value in (*private_values, cursor):
+            self.assertNotIn(private_value, str(response))
 
     def test_hub_and_sentinel_http_logs_redact_cursor_value_but_keep_parameter(self):
         cursor = "synthetic-secret-cursor-token"
