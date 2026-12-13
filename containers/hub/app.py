@@ -669,7 +669,7 @@ def searxng_search(
             return cached
 
     params = {"q": query, "format": "json"}
-    if categories:
+    if categories and not engines:
         params["categories"] = categories
     if engines:
         params["engines"] = engines
