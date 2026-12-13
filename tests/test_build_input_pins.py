@@ -31,6 +31,11 @@ SPIDERFOOT_ORIGIN_PATTERN = (
     r"\bgit\s+(?:-C\s+\S+\s+)?remote\s+add\s+origin\s+"
     r"https://github\.com/smicallef/spiderfoot\.git\b"
 )
+SPIDERFOOT_FETCH_PATTERN = (
+    r"\bgit\s+(?:-C\s+\S+\s+)?fetch\s+--depth(?:=|\s+)1\s+origin\s+"
+    r"0f815a203afebf05c98b605dba5cf0475a0ee5fd\b"
+)
+SPIDERFOOT_CHECKOUT_PATTERN = r"\bgit\s+(?:-C\s+\S+\s+)?checkout\s+--detach\s+FETCH_HEAD\b"
 
 
 def _service_blocks(text):
@@ -314,6 +319,17 @@ class ReproducibleBuildInputTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertRegex(command, SPIDERFOOT_ORIGIN_PATTERN)
 
+    def test_spiderfoot_fetch_and_checkout_patterns_accept_git_c_prefix(self):
+        commit = "0f815a203afebf05c98b605dba5cf0475a0ee5fd"
+        self.assertRegex(
+            f"git -C /opt/spiderfoot fetch --depth 1 origin {commit}",
+            SPIDERFOOT_FETCH_PATTERN,
+        )
+        self.assertRegex(
+            "git -C /opt/spiderfoot checkout --detach FETCH_HEAD",
+            SPIDERFOOT_CHECKOUT_PATTERN,
+        )
+
     def test_synthetic_ci_actions_and_language_runtimes_are_pinned(self):
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
         self.assertRegex(workflow, r"(?m)^\s*runs-on:\s*ubuntu-24\.04\s*$")
@@ -525,7 +541,6 @@ class ReproducibleBuildInputTests(unittest.TestCase):
         path = CONTAINERS_ROOT / "spiderfoot" / "Containerfile"
         text = path.read_text(encoding="utf-8")
         normalized = re.sub(r"\\\s*\n", " ", text)
-        commit = "0f815a203afebf05c98b605dba5cf0475a0ee5fd"
         self.assertNotRegex(text, r"(?m)^ARG\s+SPIDERFOOT_COMMIT\b")
         self.assertRegex(normalized, r"\bgit\s+init\b")
         self.assertRegex(
@@ -535,12 +550,12 @@ class ReproducibleBuildInputTests(unittest.TestCase):
         )
         self.assertRegex(
             normalized,
-            rf"\bgit\s+fetch\s+--depth(?:=|\s+)1\s+origin\s+{commit}\b",
+            SPIDERFOOT_FETCH_PATTERN,
             "SpiderFoot must fetch the fixed commit from origin",
         )
         self.assertRegex(
             normalized,
-            r"\bgit\s+checkout\s+--detach\s+FETCH_HEAD\b",
+            SPIDERFOOT_CHECKOUT_PATTERN,
             "SpiderFoot must check out the fetched commit detached",
         )
         self.assertRegex(text, r"(?m)^COPY\s+requirements\.lock\s+/tmp/requirements\.lock\s*$")
