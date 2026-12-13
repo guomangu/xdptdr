@@ -215,6 +215,7 @@ class SentinelNodePricingTests(unittest.TestCase):
         result = webui.query_nodes(free_only=True)
 
         self.assertEqual(result["status"], "free_found")
+        self.assertEqual(result["verified_free_node_count"], 1)
         self.assertIn("fully-zero.synthetic.invalid", result["output"])
         self.assertNotIn("paid-hourly-plus-free-gb.synthetic.invalid", result["output"])
         self.assertNotIn("paid-gb-plus-free-hour.synthetic.invalid", result["output"])
@@ -244,6 +245,22 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertIn("all-zero-multiple-prices.synthetic.invalid", result["output"])
         self.assertNotIn("paid-second-gigabyte-price.synthetic.invalid", result["output"])
         self.assertNotIn("paid-second-hourly-price.synthetic.invalid", result["output"])
+
+    def test_extreme_finite_price_is_unknown_not_free(self):
+        address = "extreme-price.synthetic.invalid"
+        self.use_responses(self.page([
+            node(address, [price("1e999999999999")], [price("0")]),
+        ]))
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "no_verified_free_nodes")
+        self.assertEqual(result["nodes_checked"], 1)
+        self.assertEqual(result["verified_free_node_count"], 0)
+        self.assertEqual(result["unknown_price_count"], 1)
+        self.assertNotIn(address, result["output"])
+        self.assertNotIn("1e999999999999", result["output"])
 
     def test_uses_rest_nodes_directly_and_continues_with_next_key(self):
         paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
