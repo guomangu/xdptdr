@@ -41,7 +41,7 @@ SYNTHETIC_DOB_QUERY_FORMS = (
     "23 avril 1991",
 )
 SEARXNG_ENGINE_ALLOWLIST = ("google cse", "duckduckgo", "braveapi", "mojeek", "startpage")
-SYNTHETIC_ENGINE_SELECTION = ["google cse", "braveapi", "startpage"]
+SYNTHETIC_ENGINE_SELECTION = ["mojeek", "startpage"]
 
 
 class _RouteCaptureHandler:
@@ -441,7 +441,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
             stack.enter_context(mock.patch.object(self.app, "searxng_search", searx))
 
             self.app.run_unified_searxng(
-                SYNTHETIC_TARGET, searxng_engines=["google cse"]
+                SYNTHETIC_TARGET, searxng_engines=["mojeek"]
             )
             unified_engines = searx.call_args.kwargs["engines"]
             searx.reset_mock()
@@ -451,34 +451,530 @@ class TestSyntheticResearchScope(unittest.TestCase):
                 ["synthetic-new-token"],
                 SYNTHETIC_TARGET,
                 preset="general",
-                searxng_engines=["google cse"],
+                searxng_engines=["mojeek"],
             )
             delta_engines = searx.call_args.kwargs["engines"]
 
-        self.assertEqual(unified_engines, "google cse")
-        self.assertEqual(delta_engines, "google cse")
+        self.assertEqual(unified_engines, "mojeek")
+        self.assertEqual(delta_engines, "mojeek")
 
-    def test_google_cse_engine_is_url_encoded_verbatim_without_network(self):
-        with mock.patch.object(self.app, "http_json", return_value={
+    def test_mojeek_engine_is_preflighted_and_url_encoded_without_network(self):
+        config = {
+            "ok": True,
+            "status": 200,
+            "json": {"engines": [
+                {"name": "mojeek", "enabled": True},
+                {"name": "startpage", "enabled": True},
+            ]},
+        }
+        search = {
             "ok": True,
             "status": 200,
             "json": {"results": [], "unresponsive_engines": []},
-        }) as request, mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation") as rotate:
+        }
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            if urlsplit(url).path.endswith("/config"):
+                return config
+            if urlsplit(url).path.endswith("/search"):
+                return search
+            self.fail(f"unexpected synthetic HTTP URL: {url}")
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation") as rotate:
             result = self.app.searxng_search(
                 SYNTHETIC_QUERY,
-                engines="google cse",
+                engines="mojeek",
                 force_refresh=True,
                 _allow_rotate=False,
                 allow_vpn_rotate=False,
             )
 
         self.assertTrue(result["ok"])
-        request_url = request.call_args.args[0]
+        self.assertEqual([urlsplit(url).path.rsplit("/", 1)[-1] for url in requests], ["config", "search"])
+        request_url = requests[-1]
         params = parse_qs(urlsplit(request_url).query)
-        self.assertEqual(params["engines"], ["google cse"])
+        self.assertEqual(params["engines"], ["mojeek"])
         self.assertNotIn("categories", params)
-        self.assertIn("engines=google+cse", request_url)
+        self.assertIn("engines=mojeek", request_url)
         rotate.assert_not_called()
+
+    def test_inactive_selection_fails_before_cache_and_search(self):
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            self.assertTrue(urlsplit(url).path.endswith("/config"), url)
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"engines": [
+                    {"name": "mojeek", "enabled": False},
+                    {"name": "startpage", "enabled": False},
+                ]},
+            }
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.vault, "get_cached_call") as cached, \
+             mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation") as rotate:
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                engines="mojeek,startpage",
+                force_refresh=False,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result.get("results"), [])
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(urlsplit(requests[0]).path.endswith("/config"))
+        cached.assert_not_called()
+        rotate.assert_not_called()
+
+    def test_config_preflight_uses_local_forwarded_headers(self):
+        reset = getattr(self.app, "reset_searxng_engine_config_cache", None)
+        if callable(reset):
+            reset()
+        config = {
+            "ok": True,
+            "status": 200,
+            "json": {"engines": [{"name": "mojeek", "enabled": True}]},
+        }
+        with mock.patch.object(self.app, "http_json", return_value=config) as request:
+            self.assertIsNone(self.app.searxng_engine_selection_error(["mojeek"], force_refresh=True))
+
+        self.assertEqual(request.call_args.args[0], self.app.SEARXNG_URL.rstrip("/") + "/config")
+        self.assertEqual(request.call_args.kwargs.get("headers"), {
+            "X-Forwarded-For": "127.0.0.1",
+            "X-Real-IP": "127.0.0.1",
+        })
+
+    def test_strict_selection_filters_unrequested_sources_before_results_and_cache(self):
+        requested = {
+            "title": "Synthetic Mojeek result",
+            "url": "https://mojeek.example.invalid/result",
+            "content": "Synthetic requested-engine result",
+            "engine": "mojeek",
+            "engines": ["mojeek"],
+        }
+        requested_startpage = {
+            "title": "Synthetic Startpage result",
+            "url": "https://startpage.example.invalid/result",
+            "content": "Synthetic result from the other configured no-key engine",
+            "engine": "startpage",
+            "engines": ["startpage"],
+        }
+        unexpected = {
+            "title": "Synthetic Wikipedia fallback",
+            "url": "https://wikipedia.example.invalid/result",
+            "content": "Synthetic unrequested-engine result",
+            "engine": "wikipedia",
+            "engines": ["wikipedia"],
+        }
+        mixed = {
+            "title": "Synthetic mixed source result",
+            "url": "https://mixed.example.invalid/result",
+            "content": "A result attributed to Mojeek and an unrequested source",
+            "engine": "mojeek",
+            "engines": ["mojeek", "duckduckgo"],
+        }
+        unattributed = {
+            "title": "Synthetic source-less result",
+            "url": "https://source-less.example.invalid/result",
+            "content": "Unattributed synthetic result",
+        }
+        config = {
+            "ok": True,
+            "status": 200,
+            "json": {"engines": [
+                {"name": "mojeek", "enabled": True},
+                {"name": "startpage", "enabled": True},
+            ]},
+        }
+        search = {
+            "ok": True,
+            "status": 200,
+            "json": {
+                "results": [requested, requested_startpage, unexpected, mixed, unattributed],
+                "unresponsive_engines": [],
+            },
+        }
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            if urlsplit(url).path.endswith("/config"):
+                return config
+            if urlsplit(url).path.endswith("/search"):
+                return search
+            self.fail(f"unexpected synthetic HTTP URL: {url}")
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation"):
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                engines="mojeek,startpage",
+                force_refresh=True,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertEqual(
+            [item["url"] for item in result["results"]],
+            [requested["url"], requested_startpage["url"]],
+        )
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(len(requests), 2)
+        search_params = parse_qs(urlsplit(requests[1]).query)
+        self.assertEqual(search_params["engines"], ["mojeek,startpage"])
+        self.assertNotIn("categories", search_params)
+        cached = self.vault.get_cached_call(
+            "searxng", SYNTHETIC_QUERY, "general", "mojeek,startpage"
+        )
+        self.assertIsNotNone(cached)
+        self.assertEqual(
+            [item["url"] for item in cached["results"]],
+            [requested["url"], requested_startpage["url"]],
+        )
+
+    def test_legacy_mixed_cache_is_discarded_and_refetched_under_strict_selection(self):
+        legacy_cache = {
+            "ok": True,
+            "query": SYNTHETIC_QUERY,
+            "count": 2,
+            "results": [
+                {
+                    "title": "Synthetic allowed cache item",
+                    "url": "https://mojeek.example.invalid/cached",
+                    "engine": "mojeek",
+                    "engines": ["mojeek"],
+                },
+                {
+                    "title": "Synthetic old fallback cache item",
+                    "url": "https://wikipedia.example.invalid/cached",
+                    "engine": "wikipedia",
+                    "engines": ["wikipedia"],
+                },
+            ],
+            "unresponsive_engines": [],
+        }
+        self.vault.put_cached_call(
+            "searxng", legacy_cache, 2, SYNTHETIC_QUERY, "general", "mojeek,startpage"
+        )
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            if urlsplit(url).path.endswith("/config"):
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "json": {"engines": [
+                        {"name": "mojeek", "enabled": True},
+                        {"name": "startpage", "enabled": True},
+                    ]},
+                }
+            self.assertTrue(urlsplit(url).path.endswith("/search"), url)
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"results": [{
+                    "title": "Synthetic fresh Mojeek result",
+                    "url": "https://mojeek.example.invalid/fresh",
+                    "content": "Fresh result from requested source",
+                    "engine": "mojeek",
+                    "engines": ["mojeek"],
+                }], "unresponsive_engines": []},
+            }
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation"):
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                engines="mojeek,startpage",
+                force_refresh=False,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertEqual([urlsplit(url).path.rsplit("/", 1)[-1] for url in requests], ["config", "search"])
+        self.assertEqual([item["url"] for item in result["results"]], ["https://mojeek.example.invalid/fresh"])
+        self.assertFalse(any("wikipedia.example.invalid" in item["url"] for item in result["results"]))
+        cached = self.vault.get_cached_call(
+            "searxng", SYNTHETIC_QUERY, "general", "mojeek,startpage"
+        )
+        self.assertIsNotNone(cached)
+        self.assertEqual([item["url"] for item in cached["results"]], ["https://mojeek.example.invalid/fresh"])
+
+    def test_unexpected_only_response_is_empty_and_never_promoted(self):
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            if urlsplit(url).path.endswith("/config"):
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "json": {"engines": [
+                        {"name": "mojeek", "enabled": True},
+                        {"name": "startpage", "enabled": True},
+                    ]},
+                }
+            self.assertTrue(urlsplit(url).path.endswith("/search"), url)
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"results": [{
+                    "title": "Synthetic Wikipedia fallback",
+                    "url": "https://wikipedia.example.invalid/result",
+                    "content": "Synthetic unrequested result",
+                    "engine": "wikipedia",
+                    "engines": ["wikipedia"],
+                }], "unresponsive_engines": []},
+            }
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation"):
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                engines="mojeek,startpage",
+                force_refresh=True,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertEqual(result["results"], [])
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(len(requests), 2)
+        cached = self.vault.get_cached_call(
+            "searxng", SYNTHETIC_QUERY, "general", "mojeek,startpage"
+        )
+        if cached is not None:
+            self.assertEqual(cached["results"], [])
+
+    def test_api_inactive_selection_rejects_before_perform_for_rest_and_mcp(self):
+        for route_name in ("REST", "MCP"):
+            for engine_name in ("braveapi", "google cse"):
+                with self.subTest(route=route_name, engine=engine_name):
+                    reset = getattr(self.app, "reset_searxng_engine_config_cache", None)
+                    if callable(reset):
+                        reset()
+                    requests = []
+
+                    def fake_http(url, **kwargs):
+                        requests.append(url)
+                        self.assertTrue(urlsplit(url).path.endswith("/config"), url)
+                        return {
+                            "ok": True,
+                            "status": 200,
+                            "json": {"engines": [
+                                {"name": "mojeek", "enabled": True},
+                                {"name": "startpage", "enabled": True},
+                                {"name": "braveapi", "enabled": False},
+                                {"name": "google cse", "enabled": False},
+                                {"name": "duckduckgo", "enabled": False},
+                            ]},
+                        }
+
+                    with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+                         mock.patch.object(self.app, "perform_investigation") as perform:
+                        if route_name == "REST":
+                            status, payload = self._post_investigate({
+                                "target": SYNTHETIC_TARGET,
+                                "run_external_enrichments": False,
+                                "run_spiderfoot": False,
+                                "searxng_engines": [engine_name],
+                            })
+                            self.assertEqual(status, 503, payload)
+                            self.assertFalse(payload["ok"])
+                        else:
+                            response = self._mcp_investigate({
+                                "target": SYNTHETIC_TARGET,
+                                "run_external_enrichments": False,
+                                "run_spiderfoot": False,
+                                "searxng_engines": [engine_name],
+                            }, req_id=72)
+                            payload = self._mcp_tool_payload(response)
+                            self.assertFalse(payload["ok"], payload)
+
+                    self.assertTrue(requests, "expected the local config preflight")
+                    self.assertTrue(all(urlsplit(url).path.endswith("/config") for url in requests), requests)
+                    self.assertFalse(any(urlsplit(url).path.endswith("/search") for url in requests), requests)
+                    self.assertNotIn("wikipedia.example.invalid", json.dumps(payload))
+                    perform.assert_not_called()
+                    self.assertEqual(self.app.load_investigations(), [])
+
+    def test_api_unavailable_config_fails_closed_before_search_or_dossier(self):
+        for route_name in ("REST", "MCP"):
+            with self.subTest(route=route_name):
+                reset = getattr(self.app, "reset_searxng_engine_config_cache", None)
+                if callable(reset):
+                    reset()
+                requests = []
+
+                def unavailable_config(url, **kwargs):
+                    requests.append(url)
+                    self.assertTrue(urlsplit(url).path.endswith("/config"), url)
+                    return {
+                        "ok": False,
+                        "status": 503,
+                        "error": "synthetic unavailable configuration",
+                        "json": None,
+                    }
+
+                with mock.patch.object(self.app, "http_json", side_effect=unavailable_config), \
+                     mock.patch.object(self.app, "perform_investigation") as perform:
+                    if route_name == "REST":
+                        status, payload = self._post_investigate({
+                            "target": SYNTHETIC_TARGET,
+                            "run_external_enrichments": False,
+                            "searxng_engines": ["mojeek"],
+                        })
+                        self.assertEqual(status, 503, payload)
+                        self.assertFalse(payload["ok"])
+                    else:
+                        response = self._mcp_investigate({
+                            "target": SYNTHETIC_TARGET,
+                            "run_external_enrichments": False,
+                            "searxng_engines": ["mojeek"],
+                        }, req_id=73)
+                        payload = self._mcp_tool_payload(response)
+                        self.assertFalse(payload["ok"], payload)
+
+                self.assertEqual(len(requests), 1)
+                self.assertTrue(urlsplit(requests[0]).path.endswith("/config"))
+                perform.assert_not_called()
+                self.assertEqual(self.app.load_investigations(), [])
+
+    def test_disabling_searxng_skips_engine_preflight_for_rest_and_mcp(self):
+        for route_name in ("REST", "MCP"):
+            with self.subTest(route=route_name):
+                with mock.patch.object(self.app, "http_json") as http, \
+                     mock.patch.object(self.app, "perform_investigation", return_value={"ok": True}) as perform:
+                    if route_name == "REST":
+                        status, payload = self._post_investigate({
+                            "target": SYNTHETIC_TARGET,
+                            "run_searxng": False,
+                            "run_external_enrichments": False,
+                            "searxng_engines": ["mojeek"],
+                        })
+                        self.assertEqual(status, 200, payload)
+                    else:
+                        response = self._mcp_investigate({
+                            "target": SYNTHETIC_TARGET,
+                            "run_searxng": False,
+                            "run_external_enrichments": False,
+                            "searxng_engines": ["mojeek"],
+                        }, req_id=74)
+                        payload = self._mcp_tool_payload(response)
+                        self.assertTrue(payload["ok"], payload)
+
+                http.assert_not_called()
+                perform.assert_called_once()
+                self.assertFalse(perform.call_args.kwargs["run_searx"])
+
+    def test_rest_does_not_promote_only_unrequested_engine_fallback(self):
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            if urlsplit(url).path.endswith("/config"):
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "json": {"engines": [
+                        {"name": "mojeek", "enabled": True},
+                        {"name": "startpage", "enabled": True},
+                    ]},
+                }
+            self.assertTrue(urlsplit(url).path.endswith("/search"), url)
+            params = parse_qs(urlsplit(url).query)
+            self.assertEqual(params["engines"], ["mojeek,startpage"])
+            self.assertNotIn("categories", params)
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"results": [{
+                    "title": "Synthetic Wikipedia fallback",
+                    "url": "https://wikipedia.example.invalid/result",
+                    "content": "Fallback contact fallback-contact@example.invalid",
+                    "engine": "wikipedia",
+                    "engines": ["wikipedia"],
+                }], "unresponsive_engines": []},
+            }
+
+        with ExitStack() as stack:
+            self._stub_external_launchers(stack, [])
+            stack.enter_context(mock.patch.object(self.app, "http_json", side_effect=fake_http))
+            stack.enter_context(mock.patch.object(
+                self.app, "build_osint_queries", return_value=[SYNTHETIC_QUERY]
+            ))
+            stack.enter_context(mock.patch.object(
+                self.app, "sanitize_person_queries", side_effect=lambda queries, _target: list(queries)
+            ))
+            status, payload = self._post_investigate({
+                "target": SYNTHETIC_TARGET,
+                "run_external_enrichments": False,
+                "run_spiderfoot": False,
+                "searxng_engines": ["mojeek", "startpage"],
+            })
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["searxng"]["enrichment_incomplete"])
+        self.assertEqual(payload["searxng"]["search_status"], "degraded")
+        self.assertTrue(payload["searxng"]["errors"])
+        self.assertEqual(payload["searxng"]["results"], [])
+        self.assertEqual(payload["searxng"]["entities"].get("contacts", []), [])
+        self.assertEqual(payload["investigation"]["searxng_results"], [])
+        self.assertNotIn("fallback-contact@example.invalid", json.dumps(payload))
+        self.assertNotIn("wikipedia.example.invalid", json.dumps(payload))
+        self.assertEqual(len(requests), 2)
+        self.assertEqual([urlsplit(url).path.rsplit("/", 1)[-1] for url in requests], ["config", "search"])
+
+    def test_default_no_key_engines_are_allowlisted_and_keyed_engines_require_preflight(self):
+        self.assertEqual(
+            investigation_service.validate_searxng_engines(["mojeek", "startpage"]),
+            ["mojeek", "startpage"],
+        )
+        self.assertEqual(
+            investigation_service.validate_searxng_engines(["braveapi", "google cse"]),
+            ["braveapi", "google cse"],
+        )
+
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            self.assertTrue(urlsplit(url).path.endswith("/config"), url)
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"engines": [
+                    {"name": "mojeek", "enabled": True},
+                    {"name": "startpage", "enabled": True},
+                    {"name": "braveapi", "enabled": False},
+                    {"name": "google cse", "enabled": False},
+                ]},
+            }
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.vault, "get_cached_call") as cached:
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                engines="braveapi",
+                force_refresh=False,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result.get("results"), [])
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(urlsplit(requests[0]).path.endswith("/config"))
+        cached.assert_not_called()
 
     def test_default_search_keeps_general_category_without_explicit_engines(self):
         with mock.patch.object(self.app, "http_json", return_value={
