@@ -16,6 +16,7 @@ SEARXNG_ENGINE_ALLOWLIST = (
     "braveapi",
     "mojeek",
     "startpage",
+    "github",
 )
 SEARXNG_ENGINE_MAX_COUNT = 5
 
