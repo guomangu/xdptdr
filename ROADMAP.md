@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T08:26:23+01:00_
+_Dernière mise à jour : 2026-12-13T08:26:48+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -14,5 +14,5 @@ _Dernière mise à jour : 2026-12-13T08:26:23+01:00_
   - Intégré via helpers DB/backend/frontend/tests; `main` propre à b3cb34d. Validations ciblées: stockage/sécurité 38/38; UI modulaire 4/4; contrats UI 10/10; focus drawer 1/1; mobile Chromium 1/1; revue contacts 4/4; renderer contacts 1/1. compileall, node --check, bash -n et diff-check passent. BrowserOS synthétique vérifié à 390×844: zéro débordement, actions 44px visibles, focus post-suppression correct, toast ArchiveBox partiel annoncé. Chromium redirections testé en conteneur --network=none avec fixtures loopback/sentinelles. Preview et TemporaryDirectory supprimés; 4 worktrees propres. Limites: snapshots ArchiveBox externes sans ownership/refcount sont conservés et suppression marquée partielle; suites legacy avec fixtures réelles non exécutées; aucune requête OSINT externe.
 - [x] **Phase 5 — Tests, déploiement et documentation** (`DONE` — 2026-12-13T08:26:23+01:00)
   - Intégré sur main avec backend, tests et docs. `python3 tests/run_ci.py` passe 129/129 depuis le dépôt principal après fusion; compileall, 17 node --check, bash -n, YAML Compose et git diff-check passent. Neuf images locales ont chacune deux builds rootless bit-identiques sur amd64; Sentinel est aussi vérifié deux fois sur arm64. La matrice des digests/couches et limites est documentée. Aucun service applicatif ni donnée runtime n’a été utilisé; worktrees propres.
-- [ ] **Phase 6 — Chiffrement au repos et effacement vérifiable** (`PENDING` — 2026-12-13T06:43:19+01:00)
-  - Évaluer une solution éprouvée pour chiffrer le coffre/cache/archives au repos avec gestion séparée des clés, migration et reprise; ne pas implémenter de crypto maison. Clarifier limites d’effacement physique SQLite/WAL et le tracking d’ownership/refcount ArchiveBox. Construire une migration testée en tempdir avant tout déploiement.
+- [ ] **Phase 6 — Chiffrement au repos et effacement vérifiable** (`IN_PROGRESS` — 2026-12-13T08:26:48+01:00)
+  - Évaluer des solutions établies pour chiffrer SQLite (coffre et caches) et archives sans crypto maison; retenir une option compatible avec le mode portable de la stack et une gestion de clé séparée. Concevoir migration/reprise exclusivement en répertoires temporaires avec données synthétiques, documenter rotation et récupération, préciser limites d’effacement SQLite/WAL et ArchiveBox sans ownership/refcount. Aucun déploiement sur données réelles.
