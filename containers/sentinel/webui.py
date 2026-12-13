@@ -181,6 +181,7 @@ def get_keys():
 
 NODE_PAGE_SIZE = 10
 MAX_FREE_NODE_SCAN = 100
+MAX_NODE_PRICE_DISPLAY_CHARS = 128
 
 NODE_PAGE_ERROR_MESSAGES = {
     "command_failed": "Les points de données Sentinel sont indisponibles.",
@@ -188,6 +189,42 @@ NODE_PAGE_ERROR_MESSAGES = {
     "json_invalid": "Sentinel a émis un JSON invalide.",
     "schema_invalid": "Le JSON de Sentinel ne contient pas la liste de nœuds attendue.",
 }
+
+
+def _format_node_price(value):
+    """Render a decimal in fixed notation while bounding output size."""
+    if value == 0:
+        return "0"
+
+    sign, digits, exponent = value.as_tuple()
+    trailing_zeros = 0
+    while trailing_zeros < len(digits) and digits[-(trailing_zeros + 1)] == 0:
+        trailing_zeros += 1
+    if trailing_zeros:
+        digits = digits[:-trailing_zeros]
+        exponent += trailing_zeros
+
+    digit_count = len(digits)
+    split = digit_count + exponent
+    if exponent >= 0:
+        rendered_length = digit_count + exponent
+    elif split > 0:
+        rendered_length = digit_count + 1
+    else:
+        rendered_length = 2 - exponent
+    if sign:
+        rendered_length += 1
+    if rendered_length > MAX_NODE_PRICE_DISPLAY_CHARS:
+        raise ValueError("price is too large to render safely")
+
+    digits_text = "".join(str(digit) for digit in digits)
+    if exponent >= 0:
+        rendered = digits_text + ("0" * exponent)
+    elif split > 0:
+        rendered = f"{digits_text[:split]}.{digits_text[split:]}"
+    else:
+        rendered = f"0.{('0' * -split)}{digits_text}"
+    return f"-{rendered}" if sign else rendered
 
 
 def _read_node_prices(node):
@@ -234,8 +271,13 @@ def _read_node_prices(node):
                 unreadable = True
                 rendered.append("tarif illisible")
                 continue
+            try:
+                amount = _format_node_price(value)
+            except (ArithmeticError, InvalidOperation, TypeError, ValueError):
+                unreadable = True
+                rendered.append("tarif illisible")
+                continue
             parsed_prices.append(value)
-            amount = "0" if value == 0 else format(value.normalize(), "f")
             rendered.append(f"{amount} {denom.strip()}{suffix}")
         display_groups.append(f"{label}: {', '.join(rendered) if rendered else 'aucun tarif déclaré'}")
 
@@ -502,6 +544,7 @@ def query_nodes(free_only=True, limit=10):
             "output": output,
             "nodes_checked": checked,
             "unknown_price_count": unknown_prices,
+            "verified_free_node_count": 0,
             "truncated": truncated,
         }
 
@@ -518,6 +561,7 @@ def query_nodes(free_only=True, limit=10):
             "output": message + "\n\n" + _node_table(rows),
             "nodes_checked": checked,
             "unknown_price_count": unknown_prices,
+            "verified_free_node_count": len(rows),
             "truncated": truncated,
         }
 
