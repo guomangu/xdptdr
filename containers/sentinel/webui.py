@@ -7,6 +7,7 @@ Aucune dépendance externe (bibliothèque standard Python uniquement).
 
 import base64
 import csv
+from decimal import Decimal, InvalidOperation
 import gzip
 import html
 import io
@@ -103,7 +104,68 @@ def get_keys():
     return res
 
 
-def query_nodes(free_only=True, limit=10):
+NODE_PAGE_SIZE = 10
+MAX_FREE_NODE_SCAN = 100
+
+
+def _read_node_prices(node):
+    """Return (free_state, display) without treating absent or malformed prices as free."""
+    if not isinstance(node, dict):
+        return "unknown", "Tarif inconnu"
+
+    gb_prices = node.get("gigabyte_prices")
+    hourly_prices = node.get("hourly_prices")
+
+    parsed_prices = []
+    unreadable = False
+    schema_complete = True
+    display_groups = []
+    for label, suffix, prices in (
+        ("Go", "/GB", gb_prices),
+        ("Heure", "/h", hourly_prices),
+    ):
+        # A missing schedule is unknown, not an empty/free schedule. Keep the
+        # other known prices visible in the non-filtered node listing.
+        if not isinstance(prices, list):
+            schema_complete = False
+            display_groups.append(f"{label}: tarif inconnu")
+            continue
+        rendered = []
+        for price in prices:
+            if not isinstance(price, dict):
+                unreadable = True
+                rendered.append("tarif illisible")
+                continue
+            raw_value = price.get("base_value")
+            denom = price.get("denom")
+            if isinstance(raw_value, bool) or raw_value is None or not isinstance(denom, str) or not denom.strip():
+                unreadable = True
+                rendered.append("tarif illisible")
+                continue
+            try:
+                value = Decimal(str(raw_value).strip())
+            except (InvalidOperation, ValueError, TypeError):
+                unreadable = True
+                rendered.append("tarif illisible")
+                continue
+            if not value.is_finite() or value < 0:
+                unreadable = True
+                rendered.append("tarif illisible")
+                continue
+            parsed_prices.append(value)
+            amount = "0" if value == 0 else format(value.normalize(), "f")
+            rendered.append(f"{amount} {denom.strip()}{suffix}")
+        display_groups.append(f"{label}: {', '.join(rendered) if rendered else 'aucun tarif déclaré'}")
+
+    # At least one explicit quote is required; two empty arrays mean unknown, not free.
+    if not parsed_prices or unreadable or not schema_complete:
+        return "unknown", "; ".join(display_groups)
+    if all(value == 0 for value in parsed_prices):
+        return "free", "; ".join(display_groups)
+    return "paid", "; ".join(display_groups)
+
+
+def _query_nodes_page(limit, offset):
     args = [
         CLI_BIN, "query", "nodes",
         "--home", SENTINEL_HOME,
@@ -112,52 +174,118 @@ def query_nodes(free_only=True, limit=10):
         "--query.retry-attempts", "2",
         "--status", "active",
         "--page.limit", str(limit),
+        "--page.offset", str(offset),
         "--output-format", "json",
     ]
     res = run_cmd(args, timeout=45)
-    if not res["ok"]:
-        return {"ok": False, "output": res["stderr"] or res["stdout"] or "Erreur lors de la requête Sentinel."}
+    if not res.get("ok"):
+        return None
 
-    raw = res["stdout"]
-    # Extraire le JSON si dvpncli a préfixé une ligne de log (ex: Validating configuration)
+    raw = str(res.get("stdout") or "")
+    # dvpncli may prefix JSON with a log line (for example, configuration validation).
     json_start = raw.find("{")
-    if json_start == -1:
-        return {"ok": True, "output": raw}
+    if json_start < 0:
+        return None
     try:
         parsed = json.loads(raw[json_start:])
-        items = parsed.get("items") or []
-    except Exception:
-        return {"ok": True, "output": raw}
+    except (json.JSONDecodeError, TypeError):
+        return None
+    items = parsed.get("items") if isinstance(parsed, dict) else None
+    return items if isinstance(items, list) else None
+
+
+def _node_table(rows):
+    lines = [
+        f"{'ADRESSE DU NŒUD':<52} | {'TARIF':<56} | ENDPOINT",
+        "-" * 130,
+    ]
+    for addr, price_str, remotes in rows:
+        lines.append(f"{addr:<52} | {price_str:<56} | {remotes}")
+    return "\n".join(lines)
+
+
+def query_nodes(free_only=True, limit=10):
+    """Query active nodes; strict free mode scans at most 100 records in 10-record pages."""
+    try:
+        requested_limit = int(limit)
+    except (TypeError, ValueError):
+        requested_limit = NODE_PAGE_SIZE
+    page_size = min(max(requested_limit, 1), NODE_PAGE_SIZE)
+    max_nodes = MAX_FREE_NODE_SCAN if free_only else page_size
+    offsets = range(0, max_nodes, NODE_PAGE_SIZE) if free_only else (0,)
 
     rows = []
-    for item in items:
-        node = item.get("node") or {}
-        addr = node.get("address", "")
-        remotes = ", ".join((node.get("remote_addrs") or [])[:2])
-        gb_prices = node.get("gigabyte_prices") or []
-        hr_prices = node.get("hourly_prices") or []
-        price_str = ", ".join(
-            f"{p.get('base_value', '0').rstrip('0').rstrip('.') or '0'} {p.get('denom', 'udvpn')}/GB"
-            for p in gb_prices
-        ) or "0 udvpn (gratuit)"
-        is_free = (not gb_prices and not hr_prices) or all(
-            float(p.get("base_value") or 0) == 0 for p in gb_prices
+    checked = 0
+    unknown_prices = 0
+    last_page_size = 0
+    for offset in offsets:
+        request_size = min(NODE_PAGE_SIZE, max_nodes - offset)
+        items = _query_nodes_page(request_size, offset)
+        if items is None:
+            return {
+                "ok": False,
+                "status": "page_error",
+                "output": f"Erreur de lecture de la page à l’offset {offset}; aucun nœud affiché.",
+                "nodes_checked": checked,
+            }
+        last_page_size = len(items)
+        checked += len(items)
+        for item in items:
+            node = item.get("node") if isinstance(item, dict) else None
+            if not isinstance(node, dict):
+                if free_only:
+                    unknown_prices += 1
+                    continue
+                node = {}
+            price_state, price_display = _read_node_prices(node)
+            if free_only:
+                if price_state == "unknown":
+                    unknown_prices += 1
+                    continue
+                if price_state != "free":
+                    continue
+            rows.append((str(node.get("address") or "Adresse indisponible"), price_display,
+                         ", ".join(str(addr) for addr in (node.get("remote_addrs") or [])[:2])))
+
+        if not free_only or len(items) < request_size:
+            break
+
+    if free_only and not rows:
+        truncated = bool(checked >= MAX_FREE_NODE_SCAN and last_page_size == NODE_PAGE_SIZE)
+        output = (
+            f"Aucun nœud avec tarif explicitement nul vérifié parmi {checked} nœuds consultés. "
+            f"Tarifs inconnus: {unknown_prices}; aucun nœud n’est affiché."
         )
-        rows.append((addr, price_str, remotes, is_free))
+        if truncated:
+            output += f" Vérification bornée aux {MAX_FREE_NODE_SCAN} premiers nœuds actifs."
+        return {
+            "ok": True,
+            "status": "no_verified_free_nodes",
+            "output": output,
+            "nodes_checked": checked,
+            "unknown_price_count": unknown_prices,
+            "truncated": truncated,
+        }
 
-    filtered = [r for r in rows if r[3]] if free_only else rows
-    header_note = ""
-    if free_only and not filtered:
-        filtered = rows
-        header_note = "Aucun nœud à 0 udvpn sur cette page — affichage des nœuds actifs les moins chers :\n\n"
+    truncated = bool(free_only and checked >= MAX_FREE_NODE_SCAN and last_page_size == NODE_PAGE_SIZE)
+    if free_only:
+        message = f"Nœuds gratuits vérifiés: {len(rows)} sur {checked} nœuds consultés."
+        if unknown_prices:
+            message += f" Tarifs inconnus ignorés: {unknown_prices}."
+        if truncated:
+            message += f" Recherche bornée à {MAX_FREE_NODE_SCAN} nœuds."
+        return {
+            "ok": True,
+            "status": "free_found",
+            "output": message + "\n\n" + _node_table(rows),
+            "nodes_checked": checked,
+            "unknown_price_count": unknown_prices,
+            "truncated": truncated,
+        }
 
-    lines = [
-        f"{'ADRESSE DU NŒUD':<52} | {'TARIF':<24} | ENDPOINT",
-        "-" * 105,
-    ]
-    for addr, price_str, remotes, _ in filtered:
-        lines.append(f"{addr:<52} | {price_str:<24} | {remotes}")
-    return {"ok": True, "output": header_note + "\n".join(lines)}
+    if not rows:
+        return {"ok": True, "status": "ok", "output": "Aucun nœud actif sur cette page.", "nodes_checked": checked}
+    return {"ok": True, "status": "ok", "output": _node_table(rows), "nodes_checked": checked}
 
 
 def connect_node(node_or_session_id):
