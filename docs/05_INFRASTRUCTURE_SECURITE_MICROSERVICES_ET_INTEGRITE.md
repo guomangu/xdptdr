@@ -72,6 +72,60 @@ Les six services de support (SOCMINT, Renderer, Forensics, Tor, Darkweb et NetRe
   La CI épingle les actions et versions de langage, mais le runner `ubuntu-24.04` reste un label hébergé mutable.
   Si Alpine retire un APK versionné, son hash empêche une substitution silencieuse et fait échouer le build.
 
+## 2quater. Inventaire du stockage persistant et chiffrement au repos (Phase 6)
+
+Cet inventaire est établi à partir des chemins et écritures du code, de `compose.yml` et de la configuration documentée. Il ne provient pas d’une inspection des fichiers runtime, secrets ou bases déjà présents. Les modes `0600`/`0700` sont des contrôles d’accès par permissions; ils ne chiffrent pas le support. Les empreintes SHA-256 et sceaux HMAC décrits ci-dessous vérifient l’intégrité, pas la confidentialité.
+
+### Chemins du Hub
+
+Tous ces éléments se trouvent sous `HUB_DATA_DIR` (par défaut `./hub-data` sur l’hôte et `/data` dans les conteneurs) :
+
+| Chemin | Données persistées | Protection actuelle au repos |
+| :--- | :--- | :--- |
+| `osint_vault.db` et `-wal`, `-shm`, `-journal` | Findings, entités, URL/source, décisions de triage, graphe, index FTS5 et métadonnées des archives | SQLite ordinaire en mode WAL; permissions privées, sans chiffrement. FTS5 ajoute des tables d’ombre qui peuvent conserver des traces. |
+| `keyless_cache.db` et sidecars SQLite | Payloads JSON de réponses de fournisseurs, scope `inv_id`, source, TTL et compteur de hits | La requête normalisée n’est pas stockée en clair comme clé (son identifiant est un HMAC), mais les payloads restent en clair dans SQLite; permissions privées, sans chiffrement. |
+| `vault_secret.key` | Clé HMAC utilisée pour sceller les preuves et exports | Le secret lui-même est stocké en clair avec des permissions privées. HMAC ne chiffre ni les preuves ni ce fichier. Sa perte empêche de vérifier les anciens sceaux. |
+| `api_keys.json` | Clés API des fournisseurs configurés | Écrit atomiquement et en `0600`, mais valeurs en clair au repos. Le masquage s’applique aux réponses de l’API, pas au fichier. |
+| `agent_tokens.json` | Hash des tokens d’agents, noms, scopes et dates de création | Les tokens présentés ne sont pas stockés en clair; le fichier reste non chiffré et protégé par permissions. |
+| `agent_audit.jsonl` | Horodatages, acteurs, outils, paramètres, résultats et erreurs d’actions de contrôle | Journal en clair avec permissions privées; ses champs peuvent exposer des requêtes, identifiants de dossier et détails d’activité. |
+| `investigations.json` | Cibles et état de reprise des investigations, résultats/résumés | JSON en clair, écrit atomiquement; pas de chiffrement. |
+| `dossiers/<inv_id>/custody_chain.jsonl` | Provenance, URL, hashes, références de snapshots et événements de chaîne de garde | Fichiers locaux en clair; les hashes et sceaux HMAC ne chiffrent pas les autres champs. |
+| `archives/<cible>/*.{html,txt,png}` | Pages complètes capturées, texte extrait, preuves et captures d’écran | Fichiers locaux en clair; SHA-256/HMAC servent à détecter une altération. |
+| `snapshots/*.html.gz` | Pages SingleFile autonomes compressées et leur empreinte | Compression gzip et SHA-256 ne sont pas un chiffrement. |
+
+Le Hub et Renderer montent `hub-data` en lecture-écriture; Forensics le monte en lecture seule. La vue en lecture seule empêche Forensics d’écrire, mais ne rend pas les snapshots chiffrés. Une fois le volume monté et la clé accessible, les processus autorisés et les administrateurs privilégiés voient les données en clair en mémoire; le chiffrement au repos ne protège pas contre un processus compromis pendant que le stockage est ouvert.
+
+### Autres volumes persistants déclarés dans Compose
+
+Ces volumes sont distincts de `HUB_DATA_DIR`; le périmètre d’un chiffrement limité au volume Hub ne les couvre pas. Leur contenu runtime n’a pas été inspecté pour cette évaluation.
+
+| Bind mount Compose | Usage déclaré | État vis-à-vis du chiffrement au repos Hub |
+| :--- | :--- | :--- |
+| `sentinel-data/` → `/root/.sentinelcli` | Configuration et état local Sentinel dVPN | Hors du volume Hub; peut contenir de l’état sensible. Il faut une protection séparée si ce risque entre dans le périmètre. |
+| `spiderfoot-data/` → `/var/lib/spiderfoot` | Base SQLite, logs et cache SpiderFoot | Hors du volume Hub; résultats et journaux ne sont pas couverts par son chiffrement éventuel. |
+| `searxng-data/` → `/etc/searxng` | Configuration SearXNG persistante | Hors du volume Hub. Seul le chemin du montage est documenté ici; le fichier existant n’a pas été ouvert. |
+| `archivebox-data/` → `/data` | Base et snapshots du conteneur ArchiveBox local (`profile: full`) | Stockage local séparé; une solution appliquée à `hub-data` ne le chiffre pas. Les archives référencées dans un service ArchiveBox externe ou partagé sont hors contrôle du Hub. |
+| `portainer-data/` → `/data` | État et configuration Portainer (`profile: full`) | Hors du volume Hub; à protéger séparément selon le déploiement. |
+
+`./.secrets/searxng.env` est un secret local utilisé par Compose, séparé de `hub-data` et protégé par permissions documentées; il n’est pas lui-même chiffré par l’application. `./.env` peut conserver la configuration locale du projet et `images/*.tar` les exports d’images générés par `osint-stack.sh export-images`; ces fichiers ne sont pas couverts par un chiffrement limité à `hub-data`. Les mounts `/tmp` et `/var/lib/tor` déclarés en `tmpfs` ne sont pas des volumes persistants sur disque au même titre, mais la mémoire ou le swap du système hôte restent en dehors de cette garantie. Les couches inscriptibles internes des conteneurs et le répertoire de stockage de Podman ne sont pas chiffrés par une configuration de volume Hub.
+
+### Options évaluées et limites
+
+- **SQLCipher** est une variante SQLite établie qui chiffre les pages de base et peut chiffrer les pages WAL/journal avec la même clé. La migration exige de créer une nouvelle base chiffrée, d’y exporter/copier le contenu, de la vérifier, puis de remplacer la source; poser une clé sur une base SQLite ordinaire ne la convertit pas. SQLCipher indique que son édition communautaire est sous licence de type BSD avec exigences d’attribution. Son éditeur précise qu’il ne fournit pas de solution Python « turnkey » et que le raccord entre bindings Python et bibliothèque n’est pas couvert par son support. SQLCipher couvrirait les bases, pas les JSON, journaux, archives ou secrets séparés. Les tables temporaires SQLite doivent rester en mémoire et les stores temporaires sur fichiers doivent être désactivés à la compilation (par exemple `SQLITE_TEMP_STORE=2`); sinon ils sont hors du chiffrement de base. Le master journal ne contient pas les pages, mais son contenu peut révéler les chemins des journaux participants.
+- **gocryptfs** fournit un système de fichiers chiffré transparent basé sur FUSE: le dossier monté présente une vue lisible aux processus, tandis que le répertoire sous-jacent stocke le contenu et les noms chiffrés. L’upstream précise que les tailles de fichiers sont déductibles des tailles ciphertexts et peuvent permettre du fingerprinting. Linux est sa plateforme native; l’upstream décrit macOS comme support bêta et Windows comme une réimplémentation indépendante. Le montage dépend du support FUSE et de la disponibilité de la clé côté hôte. Ce choix peut couvrir en bloc un bind mount `hub-data`, mais ne protège pas les données pendant que le volume est monté, les sauvegardes copiées en clair ailleurs, ni les autres mounts Compose non chiffrés. La visibilité d’un mount FUSE hôte dans un bind mount Podman rootless doit être vérifiée pour le fournisseur utilisé.
+- **Chiffrement hôte/volume** (par exemple LUKS sur Linux) est une autre couche qui protège tout le système de fichiers sous-jacent sans modifier les formats SQLite ou archive. Il dépend du système d’exploitation, du montage hôte, et du cycle déverrouillage/démarrage; Compose ne peut pas garantir à lui seul que le volume monté est chiffré.
+
+L’intégration d’une de ces options et la migration automatique de données existantes ne sont pas déclarées ici comme livrées. Avant activation, la procédure doit tester un montage/déchiffrement sur un répertoire temporaire, séparer la clé du volume de données, refuser de démarrer si le stockage chiffré requis n’est pas monté, et laisser la source intacte tant que la copie chiffrée n’a pas été vérifiée. Le secret doit être sauvegardé hors du volume chiffré : perdre la clé peut rendre les données irrécupérables; conserver une copie de la clé près des ciphertexts réduit la protection contre la perte ou le vol du support.
+
+### Suppression et récupération
+
+- En mode WAL, le fichier `-wal` est une partie de l’état persistant de la base; il peut contenir les dernières transactions jusqu’au checkpoint et à la fermeture des connexions. SQLite recommande de laisser ses interfaces ouvrir puis fermer la base plutôt que d’effacer les sidecars directement. Les connexions simultanées peuvent retarder un checkpoint complet.
+- `PRAGMA secure_delete=ON` écrase les cellules supprimées des tables ordinaires, mais SQLite avertit que les tables d’ombre de tables virtuelles (notamment FTS3/FTS5) peuvent conserver des traces. `VACUUM` reconstruit la base et peut éliminer les contenus supprimés de la copie logique, mais il n’est pas une garantie d’effacement physique sur SSD (wear-leveling), systèmes copy-on-write, snapshots système ou sauvegardes.
+- Le chiffrement réduit l’exposition des fichiers hors ligne tant que la clé reste séparée et secrète; la suppression de fichiers seule n’est pas un effacement vérifiable. Une rotation de clé et la suppression de l’ancienne clé doivent tenir compte des sauvegardes et copies de ciphertext, faute de quoi ces copies restent récupérables.
+- La suppression Hub retire les fichiers locaux qu’il peut attribuer au dossier et annonce une suppression partielle lorsque des snapshots locaux partagés sont retenus ou qu’une archive ArchiveBox ne peut être rattachée proprement. Une URL vers un ArchiveBox partagé ne prouve ni l’ownership de l’archive ni l’absence d’autres références; aucune suppression distante ne doit être revendiquée sans identifiant et ownership/refcount vérifiables. L’effacement dans un service tiers, ses snapshots et ses sauvegardes dépend de son opérateur.
+
+Références officielles utilisées pour cette évaluation : [SQLCipher — design et fichiers temporaires/WAL](https://www.zetetic.net/sqlcipher/design/), [conversion d’une base SQLite en SQLCipher](https://www.zetetic.net/sqlcipher/encrypting-plaintext-databases/), [SQLCipher et Python](https://www.zetetic.net/sqlcipher/sqlcipher-python/), [licence SQLCipher](https://www.zetetic.net/sqlcipher/license/), [gocryptfs — README et plateformes](https://github.com/rfjakob/gocryptfs), [gocryptfs — threat model et fuite des tailles](https://github.com/rfjakob/gocryptfs-website/blob/master/docs/threat_model.md), [cryptsetup/LUKS](https://gitlab.com/cryptsetup/cryptsetup/-/blob/main/README.md), [SQLite `secure_delete`](https://www.sqlite.org/pragma.html#pragma_secure_delete), [SQLite `VACUUM`](https://www.sqlite.org/lang_vacuum.html), [SQLite WAL](https://www.sqlite.org/wal.html).
+
 ## 3. Intégrité cryptographique (`SHA-256 + HMAC-SHA256`)
 
 Implémentée dans `containers/hub/vault.py` :
