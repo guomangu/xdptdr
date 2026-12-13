@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T12:59:44+01:00_
+_Dernière mise à jour : 2026-12-13T13:02:35+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -20,3 +20,5 @@ _Dernière mise à jour : 2026-12-13T12:59:44+01:00_
   - Revue SearXNG synthétique sans identité: 79/260 moteurs actifs; parmi l’allowlist initiale, Google CSE, DuckDuckGo, Mojeek et Startpage actifs, BraveAPI inactif; GitHub actif hors allowlist. Ajout minimal de `github` à l’allowlist, plafond 5, préflight `/config` et filtre de provenance conservés. Analyse DOB: 3 requêtes personne strictement ancrées, 181–234 caractères, clause DOB 165 caractères; aucun indice de surcontrainte, fallback nom seul toujours interdit. GitHub non sollicité en live. Intégré backend/docs/tests; tests ciblés 30/30, CI 159/159, compileall, diff-check et build Hub temporaires réussis. 3 fichiers/3 dossiers, worktrees propres.
 - [x] **Phase 2d — Préservation des ancres d’identité** (`DONE` — 2026-12-13T12:10:11+01:00)
   - Intégré via helpers: build_osint_queries en mode général DOB-bound conserve les ancres rôle, lieu et code postal dans les requêtes contact/emploi, avec limites de longueur/termes; toutes les requêtes gardent nom complet + DOB et aucun fallback bare-name. Les marqueurs génériques ‘née/le’ sont exclus. Le plan DOB seul reste identique. Validation synthétique: module ciblé 25/25, CI synthétique 161/161, compileall et diff-check passent. Aucun appel réseau, API réel ou runtime; Phase 2 reste IN_PROGRESS en attente de l’unique essai live strict réservé à root.
+- [ ] **Phase 2e — Sécurité et pagination des nœuds Sentinel** (`IN_PROGRESS` — 2026-12-13T13:02:35+01:00)
+  - Revue source de `containers/sentinel/webui.py`: `query_nodes` n’interroge que les 10 premiers nœuds et, si aucun n’est explicitement gratuit, affiche les moins chers malgré le filtre gratuit. La classification `is_free` vérifie les tarifs/Go mais peut marquer gratuit un nœud avec tarif horaire non nul lorsque la liste GB est vide; l’affichage omet aussi les tarifs horaires. Aucun nœud n’a été connecté. Corriger l’évaluation de tous les tarifs, ne jamais inclure les payants/à tarif inconnu dans les résultats « gratuits », paginer bounded les nœuds actifs avec offset pour trouver des prix explicitement zéro, tester ces cas en fixtures. Aucun changement runtime avant intégration et tests.
