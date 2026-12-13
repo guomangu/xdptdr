@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T20:37:57+01:00_
+_Dernière mise à jour : 2026-12-13T20:43:11+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T20:37:57+01:00)
-  - Une candidate explicitement gratuite est confirmée. L’image Sentinel courante est reconstruite sans pull; en réseau none, le healthcheck, TUNSETIFF synthétique et kill switch passent. La suite est de valider un vrai tunnel Sentinel et sa route sans données d’identité, puis seulement lancer la requête personnelle.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T20:43:11+01:00)
+  - Le Sentinel dVPN demanderait un coût on-chain non confirmé; aucune transaction n’a été tentée. Le projet fournit aussi une connexion gratuite VPN Gate/OpenVPN sans transaction. Valider ce chemin existant, le kill switch et l’egress tunnel avant toute requête personnelle.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
@@ -54,3 +54,7 @@ _Dernière mise à jour : 2026-12-13T20:37:57+01:00_
   - Le probe antérieur utilisait bien le healthcheck in-container sur 127.0.0.1:3845/health; l’image locale était périmée. L’entrypoint et le webui.py courants, montés en lecture seule dans un conteneur network none avec CLI stub et AUTO_CONNECT_VPN=false, répondent immédiatement au healthcheck; OUTPUT DROP et loopback sont actifs. Conteneurs temporaires nettoyés; le conteneur préexistant qa-sentinel-inspect2 a été laissé intact. Aucun TUN, nœud ou identité. Aucun changement de code.
 - [x] **Phase 2t — Reconstruire l’image Sentinel et vérifier TUN isolé** (`DONE` — 2026-12-13T20:37:57+01:00)
   - Image Sentinel reconstruite depuis le contexte courant avec `--pull=never --network=none`; les couches étaient locales, empreinte et webui.py concordants. Dans un conteneur éphémère network none: healthcheck exact PASS, TUNSETIFF synthétique PASS (interface détruite à fermeture), OUTPUT DROP + loopback PASS, destination synthétique non allowlistée bloquée avec compteur DROP incrémenté. Aucun réseau externe, VPN, nœud ou service OSINT. Sonde supprimée, conteneur préexistant QA laissé intact; dépôt et quatre worktrees propres.
+- [-] **Phase 2r — Vérifier tunnel Sentinel et kill switch** (`BLOCKED` — 2026-12-13T20:43:11+01:00)
+  - Cause: `dvpncli connect` utilise un prix de gas non nul (`0.1udvpn` par défaut) et le besoin de fonds n’est pas confirmé. Aucun nœud Sentinel n’a été connecté. Condition de reprise: autorisation d’un budget on-chain explicite ou validation d’un chemin de tunnel sans transaction. L’image, le healthcheck, TUN et kill switch isolé sont désormais validés.
+- [ ] **Phase 2u — Valider le tunnel VPN Gate gratuit** (`IN_PROGRESS` — 2026-12-13T20:43:11+01:00)
+  - Le projet dispose déjà d’un chemin VPN Gate/OpenVPN sans transaction. Dans un conteneur temporaire avec l’image actuelle, kill switch actif et TUN/NET_ADMIN, tenter au plus un endpoint gratuit (max_attempts=1), sans data volume, Hub/SearXNG ni identité. Vérifier seulement connected, interface TUN, route par tunnel et egress public reachable via VPN; ne jamais imprimer IP/hostname/log/remote/output. Nettoyer/disconnecter après le test. Si échec, aucune nouvelle tentative; diagnostiquer offline.
