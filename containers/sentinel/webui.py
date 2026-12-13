@@ -8,6 +8,7 @@ Aucune dépendance externe (bibliothèque standard Python uniquement).
 import base64
 import csv
 from decimal import Decimal, InvalidOperation
+import hashlib
 import gzip
 import html
 import io
@@ -15,6 +16,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import subprocess
@@ -182,6 +184,25 @@ def get_keys():
 NODE_PAGE_SIZE = 10
 MAX_FREE_NODE_SCAN = 100
 MAX_NODE_PRICE_DISPLAY_CHARS = 128
+NODE_CURSOR_TTL_SECONDS = 1800
+MAX_NODE_CURSOR_STATES = 1024
+MAX_NODE_CURSOR_LENGTH = 8192
+MAX_NODE_CURSOR_SEEN_KEYS = 10000
+MAX_NODE_PAGE_REQUESTS = 100
+NODE_CURSOR_ERROR = {
+    "ok": False,
+    "status": "invalid_cursor",
+    "error": "Curseur invalide ou expiré.",
+    "output": "Curseur invalide ou expiré.",
+}
+NODE_PAGE_FAILURE = {
+    "ok": False,
+    "status": "page_error",
+    "error": "Impossible de lire la liste des nœuds Sentinel.",
+    "output": "Impossible de lire la liste des nœuds Sentinel.",
+}
+_NODE_CURSOR_LOCK = threading.Lock()
+_NODE_CURSOR_STATES = {}
 
 NODE_PAGE_ERROR_MESSAGES = {
     "command_failed": "Les points de données Sentinel sont indisponibles.",
@@ -336,25 +357,145 @@ def _response_lcd_endpoint(response, request_url):
     return f"https://{parsed.hostname.lower()}"
 
 
+def _valid_node_cursor_token(cursor):
+    return (
+        isinstance(cursor, str)
+        and 0 < len(cursor) <= MAX_NODE_CURSOR_LENGTH
+        and not any(ord(char) < 0x20 or ord(char) == 0x7F for char in cursor)
+        and re.fullmatch(r"[A-Za-z0-9_-]+", cursor) is not None
+    )
+
+
+def _node_cursor_state_expired(state, now):
+    if not isinstance(state, dict):
+        return True
+    expires_at = state.get("expires_at")
+    return not isinstance(expires_at, (int, float)) or expires_at <= now
+
+
+def _store_node_cursor(endpoint, offset, page_key, seen_key_hashes, total):
+    if len(seen_key_hashes) > MAX_NODE_CURSOR_SEEN_KEYS:
+        return None
+    now = time.monotonic()
+    with _NODE_CURSOR_LOCK:
+        expired = [
+            token for token, state in _NODE_CURSOR_STATES.items()
+            if _node_cursor_state_expired(state, now)
+        ]
+        for token in expired:
+            _NODE_CURSOR_STATES.pop(token, None)
+        while len(_NODE_CURSOR_STATES) >= MAX_NODE_CURSOR_STATES:
+            oldest = min(
+                _NODE_CURSOR_STATES,
+                key=lambda token: (
+                    _NODE_CURSOR_STATES[token].get("created_at", 0)
+                    if isinstance(_NODE_CURSOR_STATES[token], dict)
+                    and isinstance(_NODE_CURSOR_STATES[token].get("created_at"), (int, float))
+                    else 0
+                ),
+            )
+            _NODE_CURSOR_STATES.pop(oldest, None)
+        token = secrets.token_urlsafe(32)
+        while token in _NODE_CURSOR_STATES:
+            token = secrets.token_urlsafe(32)
+        _NODE_CURSOR_STATES[token] = {
+            "version": 1,
+            "endpoint": endpoint,
+            "offset": offset,
+            "page_key": page_key,
+            "seen_key_hashes": tuple(sorted(seen_key_hashes)),
+            "total": total,
+            "created_at": now,
+            "expires_at": now + NODE_CURSOR_TTL_SECONDS,
+        }
+    return token
+
+
+def _consume_node_cursor(cursor):
+    if not _valid_node_cursor_token(cursor):
+        return None
+    now = time.monotonic()
+    with _NODE_CURSOR_LOCK:
+        expired = [
+            token for token, state in _NODE_CURSOR_STATES.items()
+            if _node_cursor_state_expired(state, now)
+        ]
+        for token in expired:
+            _NODE_CURSOR_STATES.pop(token, None)
+        state = _NODE_CURSOR_STATES.pop(cursor, None)
+    if (
+        not isinstance(state, dict)
+        or isinstance(state.get("version"), bool)
+        or state.get("version") != 1
+    ):
+        return None
+
+    endpoint = state.get("endpoint")
+    normalized_endpoint = _normalize_lcd_endpoint(endpoint)
+    offset = state.get("offset")
+    page_key = state.get("page_key")
+    seen_hashes = state.get("seen_key_hashes")
+    total = state.get("total")
+    page_key_hash = None
+    if page_key is not None:
+        try:
+            page_key_hash = hashlib.sha256(page_key.encode("utf-8")).hexdigest()
+        except (AttributeError, UnicodeEncodeError):
+            return None
+    if (
+        normalized_endpoint is None
+        or normalized_endpoint != endpoint
+        or isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or offset < MAX_FREE_NODE_SCAN
+        or offset % MAX_FREE_NODE_SCAN != 0
+        or (page_key is not None and (
+            not isinstance(page_key, str)
+            or not page_key
+            or len(page_key) > MAX_NODE_CURSOR_LENGTH
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in page_key)
+        ))
+        or not isinstance(seen_hashes, (tuple, list))
+        or len(seen_hashes) > MAX_NODE_CURSOR_SEEN_KEYS
+        or any(not isinstance(item, str) or re.fullmatch(r"[0-9a-f]{64}", item) is None for item in seen_hashes)
+        or len(set(seen_hashes)) != len(seen_hashes)
+        or (page_key is not None and page_key_hash not in seen_hashes)
+        or (total is not None and (
+            isinstance(total, bool)
+            or not isinstance(total, int)
+            or total < offset
+        ))
+        or (total is not None and page_key is not None and total == offset)
+    ):
+        return None
+    return {
+        "endpoint": normalized_endpoint,
+        "offset": offset,
+        "page_key": page_key,
+        "seen_key_hashes": set(seen_hashes),
+        "total": total,
+    }
+
+
 def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
-    """Read one bounded LCD page; return its selected allowlisted origin."""
+    """Read one bounded LCD page; return pagination and its selected origin."""
     try:
         page_limit = int(limit)
         page_offset = int(offset)
     except (TypeError, ValueError):
-        return None, None, "schema_invalid", None
+        return None, None, None, "schema_invalid", None
     if page_limit < 1 or page_limit > NODE_PAGE_SIZE or page_offset < 0:
-        return None, None, "schema_invalid", None
+        return None, None, None, "schema_invalid", None
     if page_key is not None and (
         not isinstance(page_key, str)
-        or len(page_key) > 8192
-        or any(ord(char) < 0x20 for char in page_key)
+        or len(page_key) > MAX_NODE_CURSOR_LENGTH
+        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in page_key)
     ):
-        return None, None, "schema_invalid", None
+        return None, None, None, "schema_invalid", None
 
     pinned_endpoint = _normalize_lcd_endpoint(endpoint) if endpoint is not None else None
     if endpoint is not None and pinned_endpoint is None:
-        return None, None, "schema_invalid", None
+        return None, None, None, "schema_invalid", None
     candidate_endpoints = (pinned_endpoint,) if pinned_endpoint else SENTINEL_LCD_BASE_URLS
 
     query = {
@@ -419,26 +560,52 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
         nodes = payload.get("nodes") if isinstance(payload, dict) else None
         pagination = payload.get("pagination") if isinstance(payload, dict) else None
         next_key = pagination.get("next_key") if isinstance(pagination, dict) else None
+        total_raw = pagination.get("total") if isinstance(pagination, dict) else None
+        total = None
+        if total_raw is not None:
+            if isinstance(total_raw, bool):
+                total = -1
+            elif isinstance(total_raw, int):
+                total = total_raw
+            elif isinstance(total_raw, str) and len(total_raw) <= 20 and total_raw.isdigit():
+                try:
+                    total = int(total_raw)
+                except ValueError:
+                    total = -1
+            else:
+                total = -1
         if (
             not isinstance(nodes, list)
             or not isinstance(pagination, dict)
             or len(nodes) > page_limit
             or any(not isinstance(node, dict) for node in nodes)
             or (next_key is not None and not isinstance(next_key, str))
+            or (total is not None and (total < 0 or total < page_offset + len(nodes)))
         ):
             last_error_kind = "schema_invalid"
             last_schema_error = last_error_kind
             continue
         if next_key and (
-            len(next_key) > 8192
-            or any(ord(char) < 0x20 for char in next_key)
+            len(next_key) > MAX_NODE_CURSOR_LENGTH
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in next_key)
         ):
             last_error_kind = "schema_invalid"
             last_schema_error = last_error_kind
             continue
-        return nodes, next_key or None, None, response_endpoint
+        try:
+            if next_key:
+                next_key.encode("utf-8")
+        except UnicodeEncodeError:
+            last_error_kind = "schema_invalid"
+            last_schema_error = last_error_kind
+            continue
+        if next_key and total is not None and page_offset + len(nodes) >= total:
+            last_error_kind = "schema_invalid"
+            last_schema_error = last_error_kind
+            continue
+        return nodes, next_key or None, total, None, response_endpoint
 
-    return None, None, last_schema_error or last_error_kind, None
+    return None, None, None, last_schema_error or last_error_kind, None
 
 
 def _node_table(rows):
@@ -451,94 +618,144 @@ def _node_table(rows):
     return "\n".join(lines)
 
 
-def query_nodes(free_only=True, limit=10):
-    """Query active nodes over public LCD endpoints with a strict 100-node cap."""
+def _query_nodes_cursor_error():
+    return NODE_CURSOR_ERROR.copy()
+
+
+def _query_nodes_page_failure():
+    return NODE_PAGE_FAILURE.copy()
+
+
+def query_nodes(free_only=True, limit=10, cursor=None):
+    """Query active nodes in bounded segments, continuing only with a valid cursor."""
+    cursor_state = None
+    if cursor == "":
+        cursor = None
+    if cursor is not None:
+        if not free_only:
+            return _query_nodes_cursor_error()
+        try:
+            cursor_state = _consume_node_cursor(cursor)
+        except Exception:
+            return _query_nodes_cursor_error()
+        if cursor_state is None:
+            return _query_nodes_cursor_error()
+
     try:
         requested_limit = int(limit)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         requested_limit = NODE_PAGE_SIZE
     page_size = min(max(requested_limit, 1), NODE_PAGE_SIZE)
     max_nodes = MAX_FREE_NODE_SCAN if free_only else page_size
     rows = []
     checked = 0
     unknown_prices = 0
-    last_page_size = 0
-    offset = 0
-    page_key = None
-    endpoint = None
-    seen_page_keys = set()
-    while checked < max_nodes:
-        request_size = min(NODE_PAGE_SIZE, max_nodes - checked)
-        items, next_key, error_kind, selected_endpoint = _query_nodes_page(
-            request_size, offset, page_key, endpoint
-        )
-        if items is None:
-            return {
-                "ok": False,
-                "status": "page_error",
-                "error_kind": error_kind,
-                "output": (
-                    f"Erreur de lecture de la page à l’offset {offset}: "
-                    f"{NODE_PAGE_ERROR_MESSAGES[error_kind]} Aucun nœud affiché."
-                ),
-                "nodes_checked": checked,
-            }
-        if endpoint is None:
-            endpoint = selected_endpoint
-        elif selected_endpoint != endpoint:
-            return {
-                "ok": False,
-                "status": "page_error",
-                "error_kind": "schema_invalid",
-                "output": (
-                    f"Erreur de lecture de la page à l’offset {offset}: "
-                    f"{NODE_PAGE_ERROR_MESSAGES['schema_invalid']} Aucun nœud affiché."
-                ),
-                "nodes_checked": 0,
-            }
-        last_page_size = len(items)
-        checked += len(items)
-        for item in items:
-            node = item
-            price_state, price_display = _read_node_prices(node)
-            if free_only:
-                if price_state == "unknown":
-                    unknown_prices += 1
-                    continue
-                if price_state != "free":
-                    continue
-            rows.append((str(node.get("address") or "Adresse indisponible"), price_display,
-                         ", ".join(str(addr) for addr in (node.get("remote_addrs") or [])[:2])))
+    offset = cursor_state["offset"] if cursor_state else 0
+    page_key = cursor_state["page_key"] if cursor_state else None
+    endpoint = cursor_state["endpoint"] if cursor_state else None
+    seen_key_hashes = cursor_state["seen_key_hashes"] if cursor_state else set()
+    expected_total = cursor_state["total"] if cursor_state else None
+    page_requests = 0
+    truncated = False
+    next_cursor = None
 
-        if not free_only or len(items) < request_size:
+    while checked < max_nodes:
+        if page_requests >= MAX_NODE_PAGE_REQUESTS:
+            return _query_nodes_page_failure()
+        page_requests += 1
+        request_size = min(NODE_PAGE_SIZE, max_nodes - checked)
+        try:
+            items, next_key, page_total, _error_kind, selected_endpoint = _query_nodes_page(
+                request_size, offset, page_key, endpoint
+            )
+        except Exception:
+            return _query_nodes_page_failure()
+        if items is None:
+            return _query_nodes_page_failure()
+
+        normalized_endpoint = _normalize_lcd_endpoint(selected_endpoint)
+        if normalized_endpoint is None or (endpoint is not None and normalized_endpoint != endpoint):
+            return _query_nodes_page_failure()
+        endpoint = normalized_endpoint
+
+        if page_total is not None:
+            if expected_total is not None and page_total != expected_total:
+                return _query_nodes_page_failure()
+            expected_total = page_total
+        next_offset = offset + len(items)
+        if expected_total is not None and next_offset > expected_total:
+            return _query_nodes_page_failure()
+        if next_key and expected_total is not None and next_offset >= expected_total:
+            return _query_nodes_page_failure()
+
+        has_more = bool(next_key) or (
+            expected_total is not None and next_offset < expected_total
+        )
+        may_have_more = has_more or (
+            expected_total is None and len(items) == request_size
+        )
+        if may_have_more and not next_key and next_offset <= offset:
+            return _query_nodes_page_failure()
+
+        try:
+            for item in items:
+                node = item
+                price_state, price_display = _read_node_prices(node)
+                if free_only:
+                    if price_state == "unknown":
+                        unknown_prices += 1
+                        continue
+                    if price_state != "free":
+                        continue
+                remote_addrs = node.get("remote_addrs")
+                if not isinstance(remote_addrs, (list, tuple)):
+                    remote_addrs = []
+                rows.append((str(node.get("address") or "Adresse indisponible"), price_display,
+                             ", ".join(str(addr) for addr in remote_addrs[:2])))
+        except Exception:
+            return _query_nodes_page_failure()
+
+        if free_only and next_key:
+            key_hash = hashlib.sha256(next_key.encode("utf-8")).hexdigest()
+            if key_hash in seen_key_hashes:
+                return _query_nodes_page_failure()
+            seen_key_hashes.add(key_hash)
+
+        checked += len(items)
+        if not free_only:
             break
-        if next_key:
-            if next_key in seen_page_keys:
-                return {
-                    "ok": False,
-                    "status": "page_error",
-                    "error_kind": "schema_invalid",
-                    "output": (
-                        f"Erreur de lecture de la page à l’offset {checked}: "
-                        f"{NODE_PAGE_ERROR_MESSAGES['schema_invalid']} Aucun nœud affiché."
-                    ),
-                    "nodes_checked": 0,
-                }
-            seen_page_keys.add(next_key)
-            page_key = next_key
-        else:
-            page_key = None
-        offset = checked
+        if checked >= max_nodes:
+            if checked != max_nodes:
+                return _query_nodes_page_failure()
+            if has_more:
+                try:
+                    next_cursor = _store_node_cursor(
+                        endpoint, next_offset, next_key or None, seen_key_hashes, expected_total
+                    )
+                except Exception:
+                    return _query_nodes_page_failure()
+                if next_cursor is None:
+                    return _query_nodes_page_failure()
+                truncated = True
+            elif expected_total is None and len(items) == request_size:
+                # A full final page without total/next_key cannot prove that the
+                # catalogue ended or that a continuation is valid.
+                return _query_nodes_page_failure()
+            break
+        if not may_have_more:
+            break
+
+        page_key = next_key or None
+        offset = next_offset
 
     if free_only and not rows:
-        truncated = bool(checked >= MAX_FREE_NODE_SCAN and last_page_size == NODE_PAGE_SIZE)
         output = (
             f"Aucun nœud avec tarif explicitement nul vérifié parmi {checked} nœuds consultés. "
             f"Tarifs inconnus: {unknown_prices}; aucun nœud n’est affiché."
         )
         if truncated:
-            output += f" Vérification bornée aux {MAX_FREE_NODE_SCAN} premiers nœuds actifs."
-        return {
+            output += f" Recherche bornée à {MAX_FREE_NODE_SCAN} nœuds; suite disponible via next_cursor."
+        result = {
             "ok": True,
             "status": "no_verified_free_nodes",
             "output": output,
@@ -547,15 +764,17 @@ def query_nodes(free_only=True, limit=10):
             "verified_free_node_count": 0,
             "truncated": truncated,
         }
+        if next_cursor is not None:
+            result["next_cursor"] = next_cursor
+        return result
 
-    truncated = bool(free_only and checked >= MAX_FREE_NODE_SCAN and last_page_size == NODE_PAGE_SIZE)
     if free_only:
         message = f"Nœuds gratuits vérifiés: {len(rows)} sur {checked} nœuds consultés."
         if unknown_prices:
             message += f" Tarifs inconnus ignorés: {unknown_prices}."
         if truncated:
-            message += f" Recherche bornée à {MAX_FREE_NODE_SCAN} nœuds."
-        return {
+            message += f" Recherche bornée à {MAX_FREE_NODE_SCAN} nœuds; suite disponible via next_cursor."
+        result = {
             "ok": True,
             "status": "free_found",
             "output": message + "\n\n" + _node_table(rows),
@@ -564,6 +783,9 @@ def query_nodes(free_only=True, limit=10):
             "verified_free_node_count": len(rows),
             "truncated": truncated,
         }
+        if next_cursor is not None:
+            result["next_cursor"] = next_cursor
+        return result
 
     if not rows:
         return {"ok": True, "status": "ok", "output": "Aucun nœud actif sur cette page.", "nodes_checked": checked}
@@ -1177,9 +1399,14 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/autoconnect/status":
             self._send_json(AUTOCONNECT_STATE)
         elif parsed.path == "/api/nodes":
-            qs = parse_qs(parsed.query)
+            qs = parse_qs(parsed.query, keep_blank_values=True)
             free_only = qs.get("free", ["1"])[0] == "1"
-            self._send_json(query_nodes(free_only=free_only))
+            cursor_values = qs.get("cursor", [])
+            if len(cursor_values) > 1:
+                self._send_json(_query_nodes_cursor_error())
+            else:
+                cursor = cursor_values[0] if cursor_values else None
+                self._send_json(query_nodes(free_only=free_only, cursor=cursor))
         else:
             self._send_json({"error": "Not found"}, status=404)
 
@@ -1205,7 +1432,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"error": "Not found"}, status=404)
 
     def log_message(self, fmt, *args):
-        print(f"[sentinel-webui] {self.address_string()} - {fmt % args}", flush=True)
+        message = re.sub(r"(?i)([?&]cursor=)[^&\s\"']*", r"\1[redacted]", fmt % args)
+        print(f"[sentinel-webui] {self.address_string()} - {message}", flush=True)
 
 
 if __name__ == "__main__":

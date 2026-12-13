@@ -3817,7 +3817,8 @@ class HubHandler(BaseHTTPRequestHandler):
         self._send_method_not_allowed()
 
     def log_message(self, fmt, *args):
-        print(f"[osint-hub] {self.address_string()} - {fmt % args}", flush=True)
+        message = re.sub(r"(?i)([?&]cursor=)[^&\s\"']*", r"\1[redacted]", fmt % args)
+        print(f"[osint-hub] {self.address_string()} - {message}", flush=True)
 
 
 if __name__ == "__main__":

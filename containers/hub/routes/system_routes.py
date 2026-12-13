@@ -103,8 +103,44 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
         return True
     if parsed.path == "/api/sentinel/nodes":
         free = qs.get("free", ["1"])[0]
-        res = A.http_json(f"{A.SENTINEL_URL}/api/nodes?free={urllib.parse.quote(free)}", timeout=50)
-        handler._send_json(res["json"] or {"ok": False, "output": res.get("error", "Erreur Sentinel")})
+        cursor_values = urllib.parse.parse_qs(
+            parsed.query, keep_blank_values=True
+        ).get("cursor", [])
+        if len(cursor_values) > 1:
+            handler._send_json({
+                "ok": False,
+                "status": "invalid_cursor",
+                "error": "Curseur invalide ou expiré.",
+                "output": "Curseur invalide ou expiré.",
+            })
+            return True
+        cursor = cursor_values[0] if cursor_values else ""
+        if cursor and (
+            free != "1"
+            or len(cursor) > 8192
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in cursor)
+            or re.fullmatch(r"[A-Za-z0-9_-]+", cursor) is None
+        ):
+            handler._send_json({
+                "ok": False,
+                "status": "invalid_cursor",
+                "error": "Curseur invalide ou expiré.",
+                "output": "Curseur invalide ou expiré.",
+            })
+            return True
+        target_url = f"{A.SENTINEL_URL}/api/nodes?free={urllib.parse.quote(free)}"
+        if cursor:
+            target_url += f"&cursor={urllib.parse.quote(cursor, safe='')}"
+        res = A.http_json(target_url, timeout=50)
+        if isinstance(res, dict) and isinstance(res.get("json"), dict):
+            handler._send_json(res["json"])
+        else:
+            handler._send_json({
+                "ok": False,
+                "status": "page_error",
+                "error": "Impossible de lire la liste des nœuds Sentinel.",
+                "output": "Impossible de lire la liste des nœuds Sentinel.",
+            })
         return True
     if parsed.path == "/api/sentinel/autoconnect/status":
         res = A.http_json(f"{A.SENTINEL_URL}/api/autoconnect/status", timeout=8)
