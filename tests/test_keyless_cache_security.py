@@ -62,6 +62,14 @@ class KeylessCacheSecurityTests(unittest.TestCase):
         cache.set("synthetic-engine", SYNTHETIC_QUERY, {"label": "scope-b"}, inv_id="synthetic-inv-b")
         cache.set("other-synthetic-engine", SYNTHETIC_QUERY, {"label": "source-b"}, inv_id="synthetic-inv-a")
         cache.set("synthetic-engine", SYNTHETIC_QUERY_2, {"label": "query-b"}, inv_id="synthetic-inv-a")
+        stable_key = cache._scope_and_key(
+            "synthetic-engine", SYNTHETIC_QUERY, "synthetic-inv-a"
+        )[2]
+        reopened = self._cache()
+        self.assertEqual(
+            reopened._scope_and_key("synthetic-engine", SYNTHETIC_QUERY, "synthetic-inv-a")[2],
+            stable_key,
+        )
 
         self.assertIsNone(cache.get("synthetic-engine", SYNTHETIC_QUERY))
         self.assertEqual(
@@ -72,6 +80,7 @@ class KeylessCacheSecurityTests(unittest.TestCase):
             cache.get("synthetic-engine", SYNTHETIC_QUERY, inv_id="synthetic-inv-b"),
             {"label": "scope-b"},
         )
+        cache.set("synthetic-engine", SYNTHETIC_QUERY, {"label": "updated"}, inv_id="synthetic-inv-a")
 
         rows = self._rows()
         keys = [row["query_key"] for row in rows]

@@ -13,8 +13,8 @@ jobs:
     timeout-minutes: 15
     steps:
       # The unit/integration allowlist uses Python's standard library only.
-      # Node and Podman smoke tests skip themselves when those optional tools
-      # or the cached renderer image are unavailable.
+      # Node is pinned below for the JavaScript runtime tests. The isolated
+      # Chromium test may skip only when Podman or its cached image is absent.
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
