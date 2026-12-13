@@ -1,6 +1,6 @@
 # 01 — Sommaire Maître : Inventaire Exhaustif des Fichiers, Modules & Services
 
-Ce document constitue le **point d'entrée cartographique** du projet `osint-hub` (stack OSINT isolée V2, **10 conteneurs** Podman *rootless*, 100 % portable). Il est conçu pour permettre à un **agent IA de développement** de localiser instantanément le fichier exact à lire ou modifier.
+Ce document constitue le point d'entrée cartographique du projet `osint-hub`. `compose.yml` déclare **12 services** : le profil `light` en démarre 9, et le profil `full` ajoute SpiderFoot, ArchiveBox et Portainer. Neuf images utilisent des Containerfiles du projet; trois services utilisent des images amont.
 
 ---
 
@@ -20,14 +20,14 @@ Ce document constitue le **point d'entrée cartographique** du projet `osint-hub
 ```text
 osint/
 ├── README.md                                  # Guide de démarrage rapide (1 commande)
-├── compose.yml                                # Orchestration déclarative des 9 conteneurs & limites RAM
+├── compose.yml                                # Orchestration déclarative de 12 services (9 light + 3 full)
 ├── osint-stack.sh                             # CLI maître portable (up/down/status/export-images/import-images)
 ├── sentinel-entrypoint.sh                     # Entrypoint du conteneur sentinel-dvpn (Kill Switch + Auto-VPN + WebUI)
 ├── .env.example                               # Modèle des variables d'environnement portables
 ├── .env                                       # [GÉNÉRÉ AU RUNTIME] UID, socket Podman, labels SELinux, ports
 ├── .gitignore                                 # Exclusions Git (données runtime, clés, archives, images tar)
 │
-├── containers/                                # Sources des 6 images construites localement
+├── containers/                                # Sources des 9 images construites localement
 │   ├── hub/                                   # [SERVICE #5] OSINT Command Center (:8090) — Python 3.11 stdlib pur
 │   │   ├── Containerfile                      # Image python:3.11-alpine (zéro dépendance pip, mem_limit: 128m)
 │   │   ├── app.py                             # Serveur HTTP ThreadingHTTPServer, dispatcher async (/api/actions/dispatch), orchestrateur OSINT & API REST
@@ -48,7 +48,7 @@ osint/
 │   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
 │   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
 │   │   ├── tor_control.py                     # LOT 1 : client asyncio ControlPort Tor (SIGNAL NEWNYM, cooldown 10 s) + rotation sur 403/429
-│   │   ├── keyless_cache.py                   # LOT 1 : cache SQLite WAL keyless_cache.db (TTL par source) + file backoff exponentiel
+│   │   ├── keyless_cache.py                   # Cache SQLite versionnée, clé de requête HMAC, payload JSON en clair, TTL/purge par dossier
 │   │   ├── keyless_providers.py               # LOT 3 : 6 sources Clearnet zero-key (InternetDB, crt.sh, Wayback, RIPEstat, DoH, OTX)
 │   │   ├── connector_result.py                # LOT 2/5 : contrat ConnectorResult + ingestion native Coffre/SSE
 │   │   ├── vault_storage.py                   # LOT 5 : couche pure d'accès SQLite (WAL) extraite de vault.py
@@ -67,11 +67,11 @@ osint/
 │   │   ├── data/warning_lists.json            # Spec V2 §1.1/§6 : listes d'alerte (CDN/ASN, résolveurs, e-mails génériques, favicons par défaut, hébergeurs mutualisés, émetteurs TLS)
 │   │   ├── warning_matcher.py                 # Spec V2 §1.1 : matching O(1) pré-compilé (CIDR ipaddress) avant insertion Coffre -> shared_infrastructure + warning_reason + tag qual:shared_infra
 │   │   ├── triage_service.py                  # Spec V2 §2 : triage binaire pending/validated/rejected, SSE triage.item_queued/item_resolved/pipeline_done, actions post-validation (archive forensique, pipeline réseau passif)
-│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp) exposant 17 outils OSINT + 4 resources xdptdr:// (dont osint_explain_investigation, osint_parse_entropy, osint_get_portrait)
+│   │   ├── mcp_server.py                      # Passerelle JSON-RPC 2.0 MCP (/api/mcp): 17 outils et 4 resources; calls/read sous token+scope
 │   │   ├── index.html                         # Coque HTML modulaire (≤ 500 lignes) : Topbar, Rail gauche, Investigation 3 blocs, Coffre & Archives, Rail droit
 │   │   └── static/                            # Interface orientée composants (zéro bundler, live-mounted, ≤ 500 lignes par fichier)
 │   │       ├── css/                           # 01-base.css, 02-layout.css, 03-investigation.css, 04-vault-graph.css
-│   │       └── js/                            # 00-templates.js, 01-core.js (NAV_STATE), 02-health-sentinel.js, 03-dossiers-tools.js, 03b-quick-tools.js, 04-vault-tree.js, 05-vault-page.js, 06-graph-timeline.js, 07-search-bar.js, 07b-search-runner.js, 07c-async-actions.js (SSE & actions async), 08-personal-tree.js, 09-native-tree.js, 10-native-feed.js, 11-events-init.js
+│   │       └── js/                            # 00-templates.js, 01-core.js, 02-health-sentinel.js, 03-dossiers-tools.js, 03b-quick-tools.js, 03c-operations-tools.js, 04-vault-tree.js, 05-vault-page.js, 06-graph-timeline.js, 07-search-bar.js, 07a-investigation-outcome.js, 07b-search-runner.js, 07c-async-actions.js, 08-personal-tree.js, 09-native-tree.js, 10-native-feed.js, 11-events-init.js
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
 │   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
@@ -115,41 +115,14 @@ osint/
 │       └── provider-config.yaml               # sources subfinder 100 % passives sans clé
 │       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
-├── tests/                                     # 25 suites unitaires stdlib (`python3 -m unittest discover -s tests -v`)
-│   ├── test_taxonomy.py
-│   ├── test_tree_engine.py
-│   ├── test_vault_integrity.py
-│   ├── test_api_contracts.py
-│   ├── test_chrono_and_deep_sources.py        # Tests V2 (Deep Web, Dark Web .onion v3, Chrono-OSINT, E.164, Arbitrage & MCP)
-│   ├── test_entropy_and_axes.py               # Tests Spec 06 (Compilateur d'Entropie, Profils Probabilistes, Pivot 6 axes & Portrait)
-│   ├── test_flux_chips_and_delta.py           # Spec 06 UX : display_chips, mode incrémental inv_id/append_tokens, anti-faux-positifs nominatifs
-│   ├── test_investigate_single_flight.py      # Verrou non bloquant 1 recherche max à la fois (409 busy)
-│   ├── test_modular_ui.py                     # Contrat front-end modulaire (≤ 500 lignes/fichier, NAV_STATE anti-saut d'onglet, intégrité /static/)
-│   ├── test_term_index_loop.py                # Spec 06 boucle de termes : « 68 000 » -> 68000 -> Colmar/Haut-Rhin, term_index, expansion des requêtes
-│   ├── test_raw_extractor.py                  # Lot 2 : nettoyage HTML, validation Luhn/mod97, entités composées & score contextuel S_ctx
-│   ├── test_pivot_playbooks.py                # Lot 3 : matrice des playbooks multi-connecteurs & déduplication pivot_queue
-│   └── test_async_actions_sse.py              # Lot 4 : POST /api/actions/dispatch (jamais 409), triage serveur & bus SSE borné (maxlen=256)
-│   # --- Amélioration autonome LOT 1-8 (8 nouvelles suites) ---
-│   ├── test_tor_control_and_cache.py          # LOT 1 : NEWNYM (250 OK, cooldown 10 s), cache WAL TTL, backoff 403/429
-│   ├── test_darkweb_keyless.py                # LOT 2 : .onion v3, ConnectorResult, résilience moteurs, routage hub
-│   ├── test_keyless_providers.py              # LOT 3 : 6 sources zero-key mockées, cache, rotation Tor sur 403
-│   ├── test_socmint_keyless.py                # LOT 4 : signatures lite, semaphore, use_tor, enum e-mail passif
-│   ├── test_connector_registry.py             # LOT 5 : découverte plugins, priorité zero-key, vault_storage
-│   ├── test_renderer_singlefile.py            # LOT 6 : SingleFile gzip+SHA-256, /inspect-local, profils compose
-│   ├── test_zero_key_pivot.py                 # LOT 7 : playbook zero_key_auto_pivot + confiance agrégée
-│   └── test_netrecon_parser.py                # LOT 8 : JSONL httpx -> ConnectorResult -> raw_extractor/Coffre
-│   │   ├── test_control_api_ui_sync.py              # §1 Sprint 2 : /api/v1/control/* + UIController + synchro SSE control.* + pivots bornés + opsec_router
-│   │   ├── test_mcp_control_plane.py                # §1.5 Sprint 3 : MCP resources xdptdr://, 8 outils de contrôle, scopes, audit
-│   │   ├── test_worker_adapters.py                  # §3 Sprint 4 : adaptateurs BaseConnector des workers + enveloppe §3.2 + SSE connector.*
-│   │   ├── test_forensic_custody_chain.py            # §5/§6 Sprint 6 : evidence_sealer.py (custody chain) + opsec_router fail-closed
-│   │   ├── test_facades.py                          # §2 Sprint 1 : façades de ré-exportation (routes/, vault_*.py, tree_*.py, taxonomy_rules.json)
-│   │   ├── test_v2_triage_warnings.py               # Spec V2 §1/§2 : warning_lists, colonnes triage, triage_service, routes /api/vault/triage/*
-│   │   ├── test_v2_passive_pipeline.py              # Spec V2 §3-§8 : dorks SearXNG, DoH SPF/tokens/MX, breaker crt.sh->certspotter, RIPEstat, RDAP, registres légaux, Wayback fichiers oubliés, pipeline passif, socmint zero_touch, darkweb ETH/mmh3/PGP
-│   │   ├── test_v2_correlation_mcp.py               # Spec V2 §10 : arêtes CORRELATED_BY_ARTIFACT + filtre MCP validated-only
-│   │   └── test_reliability_fixes.py                # Fiabilité : garde-fou HTTP 500, étapes isolées + dossier précoce, refus persistés à la relance, save-now, pause/reprise auto-pivot, health isolé + stack_profile
-│
-├── docs/                                      # Documentation complète (1 sommaire + 4 facettes)
-│   ├── README.md                              # Index des 5 documentations
+├── .github/workflows/synthetic-tests.yml      # CI sur l'allowlist de tests synthétiques
+├── tests/                                     # Tests unittest; commande CI sûre: `python3 tests/run_ci.py`
+│   ├── run_ci.py                              # Allowlist revue + garde réseau loopback et SQLite temporaire
+│   ├── ci_network_guard.py                    # Refuse DNS/connexions externes et SQLite hors tempdir
+│   ├── test_ci_network_guard.py               # Régressions du runner CI
+│   └── test_*.py                              # Modules unitaires et d’intégration; liste exacte via `rg --files tests -g 'test*.py'`
+├── docs/                                      # Index et 5 documents de référence
+│   ├── README.md                              # Index des documents 01 à 05
 │   ├── 01_SOMMAIRE_FICHIERS_ET_DOSSIERS.md    # [CE FICHIER] Sommaire maître & inventaire
 │   ├── 02_GUIDE_FORMATION_HUMAINS.md          # Facette 1 : Exploitation, UX/UI & Méthodologie OSINT
 │   ├── 03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md   # Facette 2 : Architecture, Invariants, API REST & MCP
@@ -157,18 +130,19 @@ osint/
 │   └── 05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md # Facette 4 : Podman, dVPN, micro-services & HMAC
 │
 └── [DONNÉES PERSISTANTES AU RUNTIME — PORTABLES PAR COPIER-COLLER]
-    ├── hub-data/                              # osint_vault.db (WAL+FTS5+term_index), keyless_cache.db (LOT 1), investigations.json, vault_secret.key (0600), api_keys.json (0600), archives/, snapshots/ (LOT 6)
+    ├── hub-data/                              # osint_vault.db (WAL+FTS5+term_index), keyless_cache.db (WAL; payloads en clair, TTL/purge par dossier), investigations.json, vault_secret.key (0600), api_keys.json (0600), archives/, snapshots/ (LOT 6)
     ├── spiderfoot-data/                       # Base SQLite SpiderFoot, logs, cache
     ├── searxng-data/                          # settings.yml (format JSON activé)
     ├── archivebox-data/                       # Snapshots ArchiveBox (Readability + Wget + SQLite)
     ├── sentinel-data/                         # Clés keyring Sentinel, profils VPN
     ├── portainer-data/                        # Configuration Portainer CE
-    └── images/                                # [OPTIONNEL] Archives .tar d'images exportées (mode air-gapped)
+    ├── .secrets/searxng.env                     # [LOCAL, 0600] Secret SearXNG ignoré par Git
+    └── images/                                # [OPTIONNEL] Jusqu’à 12 archives .tar pour transfert hors-ligne
 ```
 
 ---
 
-## 3. Cartographie des 10 services, ports, réseau et budgets mémoire
+## 3. Cartographie des 12 services, ports, réseaux et budgets mémoire
 
 | # | Service (`compose.yml`) | Conteneur | Image | Mode réseau | Port(s) | RAM (`mem_limit`) | Persistance |
 | :-: | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
@@ -181,9 +155,9 @@ osint/
 | 7 | `headless-renderer` | `osint-renderer` | `localhost/osint-renderer:local` | `service:sentinel-dvpn` | `8092` (interne uniquement) | `384m` (`shm: 256m`) | `tmpfs:/tmp` |
 | 8 | `doc-forensics` | `osint-forensics` | `localhost/osint-forensics:local` | `service:sentinel-dvpn` | `8093` (interne uniquement) | `128m` | `tmpfs:/tmp` |
 | 9 | `osint-tor` | `osint-tor` | `localhost/osint-tor:local` | `service:sentinel-dvpn` | `9050` (SOCKS5 interne uniquement) | `96m` (`read_only`) | `tmpfs:/var/lib/tor` |
-| 10 | `portainer` | `osint-portainer` | `docker.io/portainer/portainer-ce:latest` | Bridge local | `127.0.0.1:9000` | — | `./portainer-data` |
 | 10 | `darkweb` | `osint-darkweb` | `localhost/osint-darkweb:local` | `service:sentinel-dvpn` | `8094` (interne uniquement) | `128m` | `tmpfs:/tmp` |
 | 11 | `netrecon` | `osint-netrecon` | `localhost/osint-netrecon:local` | `service:sentinel-dvpn` | `8095` (interne uniquement) | `96m` | `tmpfs:/tmp` |
+| 12 | `portainer` | `osint-portainer` | `docker.io/portainer/portainer-ce:latest` | Bridge local | `127.0.0.1:9000` | — | `./portainer-data` |
 
 > **Profils Compose (LOT 6)** : `spiderfoot`, `archivebox` et `portainer` portent `profiles: ["full"]` — le démarrage standard (`./osint-stack.sh`) ne lance que le cœur léger (hub, sentinel, searxng, darkweb, socmint, renderer, forensics, tor, netrecon) ; `./osint-stack.sh up full` (ou `STACK_PROFILE=full`) ajoute les services lourds.
 
