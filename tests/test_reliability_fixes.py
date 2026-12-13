@@ -472,10 +472,18 @@ class TestSearxFallbackAndAutopivotReliability(ReliabilityTestBase):
         self.assertTrue(res["fallback_used"])
         self.assertTrue(any('"' in q for q in seen_queries))
         self.assertTrue(any('"' not in q for q in seen_queries))
-        # Seul le résultat contenant le nom complet est conservé (filter_name_collisions actif)
-        self.assertEqual(res["count"], 1)
-        self.assertEqual(res["results"][0]["url"], "https://exemple.fr/solene-anguenot")
-        self.assertEqual(res["dropped_name_collisions"], 1)
+        # Le résultat partiel reste visible avec un statut ambigu explicite.
+        self.assertEqual(res["count"], 2)
+        self.assertEqual(res["dropped_name_collisions"], 0)
+        self.assertEqual(
+            [result["url"] for result in res["results"]],
+            [
+                "https://exemple.fr/solene-anguenot",
+                "https://exemple.fr/solene-martin",
+            ],
+        )
+        self.assertEqual(res["results"][0]["identity_match"], "name_match")
+        self.assertEqual(res["results"][1]["identity_match"], "ambiguous")
 
     def test_searxng_search_sends_forwarded_headers(self):
         captured = {}
