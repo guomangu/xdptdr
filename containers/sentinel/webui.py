@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 import gzip
 import html
 import io
+import ipaddress
 import json
 import os
 import re
@@ -29,8 +30,13 @@ CLI_BIN = os.environ.get("SENTINEL_CLI_BIN", "dvpncli")
 SENTINEL_HOME = os.environ.get("SENTINEL_HOME", "/root/.sentinelcli")
 WEB_PORT = int(os.environ.get("SENTINEL_WEB_PORT", "3845"))
 AUTO_CONNECT_VPN = os.environ.get("AUTO_CONNECT_VPN", "true").lower() == "true"
-RPC_HOSTS = ["sentinel-rpc.polkachu.com", "fullrpc-sentinel.busurnode.com", "rpc.sentinel.co", "www.vpngate.net"]
-RPC_ADDRS = ",".join(f"https://{h}:443" for h in RPC_HOSTS[:3])
+SENTINEL_RPC_HOSTS = (
+    "sentinel-rpc.polkachu.com",
+    "fullrpc-sentinel.busurnode.com",
+    "rpc.sentinel.co",
+)
+VPNGATE_HOSTS = ("www.vpngate.net",)
+RPC_ADDRS = ",".join(f"https://{host}:443" for host in SENTINEL_RPC_HOSTS)
 VPNGATE_API = "https://www.vpngate.net/api/iphone/"
 
 # These public LCD providers and the official redirect target are listed in
@@ -845,24 +851,26 @@ def start_autoconnect(country="", max_attempts=7):
     return {"ok": True, "started": True, "message": f"Connexion automatique lancée (jusqu'à {max_attempts} essais).", "state": AUTOCONNECT_STATE}
 
 
+def _resolve_ipv4_hosts(hosts, port):
+    """Resolve one static egress host class for TCP rules, without logging addresses."""
+    ips = set()
+    for host in hosts:
+        try:
+            for record in socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM):
+                ip = ipaddress.ip_address(record[4][0])
+                if isinstance(ip, ipaddress.IPv4Address):
+                    ips.add(str(ip))
+        except Exception:
+            # Missing DNS answers fail closed: no destination rule is created.
+            continue
+    return sorted(ips)
+
+
 def set_killswitch(enable=True):
     if enable:
-        rpc_ips = set()
-        for host in RPC_HOSTS:
-            try:
-                for r in socket.getaddrinfo(host, 443, socket.AF_INET):
-                    rpc_ips.add(r[4][0])
-            except Exception:
-                pass
-        rpc_ips = sorted(rpc_ips)
-        lcd_ips = set()
-        for host in SENTINEL_LCD_HOSTS:
-            try:
-                for r in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
-                    lcd_ips.add(r[4][0])
-            except Exception:
-                pass
-        lcd_ips = sorted(lcd_ips)
+        sentinel_rpc_ips = _resolve_ipv4_hosts(SENTINEL_RPC_HOSTS, 443)
+        vpngate_ips = _resolve_ipv4_hosts(VPNGATE_HOSTS, 443)
+        lcd_ips = _resolve_ipv4_hosts(SENTINEL_LCD_HOSTS, 443)
         cmds = [
             ["iptables", "-F", "OUTPUT"],
             ["iptables", "-P", "OUTPUT", "DROP"],
@@ -875,10 +883,11 @@ def set_killswitch(enable=True):
             ["iptables", "-A", "OUTPUT", "-d", "10.0.0.0/8", "-j", "ACCEPT"],
             ["iptables", "-A", "OUTPUT", "-d", "172.16.0.0/12", "-j", "ACCEPT"],
             ["iptables", "-A", "OUTPUT", "-d", "192.168.0.0/16", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", "26657", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", "9090", "-j", "ACCEPT"],
         ]
-        for ip in rpc_ips:
+        for ip in sentinel_rpc_ips:
+            for port in (26657, 9090, 443):
+                cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"])
+        for ip in vpngate_ips:
             cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
         for ip in lcd_ips:
             cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
