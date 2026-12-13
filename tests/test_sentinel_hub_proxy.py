@@ -117,6 +117,7 @@ class SentinelHubCursorProxyTests(unittest.TestCase):
             "json_invalid",
             "schema_invalid",
             "internal_error",
+            "upstream_error",
         ):
             with self.subTest(error_kind=error_kind):
                 upstream = {
