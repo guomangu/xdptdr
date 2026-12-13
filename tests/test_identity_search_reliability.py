@@ -83,7 +83,13 @@ class TestSyntheticBirthDateScoring(unittest.TestCase):
         self.assertLess(result["anchor_score"], 0.85)
 
     def test_concordant_birth_date_can_reach_direct_threshold(self):
-        for source_date in ("23/04/1991", "23.04.1991", "23-04-1991", "1991-04-23"):
+        for source_date in (
+            "23/04/1991",
+            "23.04.1991",
+            "23-04-1991",
+            "1991-04-23",
+            "23 avril 1991",
+        ):
             with self.subTest(source_date=source_date):
                 result = self._classify(
                     f"Née le {source_date}. Ingénieure à Nantes. Équipe fictive Nova Atelier."
