@@ -6,7 +6,9 @@ SENTINEL_KEY_NAME="${SENTINEL_KEY_NAME:-osint-free-user}"
 SENTINEL_KEY_PASSPHRASE="${SENTINEL_KEY_PASSPHRASE:-12345678}"
 SENTINEL_WEB_PORT="${SENTINEL_WEB_PORT:-3845}"
 KILLSWITCH_ENABLED="${KILLSWITCH_ENABLED:-true}"
-# Keep this static list in sync with webui.py's SENTINEL_LCD_HOSTS.
+# Keep these static host lists in sync with webui.py.
+SENTINEL_RPC_HOSTS="sentinel-rpc.polkachu.com fullrpc-sentinel.busurnode.com rpc.sentinel.co"
+VPNGATE_HOSTS="www.vpngate.net"
 SENTINEL_LCD_HOSTS="lcd.sentinel.co api-sentinel.busurnode.com api.sentinel.validatus.com sentinel-rest.publicnode.com sentinel-api.polkachu.com api.sentineldao.com fullapi-sentinel.busurnode.com"
 
 # Détection du binaire Sentinel CLI (dvpncli dans l'image officielle GHCR, ou sentinelcli)
@@ -42,33 +44,24 @@ fi
 # Aucun trafic sortant vers Internet ne peut fuiter hors d'un tunnel VPN actif (wg+/awg+/tun+/hyst+)
 apply_killswitch() {
     echo "[*] Activation du Kill Switch strict (iptables)..."
-    # Résolution des IPs des serveurs RPC Sentinel + annuaire VPN Gate avant verrouillage OUTPUT DROP
-    RPC_IPS="$(python3 -c '
-import socket
-hosts = ["rpc.sentinel.co", "fullrpc-sentinel.busurnode.com", "sentinel-rpc.polkachu.com", "www.vpngate.net"]
-ips = set()
-for h in hosts:
-    try:
-        for r in socket.getaddrinfo(h, 443, socket.AF_INET):
-            ips.add(r[4][0])
-    except Exception:
-        pass
-print(" ".join(sorted(ips)))
-' 2>/dev/null || true)"
-
-    # Résolution séparée des LCD Sentinel documentés + cible de redirection HTTPS, avant OUTPUT DROP.
-    LCD_IPS="$(SENTINEL_LCD_HOSTS="${SENTINEL_LCD_HOSTS}" python3 -c '
+    # Résoudre les trois classes d'hôtes avant le verrouillage; une erreur DNS
+    # laisse simplement la classe concernée sans règle de destination.
+    resolve_ipv4_hosts() {
+        HOSTS="$1" python3 -c '
 import os, socket
-hosts = os.environ.get("SENTINEL_LCD_HOSTS", "").split()
 ips = set()
-for host in hosts:
+for host in os.environ.get("HOSTS", "").split():
     try:
         for result in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
             ips.add(result[4][0])
-    except Exception:
-        pass
+    except OSError:
+        continue
 print(" ".join(sorted(ips)))
-' 2>/dev/null || true)"
+' 2>/dev/null || true
+    }
+    RPC_IPS="$(resolve_ipv4_hosts "${SENTINEL_RPC_HOSTS}")"
+    VPNGATE_IPS="$(resolve_ipv4_hosts "${VPNGATE_HOSTS}")"
+    LCD_IPS="$(resolve_ipv4_hosts "${SENTINEL_LCD_HOSTS}")"
 
     iptables -F OUTPUT 2>/dev/null || true
     iptables -P OUTPUT DROP
@@ -92,10 +85,15 @@ print(" ".join(sorted(ips)))
     iptables -A OUTPUT -d 172.16.0.0/12 -j ACCEPT
     iptables -A OUTPUT -d 192.168.0.0/16 -j ACCEPT
 
-    # Accès minimal aux ports RPC/gRPC du réseau blockchain Sentinel pour lister les nœuds
-    iptables -A OUTPUT -p tcp --dport 26657 -j ACCEPT
-    iptables -A OUTPUT -p tcp --dport 9090 -j ACCEPT
+    # Accès RPC/gRPC seulement aux serveurs RPC Sentinel résolus.
     for ip in ${RPC_IPS}; do
+        iptables -A OUTPUT -d "${ip}" -p tcp --dport 26657 -j ACCEPT
+        iptables -A OUTPUT -d "${ip}" -p tcp --dport 9090 -j ACCEPT
+        iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT
+    done
+
+    # VPN Gate est joignable uniquement en HTTPS pour son annuaire.
+    for ip in ${VPNGATE_IPS}; do
         iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT
     done
 
@@ -104,7 +102,7 @@ print(" ".join(sorted(ips)))
         iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT
     done
 
-    echo "[+] Kill Switch ACTIF : tout trafic hors tunnel VPN est bloqué (RPC Sentinel autorisé: ${RPC_IPS:-aucun})."
+    echo "[+] Kill Switch ACTIF : trafic hors tunnel bloqué; seuls les hôtes RPC, VPN Gate et LCD configurés ont des exceptions HTTPS/RPC."
 }
 
 if [ "${KILLSWITCH_ENABLED}" = "true" ]; then
