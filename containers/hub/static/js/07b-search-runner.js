@@ -119,7 +119,6 @@ async function fluxComplete(forceRelaunch = false) {
       pushCmdLog(`[WARN] ${res.error || 'erreur'}`);
       return;
     }
-    renderInvestigationOutcome(res);
     // Erreurs isolées côté serveur : la recherche a continué malgré tout (dossier sauvegardé)
     if (Array.isArray(res.errors) && res.errors.length) {
       pushCmdLog(`[WARN] ${res.errors.length} erreur(s) isolée(s), recherche poursuivie : ${res.errors.join(' | ')}`);
@@ -130,6 +129,7 @@ async function fluxComplete(forceRelaunch = false) {
     HubState.invId = inv.id || HubState.invId;
     HubState.invTarget = inv.target || target;
     _activeInv = {id: HubState.invId, target: HubState.invTarget, searxng_results: inv.searxng_results || []};
+    renderInvestigationOutcome(res);
     HubState.tokens.forEach(t => { if (t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0) HubState.appliedTokens.push(t.token); });
     const inp = document.getElementById('flux-input');
     if (inp) inp.value = '';
@@ -274,6 +274,8 @@ async function fluxLoadInv(invId, opts) {
     // Marquer les tokens déjà présents dans le dossier comme appliqués (évite de tout ré-envoyer en append_tokens)
     HubState.appliedTokens = HubState.tokens.filter(t => t.mode !== 'exclude').map(t => t.token);
     if (typeof syncExecutedQueries === 'function') syncExecutedQueries(inv.id);
+    if (typeof renderInvestigationOutcome === 'function') renderInvestigationOutcome({search_status: 'not_run', enrichment_status: 'not_run'});
+    if (typeof loadContactReviews === 'function') await loadContactReviews(inv.id);
     const inp = document.getElementById('flux-input');
     if (inp) inp.value = '';
     const nfq = document.getElementById('native-filter-q');
