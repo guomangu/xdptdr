@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T10:28:04+01:00_
+_Dernière mise à jour : 2026-12-13T10:35:45+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T10:28:04+01:00)
-  - Correctif SearXNG intégré: préflight `/config` avant cache/recherche, REST 503 et MCP/direct en échec fermé si moteur demandé absent/inactif, filtrage strict des résultats/cache sur moteurs sélectionnés. Les defaults versionnés activent Mojeek/Startpage; la clé SearXNG n’a pas changé. Validation main après fusion: tests ciblés 27/27, CI 156/156, compileall, py_compile, diff-check, YAML valide et build Hub rootless Docker `--network=none --pull=never` réussi avec healthcheck. `/config` runtime n’a pas été vérifié en réseau none (conteneur SearXNG arrêté immédiatement); aucun runtime ni recherche d’identité n’a été laissé actif. Reste la vérification d’activation et l’essai API temporaire sur bridge DNS normal, puis validation stricte de la source; aucun contact attribué à ce stade.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T10:35:45+01:00)
+  - Sélection API vérifiée en live via `/config` côté hôte et Hub: google cse, Mojeek et Startpage étaient actifs et le préflight est passé. Deux variantes d’ordre du nom ont été recherchées avec DOB, enrichissements externes coupés et uniquement ces trois moteurs sélectionnés. Résultat: 0 source; Google CSE `too many requests`, Mojeek `access denied`, Startpage `CAPTCHA`; aucune coordonnée attribuable. Réseau, Hub, SearXNG, image et stockage temporaires supprimés. Reste à reprendre via le chemin de sortie prévu par la stack (Sentinel dVPN) ou un moteur alternatif actif, puis valider strictement la source; ne pas relâcher la DOB.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
