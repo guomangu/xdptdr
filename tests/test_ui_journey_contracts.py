@@ -110,6 +110,21 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("citation", self.js)
         self.assertRegex(self.js, re.compile(r"aria-label[^\n]{0,120}(?:valider|refuser|triage)", re.IGNORECASE))
 
+    def test_partial_dossier_deletion_announces_retained_data_accessibly(self):
+        self.assertIn("toast", self.elements)
+        _, toast = self.elements["toast"]
+        self.assertEqual(toast.get("role"), "status")
+        self.assertEqual(toast.get("aria-live"), "polite")
+        self.assertEqual(toast.get("aria-atomic"), "true")
+
+        delete_script = (HUB_DIR / "static" / "js" / "03-dossiers-tools.js").read_text(encoding="utf-8")
+        self.assertIn("res.complete === false || res.partial === true", delete_script)
+        self.assertIn("toast(partialDossierDeleteNotice(res), 10000)", delete_script)
+        self.assertIn("Dossier supprimé localement, mais la purge est partielle", delete_script)
+        self.assertIn("retained_external_archives", delete_script)
+        self.assertIn("retained_shared_snapshots", delete_script)
+        self.assertIn("Dossier supprimé.", delete_script)
+
     def test_save_resume_and_stop_controls_have_existing_actions(self):
         self.assertIn("btn-save-dossier", self.elements)
         self.assertIn("btn-stop-live-scan", self.elements)

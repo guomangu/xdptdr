@@ -165,9 +165,46 @@ async function deleteDossier(id) {
     toast((res && res.error) || 'La suppression du dossier a échoué.');
     return res;
   }
-  toast('Dossier supprimé.');
+  if (res.complete === false || res.partial === true) {
+    toast(partialDossierDeleteNotice(res), 10000);
+  } else {
+    toast('Dossier supprimé.');
+  }
   loadDossiers();
   return res;
+}
+
+function partialDossierDeleteNotice(res) {
+  const warning = typeof res.warning === 'string' ? res.warning.trim() : '';
+  if (warning) {
+    return `Dossier supprimé localement, mais la purge est partielle : ${warning.slice(0, 360)}`;
+  }
+
+  const retained = [];
+  const count = value => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  };
+  const externalCount = count(res.retained_external_archives);
+  const snapshotCount = count(res.retained_shared_snapshots);
+  if (externalCount) {
+    retained.push(`${externalCount} archive(s) déjà envoyée(s) à ArchiveBox restent conservée(s).`);
+  }
+  if (snapshotCount) {
+    retained.push(`${snapshotCount} snapshot(s) partagé(s) restent conservé(s).`);
+  }
+
+  const reasons = new Set(Array.isArray(res.partial_reasons) ? res.partial_reasons : []);
+  if (!externalCount && reasons.has('archivebox_external_retained')) {
+    retained.push('Les archives déjà envoyées à ArchiveBox restent conservées.');
+  }
+  if (!snapshotCount && reasons.has('renderer_snapshot_shared_retained')) {
+    retained.push('Des snapshots référencés par d’autres dossiers restent conservés.');
+  }
+  if (!retained.length) {
+    retained.push('Des éléments externes ou partagés restent conservés.');
+  }
+  return `Dossier supprimé localement, mais la purge est partielle : ${retained.join(' ')}`;
 }
 
 // --- Outils connectés ---

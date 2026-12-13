@@ -1,12 +1,13 @@
 let currentHealth = null;
 let currentLinkedSfId = null;
 
-function toast(msg) {
+function toast(msg, durationMs = 3600) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.style.display = 'block';
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3600);
+  const duration = Number.isFinite(durationMs) ? Math.min(12000, Math.max(3600, durationMs)) : 3600;
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, duration);
 }
 
 function esc(s) {
