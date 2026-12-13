@@ -160,9 +160,9 @@ def get_vpn_interfaces():
 def get_killswitch_status():
     res = run_cmd(["iptables", "-S", "OUTPUT"], timeout=5)
     if not res["ok"]:
-        return {"active": False, "rules": res["stderr"]}
+        return {"active": False, "rules": "", "ok": False}
     active = "-P OUTPUT DROP" in res["stdout"]
-    return {"active": active, "rules": res["stdout"]}
+    return {"active": active, "rules": res["stdout"], "ok": True}
 
 
 def get_public_ip():
@@ -867,38 +867,49 @@ def _resolve_ipv4_hosts(hosts, port):
 
 
 def set_killswitch(enable=True):
-    if enable:
-        sentinel_rpc_ips = _resolve_ipv4_hosts(SENTINEL_RPC_HOSTS, 443)
-        vpngate_ips = _resolve_ipv4_hosts(VPNGATE_HOSTS, 443)
-        lcd_ips = _resolve_ipv4_hosts(SENTINEL_LCD_HOSTS, 443)
-        cmds = [
-            ["iptables", "-F", "OUTPUT"],
-            ["iptables", "-P", "OUTPUT", "DROP"],
-            ["iptables", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-o", "wg+", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-o", "awg+", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-o", "tun+", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-o", "hyst+", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-d", "10.0.0.0/8", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-d", "172.16.0.0/12", "-j", "ACCEPT"],
-            ["iptables", "-A", "OUTPUT", "-d", "192.168.0.0/16", "-j", "ACCEPT"],
-        ]
-        for ip in sentinel_rpc_ips:
-            for port in (26657, 9090, 443):
-                cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"])
-        for ip in vpngate_ips:
-            cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
-        for ip in lcd_ips:
-            cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
-    else:
-        cmds = [
-            ["iptables", "-F", "OUTPUT"],
-            ["iptables", "-P", "OUTPUT", "ACCEPT"],
-        ]
-    for c in cmds:
-        run_cmd(c, timeout=5)
-    return get_killswitch_status()
+    failure = {"ok": False, "active": False, "error": "Impossible d'appliquer le kill switch."}
+    try:
+        if enable:
+            # Resolve all static destinations before closing outbound traffic.
+            sentinel_rpc_ips = _resolve_ipv4_hosts(SENTINEL_RPC_HOSTS, 443)
+            vpngate_ips = _resolve_ipv4_hosts(VPNGATE_HOSTS, 443)
+            lcd_ips = _resolve_ipv4_hosts(SENTINEL_LCD_HOSTS, 443)
+            cmds = [
+                ["iptables", "-P", "OUTPUT", "DROP"],
+                ["iptables", "-F", "OUTPUT"],
+                ["iptables", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-o", "wg+", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-o", "awg+", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-o", "tun+", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-o", "hyst+", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-d", "10.0.0.0/8", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-d", "172.16.0.0/12", "-j", "ACCEPT"],
+                ["iptables", "-A", "OUTPUT", "-d", "192.168.0.0/16", "-j", "ACCEPT"],
+            ]
+            for ip in sentinel_rpc_ips:
+                for port in (26657, 9090, 443):
+                    cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", str(port), "-j", "ACCEPT"])
+            for ip in vpngate_ips:
+                cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
+            for ip in lcd_ips:
+                cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
+        else:
+            cmds = [
+                ["iptables", "-F", "OUTPUT"],
+                ["iptables", "-P", "OUTPUT", "ACCEPT"],
+            ]
+        for c in cmds:
+            result = run_cmd(c, timeout=5)
+            if not isinstance(result, dict) or not result.get("ok"):
+                return failure.copy()
+        status = get_killswitch_status()
+        if not status.get("ok", True) or (enable and not status.get("active")):
+            return failure.copy()
+        status["ok"] = True
+        return status
+    except Exception:
+        return failure.copy()
 
 
 HTML_PAGE = """<!DOCTYPE html>
