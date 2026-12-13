@@ -150,6 +150,7 @@ class SentinelNodePricingTests(unittest.TestCase):
             self.assertNotIn(field, result)
 
     def assert_page_error(self, result, *, error_kind, sensitive_values=()):
+        self.assertEqual(set(result), {"ok", "status", "error_kind", "error", "output"})
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "page_error")
         self.assertEqual(result["error_kind"], error_kind)
