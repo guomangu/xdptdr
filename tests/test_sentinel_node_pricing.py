@@ -33,7 +33,7 @@ DOCUMENTED_LCD_HOSTS = (
 class FakeResponse(io.BytesIO):
     """Minimal urllib response carrying only synthetic fixture data."""
 
-    def __init__(self, payload, *, url="https://lcd.sentinel.co/sentinel/node/v3/nodes", content_type="application/json", status=200):
+    def __init__(self, payload, *, url=None, content_type="application/json", status=200):
         if isinstance(payload, (dict, list)):
             body = json.dumps(payload).encode("utf-8")
         elif isinstance(payload, str):
@@ -67,6 +67,11 @@ class FakeOpener:
         if isinstance(response, BaseException):
             raise response
         if isinstance(response, FakeResponse):
+            # Normal fixtures inherit the requested URL including pagination
+            # parameters. An explicitly supplied URL remains available to
+            # model a redirect destination in isolation.
+            if response._url is None:
+                response._url = request.full_url
             return response
         return FakeResponse(response, url=request.full_url)
 
