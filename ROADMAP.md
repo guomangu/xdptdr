@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T12:38:55+01:00_
+_Dernière mise à jour : 2026-12-13T12:51:14+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T12:38:55+01:00)
-  - Nouvel essai delta via stack entièrement temporaire après préflight: VPN Gate/OpenVPN, OUTPUT DROP, tun/route/probe et IPv6 off vérifiés. Dossier vide créé avec SearXNG/enrichissements off, puis un seul delta. Plan pré-vérifié: 2 requêtes, chacune nom complet + DOB + développeur web/Colmar/68000. `/config` et Hub preflight actifs pour Mojeek, Startpage, DuckDuckGo et Google CSE. Résultat HTTP 200, état degraded, zéro source: Mojeek 2/0, Startpage 2/0, DuckDuckGo 1/0, Google CSE 2/0; aucun contact attribué. Aucun query string, IP ou secret affiché; conteneurs, tags et données temporaires supprimés, aucune donnée persistante consultée. Phase 2 reste ouverte pour évaluation du prochain jalon.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T12:51:14+01:00)
+  - Recherche réelle avec ancres améliorées via GitHub seul: HTTP 200, degraded, 6 requêtes, zéro source/contact; précédent delta via les quatre moteurs explicites également zero/degraded. Le vrai chemin Sentinel dVPN a été testé en stack temporaire: endpoint de nœuds gratuit sans prix nul explicite; essai `dvpncli --page.limit 100` code 1 sans JSON, donc aucun nœud gratuit vérifié, aucune connexion ni recherche sur ce chemin. Toute ressource temporaire a été supprimée. Correctif ancres métier/ville/CP intégré et validé CI 161/161. Suite: une seule recherche incrémentale bornée via catégorie SearXNG `general` standard (sans liste moteurs explicite), toujours nom complet+DOB+ancres, external enrichments off, pour couvrir le comportement normal du Hub.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
