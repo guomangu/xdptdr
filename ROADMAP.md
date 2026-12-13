@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T19:35:31+01:00_
+_Dernière mise à jour : 2026-12-13T19:37:21+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T19:35:31+01:00)
-  - La classification d’erreur sûre est intégrée et testée. Reprendre maintenant une seule validation du catalogue Sentinel avec rapport filtré, puis continuer l’investigation selon le code de cause; aucun nœud ne sera connecté. La recherche d’identité reste en attente d’un tunnel établi et vérifié.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T19:37:21+01:00)
+  - Le dernier appel LCD a été classé schema_invalid. Avant toute autre tentative de scan, comparer la structure de réponse de l’endpoint officiel avec les validations locales, en ne rapportant que les clés/types/counts sans valeurs, adresses ni curseur.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
@@ -32,7 +32,9 @@ _Dernière mise à jour : 2026-12-13T19:35:31+01:00_
   - Une exécution réelle de query_nodes(free_only=True) a inspecté 100 nœuds actifs et renvoyé uniquement le résumé filtré: status=no_verified_free_nodes, verified_free_node_count=0, unknown_price_count=0, truncated=true. Cela ne permet pas de conclure sur l’annuaire entier. Aucun nœud connecté, aucune donnée d’identité, aucun appel Hub/SearXNG. Le parseur échouant sur des décimaux extrêmes a été durci: valeurs trop longues à rendre sont maintenant unknown; ajout d’un compteur numérique pour éviter de parser le texte des lignes. Validations main: tests Sentinel 27/27, CI 188/188, py_compile, bash -n et git diff --check passent.
 - [x] **Phase 2i — Continuer les scans Sentinel par curseur borné** (`DONE` — 2026-12-13T19:20:53+01:00)
   - API catalogue et relay Hub étendus avec curseurs opaques à usage unique, conservés en mémoire 30 minutes (maximum 1024), liés au fournisseur, protégés contre rejeu, invalidité, incohérence et erreurs de page; chaque appel reste limité à 100 nœuds en pages de 10. Les réponses d’erreur et journaux ne révèlent pas les curseurs ni la sortie brute. Tests Sentinel 36/36, Hub proxy 3/3, CI 197/197, py_compile et diff-check passent. Aucun scan live, appel Hub/SearXNG ou connexion de nœud. Limite: les curseurs sont invalidés au redémarrage du service.
-- [ ] **Phase 2j — Scanner le segment Sentinel suivant** (`IN_PROGRESS` — 2026-12-13T19:35:31+01:00)
-  - La condition de reprise est satisfaite: le backend et le relay Hub exposent désormais uniquement une catégorie error_kind contrôlée (command_failed/json_missing/json_invalid/schema_invalid/internal_error), sans sortie brute, compteur partiel ni curseur sur erreur. Réexécuter une seule requête réelle bornée, n’afficher que les scalaires; continuer avec le curseur uniquement si la réponse est complète et en contient un. Aucun retry automatique, nœud connecté ou donnée personnelle.
+- [-] **Phase 2j — Scanner le segment Sentinel suivant** (`BLOCKED` — 2026-12-13T19:37:21+01:00)
+  - Cause: l’appel live unique renvoie status=page_error et error_kind=schema_invalid, sans compteurs ni curseur; aucun retry/continuation effectué. Condition de reprise: diagnostiquer la forme JSON par clés/types seulement, corriger la validation avec tests synthétiques puis valider un nouvel appel borné qui retourne un curseur. Aucune valeur de réponse ou donnée de nœud n’a été inspectée/affichée.
 - [x] **Phase 2k — Ajouter un diagnostic fail-closed des erreurs LCD** (`DONE` — 2026-12-13T19:35:31+01:00)
   - Les erreurs Sentinel renvoient uniquement une catégorie de l’enum fermée; les exceptions locales deviennent internal_error. Le relay Hub reconstruit les erreurs, omet les catégories upstream inconnues et retire tout champ amont non autorisé. Tests ciblés 43/43, CI 199/199, py_compile et git diff-check passent. Aucun appel réseau live ni recherche d’identité.
+- [ ] **Phase 2l — Diagnostiquer la réponse LCD sans exposer de valeurs** (`IN_PROGRESS` — 2026-12-13T19:37:21+01:00)
+  - Effectuer une lecture unique de la première page sur un endpoint LCD statique et autorisé, limite 1 entrée/1 MiB. Analyser seulement status HTTP, type MIME, clés JSON, types de champs/counts de pagination et clés/types des objets node/prix; ne jamais imprimer ni stocker de valeur de nœud, adresse, remotes, prix brut ou cursor. Comparer à l’OpenAPI/doc officielle; ajouter un test synthétique pour le décalage constaté et corriger uniquement le schéma validé. Pas d’appel Hub/SearXNG, donnée personnelle ni connexion de nœud.
