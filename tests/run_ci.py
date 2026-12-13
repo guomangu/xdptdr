@@ -28,6 +28,7 @@ SAFE_MODULES = (
     "test_phase4_storage_security",
     "test_phase5_mcp_security",
     "test_phase5_startup_migration",
+    "test_sentinel_node_pricing",
     "test_ui_journey_contracts",
 )
 
