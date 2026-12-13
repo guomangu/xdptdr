@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T13:14:44+01:00_
+_Dernière mise à jour : 2026-12-13T13:22:20+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T12:59:44+01:00)
-  - Tentative mode général non exécutée: dans la stack Sentinel temporaire, `/health` et OUTPUT DROP actifs, IPv6 désactivé; `tun` a signalé UP sans route tun, l’autoconnexion VPN Gate/OpenVPN a échoué 7/7 et l’egress est resté bloqué. Aucun Hub/SearXNG, aucun plan ni POST identité. Nœud Sentinel dVPN gratuit non confirmé; aucun connect. Tous conteneurs, réseau, tags et tempdir supprimés. Phase ouverte; reprendre seulement avec tunnel et route vérifiés, sans trafic hors tunnel.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T13:22:20+01:00)
+  - Après le correctif safe free-node, runtime-only: Sentinel en isolation avec OUTPUT DROP/IPv6 off; le nouveau `GET /api/nodes?free=1` a répondu HTTP 200 `page_error`, zéro nœud vérifié, aucun prix nul confirmé. Aucun `/api/connect`, Hub, SearXNG ou appel d’identité. Conteneur, réseau, image et tempdir nettoyés; daemon arrêté. Le développement est mis en pause à la demande utilisateur. Reprise seulement quand l’annuaire Sentinel répond avec un nœud explicitement gratuit ou quand l’utilisateur fournit un autre chemin public adapté.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
