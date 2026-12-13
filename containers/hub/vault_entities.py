@@ -1083,19 +1083,25 @@ def list_executed_queries(inv_id, engine="", limit=200):
 
 def _make_call_cache_key(engine, *parts):
     # LOT 5 : délégué à la couche de stockage pure (vault_storage.py)
-    return vault_storage.make_call_cache_key(engine, *parts)
+    return vault_storage.make_call_cache_key(engine, *parts, key=A.get_or_create_secret_key())
 
 
-def get_cached_call(engine, *parts):
+def get_cached_call(engine, *parts, inv_id=None):
     """Retourne le résultat JSON mis en cache d'un appel externe déjà effectué (ou None)."""
     A.init_db()
-    return vault_storage.get_cached_call(A.DB_PATH, engine, *parts, lock=A._DB_LOCK)
+    return vault_storage.get_cached_call(
+        A.DB_PATH, engine, *parts, lock=A._DB_LOCK, inv_id=inv_id,
+        hmac_key=A.get_or_create_secret_key() if inv_id is not None else None,
+    )
 
 
-def put_cached_call(engine, response_dict, result_count, *parts):
+def put_cached_call(engine, response_dict, result_count, *parts, inv_id=None):
     """Persiste la réponse réussie d'un appel externe pour ne jamais le refaire inutilement."""
     A.init_db()
-    vault_storage.put_cached_call(A.DB_PATH, engine, response_dict, result_count, *parts, lock=A._DB_LOCK)
+    vault_storage.put_cached_call(
+        A.DB_PATH, engine, response_dict, result_count, *parts, lock=A._DB_LOCK,
+        inv_id=inv_id, hmac_key=A.get_or_create_secret_key() if inv_id is not None else None,
+    )
 
 
 def get_call_cache_stats():
@@ -1104,10 +1110,24 @@ def get_call_cache_stats():
     return vault_storage.get_call_cache_stats(A.DB_PATH, lock=A._DB_LOCK)
 
 
-def clear_call_cache(engine=""):
+def purge_investigation_data(inv_id):
+    """Remove one investigation's rows and only its confined archive/export files."""
+    result = vault_storage.purge_investigation_data(
+        A.DB_PATH,
+        inv_id,
+        A.ARCHIVES_DIR,
+        dossiers_root=A.DATA_DIR / "dossiers",
+        lock=A._DB_LOCK,
+    )
+    if result.get("ok"):
+        tree_engine.invalidate_tree_cache()
+    return result
+
+
+def clear_call_cache(engine="", inv_id=None):
     """Vide le cache d'appels externes (globalement ou pour un moteur spécifique)."""
     A.init_db()
-    return vault_storage.clear_call_cache(A.DB_PATH, engine=engine, lock=A._DB_LOCK)
+    return vault_storage.clear_call_cache(A.DB_PATH, engine=engine, lock=A._DB_LOCK, inv_id=inv_id)
 
 
 def learn_term(term, kind="", label="", expansions=None, source="", inv_id=""):
@@ -1116,26 +1136,28 @@ def learn_term(term, kind="", label="", expansions=None, source="", inv_id=""):
     t = taxonomy.normalize_text(term)
     if not t or len(t) > 80:
         return False
+    scope = str(inv_id or "").strip()
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     exps = sorted({taxonomy.normalize_text(e) for e in (expansions or []) if e and taxonomy.normalize_text(e) != t})
     with A._DB_LOCK:
         conn = A._connect()
         try:
             row = conn.execute(
-                "SELECT label, expansions, evidence, sources FROM term_index WHERE term_norm = ?", (t,)
+                "SELECT label, expansions, evidence, sources FROM term_index WHERE term_norm = ? AND inv_id = ?",
+                (t, scope),
             ).fetchone()
             if row:
                 old_exps = set(json.loads(row["expansions"] or "[]"))
                 merged = sorted(old_exps | set(exps))
                 srcs = sorted({s for s in (row["sources"] or "").split(",") if s} | ({source} if source else set()))
                 conn.execute(
-                    "UPDATE term_index SET label = ?, expansions = ?, evidence = ?, sources = ?, last_seen = ? WHERE term_norm = ?",
-                    (label or row["label"], json.dumps(merged, ensure_ascii=False), int(row["evidence"]) + 1, ",".join(srcs[:12]), now, t),
+                    "UPDATE term_index SET label = ?, expansions = ?, evidence = ?, sources = ?, last_seen = ? WHERE term_norm = ? AND inv_id = ?",
+                    (label or row["label"], json.dumps(merged, ensure_ascii=False), int(row["evidence"]) + 1, ",".join(srcs[:12]), now, t, scope),
                 )
             else:
                 conn.execute(
                     "INSERT INTO term_index (term_norm, kind, label, expansions, evidence, sources, inv_id, first_seen, last_seen) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (t, kind, label, json.dumps(exps, ensure_ascii=False), 1, (source or "")[:60], inv_id or "", now, now),
+                    (t, kind, label, json.dumps(exps, ensure_ascii=False), 1, (source or "")[:60], scope, now, now),
                 )
             conn.commit()
             return True
@@ -1180,16 +1202,17 @@ def learn_name_pairing(target, inv_id=""):
     return n
 
 
-def get_term(term_norm):
-    """Retourne la ligne `term_index` d'un terme (avec expansions décodées) ou None."""
+def get_term(term_norm, inv_id=""):
+    """Retourne un terme dans une seule portée: enquête nommée ou portée globale vide."""
     A.init_db()
     t = taxonomy.normalize_text(term_norm)
     if not t:
         return None
+    scope = str(inv_id or "").strip()
     with A._DB_LOCK:
         conn = A._connect()
         try:
-            row = conn.execute("SELECT * FROM term_index WHERE term_norm = ?", (t,)).fetchone()
+            row = conn.execute("SELECT * FROM term_index WHERE term_norm = ? AND inv_id = ?", (t, scope)).fetchone()
             if not row:
                 return None
             d = dict(row)
@@ -1199,24 +1222,25 @@ def get_term(term_norm):
             conn.close()
 
 
-def term_lookup(term_norm):
-    """Expansions apprises d'un terme — utilisées pour enrichir les libellés des micro-tags (chips)."""
-    row = get_term(term_norm)
+def term_lookup(term_norm, inv_id=""):
+    """Expansions apprises dans une portée explicite, sans fallback vers une autre enquête."""
+    row = get_term(term_norm, inv_id=inv_id)
     return list(row["expansions"]) if row else []
 
 
-def search_terms(q="", limit=12):
-    """Autocomplétion globale : termes appris (preuve d'abord) + indices statiques (CP -> département, villes connues)."""
+def search_terms(q="", limit=12, inv_id=""):
+    """Autocomplétion limitée à une enquête; inv_id vide désigne le catalogue global."""
     A.init_db()
     qn = taxonomy.normalize_text(taxonomy.collapse_spaced_numbers(q or ""))
+    scope = str(inv_id or "").strip()
     out = []
     if qn:
         with A._DB_LOCK:
             conn = A._connect()
             try:
                 rows = conn.execute(
-                    "SELECT term_norm, kind, label, expansions, evidence FROM term_index WHERE term_norm LIKE ? ORDER BY evidence DESC, last_seen DESC LIMIT ?",
-                    (qn + "%", limit),
+                    "SELECT term_norm, kind, label, expansions, evidence FROM term_index WHERE inv_id = ? AND term_norm LIKE ? ORDER BY evidence DESC, last_seen DESC LIMIT ?",
+                    (scope, qn + "%", limit),
                 ).fetchall()
             finally:
                 conn.close()
@@ -1235,7 +1259,7 @@ def search_terms(q="", limit=12):
             if len(out) >= limit:
                 break
             if loc.startswith(qn) and loc not in seen:
-                out.append({"term": loc, "kind": "location", "label": loc.capitalize(), "expansions": term_lookup(loc), "evidence": 0})
+                out.append({"term": loc, "kind": "location", "label": loc.capitalize(), "expansions": term_lookup(loc, inv_id=scope), "evidence": 0})
                 seen.add(loc)
     return out
 
@@ -1285,7 +1309,7 @@ def get_terms_for_inv(inv_id="", max_findings=300):
                 if term in g:
                     g[term]["count"] += cnt
                     continue
-                row = get_term(term)
+                row = get_term(term, inv_id=inv_id)
                 dept = taxonomy.postal_to_department(term) if kind == "postal_code" else ""
                 if row and row.get("label"):
                     label = row["label"]
