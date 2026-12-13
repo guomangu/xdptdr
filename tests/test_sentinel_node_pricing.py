@@ -1,9 +1,11 @@
 """Synthetic, offline tests for Sentinel's REST free-node listing contract."""
 
 import importlib
+import gzip
 import io
 import json
 from email.message import Message
+from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import re
@@ -12,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request
 from unittest import mock
@@ -1031,6 +1033,348 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertIn("unknown-prices-visible.synthetic.invalid", result["output"])
         self.assertEqual(len(calls), 1)
         self.assert_bounded_request(calls[0])
+
+
+class VPNGateFetchBoundsTests(unittest.TestCase):
+    def setUp(self):
+        self.process = mock.Mock()
+        self.process_patch = mock.patch.object(webui.subprocess, "run", self.process)
+        self.process_patch.start()
+        self.addCleanup(self.process_patch.stop)
+
+    @staticmethod
+    def feed_limits(*, timeout=2.0, compressed=8, decompressed=32, chunk=4):
+        return mock.patch.multiple(
+            webui,
+            VPNGATE_FETCH_TIMEOUT_SECONDS=timeout,
+            VPNGATE_MAX_COMPRESSED_BYTES=compressed,
+            VPNGATE_MAX_DECOMPRESSED_BYTES=decompressed,
+            VPNGATE_READ_CHUNK_BYTES=chunk,
+        )
+
+    @staticmethod
+    def completed_process(stdout=b"", *, returncode=0):
+        return subprocess.CompletedProcess(
+            args=["synthetic-vpngate-fetch"],
+            returncode=returncode,
+            stdout=stdout,
+            stderr=None,
+        )
+
+    @staticmethod
+    def csv_payload():
+        return (
+            "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,OpenVPN_ConfigData_Base64\n"
+            "synthetic,192.0.2.1,1000,10,2000000,Synthetic,ZZ,1,c3ludGhldGlj\n"
+        ).encode("ascii")
+
+    def test_subprocess_timeout_is_bounded_generic_and_not_cached(self):
+        marker = b"synthetic-private-timeout-output"
+        self.process.side_effect = subprocess.TimeoutExpired(
+            cmd=["synthetic-child"], timeout=2, output=marker, stderr=marker
+        )
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-process-timeout-") as temp_dir:
+            cache_path = Path(temp_dir) / "cache.csv"
+            output = io.StringIO()
+            with self.feed_limits(), \
+                 mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)), \
+                 redirect_stdout(output):
+                result = webui.fetch_ranked_free_tunnels()
+
+            self.assertEqual(result, [])
+            self.process.assert_called_once()
+            command = self.process.call_args.args[0]
+            self.assertEqual(command[0:2], [sys.executable, "-c"])
+            kwargs = self.process.call_args.kwargs
+            self.assertGreater(kwargs["timeout"], 0)
+            self.assertLessEqual(kwargs["timeout"], 2.0)
+            self.assertLessEqual(float(command[-1]), 2.0)
+            self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+            self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertFalse(kwargs["check"])
+            self.assertFalse(cache_path.exists())
+            self.assertNotIn(marker.decode("ascii"), output.getvalue())
+            self.assertNotIn(marker.decode("ascii"), json.dumps(result))
+
+    def test_driver_rejects_off_host_redirect_without_following_it(self):
+        observed = {}
+
+        class RedirectSimulation:
+            def __init__(self, handlers):
+                self.handlers = handlers
+
+            def open(self, request, timeout=0):
+                redirect_handler = next(
+                    (handler for handler in self.handlers if callable(getattr(handler, "redirect_request", None))),
+                    None,
+                )
+                observed["handler_present"] = redirect_handler is not None
+                if redirect_handler is not None:
+                    observed["redirect_result"] = redirect_handler.redirect_request(
+                        request,
+                        None,
+                        302,
+                        "Found",
+                        Message(),
+                        "https://off-host.synthetic.invalid/feed",
+                    )
+                raise OSError("synthetic redirect simulation")
+
+        def fake_build_opener(*handlers):
+            return RedirectSimulation(handlers)
+
+        output = io.BytesIO()
+        stdout = io.TextIOWrapper(output, encoding="utf-8")
+        exit_code = 0
+        try:
+            with mock.patch.object(webui.urllib.request, "build_opener", side_effect=fake_build_opener), \
+                 mock.patch.object(
+                     webui.urllib.request,
+                     "urlopen",
+                     side_effect=AssertionError("unexpected direct URL open"),
+                 ), \
+                 mock.patch.object(
+                     sys,
+                     "argv",
+                     ["synthetic-driver", "https://vpngate.synthetic.invalid/feed", "1024", "64", "2"],
+                 ), \
+                 mock.patch.object(sys, "stdout", stdout):
+                try:
+                    exec(compile(webui._VPNGATE_FETCH_DRIVER, "<synthetic-vpngate-driver>", "exec"), {})
+                except SystemExit as exc:
+                    exit_code = exc.code
+        finally:
+            stdout.flush()
+
+        self.assertTrue(observed.get("handler_present"))
+        self.assertIsNone(observed.get("redirect_result"))
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(output.getvalue(), b"")
+
+    def test_completed_child_after_global_deadline_is_rejected(self):
+        clock = [0.0]
+
+        def late_process(*_args, **_kwargs):
+            clock[0] = 2.1
+            return self.completed_process(b"\x00" + self.csv_payload())
+
+        self.process.side_effect = late_process
+        with tempfile.TemporaryDirectory(prefix="vpngate-late-process-") as temp_dir:
+            cache_path = Path(temp_dir) / "cache.csv"
+            with self.feed_limits(), \
+                 mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)), \
+                 mock.patch.object(webui.time, "monotonic", side_effect=lambda: clock[0]):
+                result = webui.fetch_ranked_free_tunnels()
+
+            self.assertEqual(result, [])
+            self.process.assert_called_once()
+            self.assertFalse(cache_path.exists())
+
+    def test_nonzero_process_and_raw_overflow_fail_closed_without_retry(self):
+        cases = (
+            self.completed_process(b"synthetic-private-child-error", returncode=1),
+            self.completed_process(b"\x00" + b"x" * 10),
+            self.completed_process(b"\x02bad-encoding-flag"),
+        )
+        for process_result in cases:
+            with self.subTest(returncode=process_result.returncode, output_size=len(process_result.stdout)):
+                self.process.reset_mock()
+                self.process.return_value = process_result
+                with tempfile.TemporaryDirectory(prefix="vpngate-process-reject-") as temp_dir:
+                    cache_path = Path(temp_dir) / "cache.csv"
+                    with self.feed_limits(compressed=8), \
+                         mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)):
+                        result = webui.fetch_ranked_free_tunnels()
+
+                    self.assertEqual(result, [])
+                    self.process.assert_called_once()
+                    self.assertFalse(cache_path.exists())
+                    self.assertNotIn("synthetic-private-child-error", json.dumps(result))
+
+    def test_gzip_expansion_is_bounded_and_rejected_without_retry(self):
+        body = gzip.compress(b"x" * 33)
+        self.process.return_value = self.completed_process(b"\x01" + body)
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-gzip-overflow-") as temp_dir:
+            cache_path = Path(temp_dir) / "cache.csv"
+            with self.feed_limits(compressed=64, decompressed=32, chunk=8), \
+                 mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)):
+                result = webui.fetch_ranked_free_tunnels()
+
+            self.assertEqual(result, [])
+            self.process.assert_called_once()
+            self.assertFalse(cache_path.exists())
+
+    def test_gzip_decoder_does_not_flush_past_expansion_limit(self):
+        class ExpansionBoundedDecoder:
+            eof = True
+            unused_data = b""
+            unconsumed_tail = b""
+
+            def __init__(self):
+                self.flush_called = False
+                self.decompress_limits = []
+
+            def decompress(self, _pending, max_length):
+                self.decompress_limits.append(max_length)
+                return b"x" * 32 if _pending else b""
+
+            def flush(self, *_args, **_kwargs):
+                self.flush_called = True
+                return b"y"
+
+        decoder = ExpansionBoundedDecoder()
+        with self.feed_limits(decompressed=32, chunk=64), \
+             mock.patch.object(webui.zlib, "decompressobj", return_value=decoder):
+            decoded = webui._decode_vpngate_body(b"\x1f\x8bsynthetic", "gzip", 1e100)
+
+        self.assertEqual(len(decoded), 32)
+        self.assertEqual(decoder.decompress_limits, [33, 1])
+        self.assertFalse(decoder.flush_called)
+
+    def test_oversized_existing_cache_is_not_read(self):
+        self.process.return_value = self.completed_process(b"", returncode=1)
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-cache-read-limit-") as temp_dir:
+            cache_path = Path(temp_dir) / "cache.csv"
+            oversized_cache = b"c" * 1025
+            cache_path.write_bytes(oversized_cache)
+            opened_cache_modes = []
+            real_open = open
+
+            def tracked_open(path, *args, **kwargs):
+                if os.fspath(path) == os.fspath(cache_path):
+                    opened_cache_modes.append(args[0] if args else kwargs.get("mode", "r"))
+                return real_open(path, *args, **kwargs)
+
+            with self.feed_limits(compressed=2048, decompressed=1024, chunk=128), \
+                 mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)), \
+                 mock.patch.object(webui, "open", side_effect=tracked_open, create=True):
+                result = webui.fetch_ranked_free_tunnels()
+
+            self.assertEqual(result, [])
+            self.process.assert_called_once()
+            self.assertEqual(opened_cache_modes, [])
+            self.assertEqual(cache_path.read_bytes(), oversized_cache)
+
+    def test_invalid_payload_is_masked_and_never_cached(self):
+        marker = "synthetic-private-upstream-detail"
+        self.process.return_value = self.completed_process(b"\x00" + marker.encode("ascii"))
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-invalid-feed-") as temp_dir:
+            cache_path = Path(temp_dir) / "cache.csv"
+            output = io.StringIO()
+            with self.feed_limits(), \
+                 mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)), \
+                 redirect_stdout(output):
+                result = webui.fetch_ranked_free_tunnels()
+
+            self.assertEqual(result, [])
+            self.process.assert_called_once()
+            self.assertFalse(cache_path.exists())
+            self.assertNotIn(marker, output.getvalue())
+            self.assertNotIn(marker, json.dumps(result))
+
+    def test_valid_payload_is_cached_after_full_parse(self):
+        self.process.return_value = self.completed_process(b"\x00" + self.csv_payload())
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-valid-feed-") as temp_dir:
+            cache_path = Path(temp_dir) / "cache.csv"
+            with self.feed_limits(compressed=1024, decompressed=1024, chunk=64), \
+                 mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)):
+                result = webui.fetch_ranked_free_tunnels()
+
+            self.assertEqual(len(result), 1)
+            self.process.assert_called_once()
+            self.assertTrue(cache_path.is_file())
+
+    def test_timeout_with_previous_tunnel_does_not_retry_or_create_config(self):
+        marker = b"synthetic-private-timeout-detail"
+        self.process.side_effect = subprocess.TimeoutExpired(
+            cmd=["synthetic-child"], timeout=2, output=marker, stderr=marker
+        )
+        state = {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 7,
+            "connected": True,
+            "active_tunnel": None,
+            "log": [],
+        }
+        ovpn_attempt = mock.Mock()
+        output = io.StringIO()
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-worker-timeout-") as temp_dir:
+            cache_path = Path(temp_dir) / "cache.csv"
+            with self.feed_limits(), \
+                 mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)), \
+                 mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+                 mock.patch.object(webui, "ACTIVE_TUNNEL", {"ip": "192.0.2.44"}), \
+                 mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
+                 mock.patch.object(webui, "_try_ovpn_candidate", ovpn_attempt), \
+                 redirect_stdout(output):
+                webui._run_autoconnect_worker(max_attempts=1)
+
+            self.process.assert_called_once()
+            ovpn_attempt.assert_not_called()
+            self.assertFalse(cache_path.exists())
+            self.assertEqual(state["attempt"], 0)
+            self.assertFalse(state["running"])
+            self.assertFalse(state["connected"])
+            self.assertNotIn(marker.decode("ascii"), output.getvalue())
+            self.assertNotIn(marker.decode("ascii"), json.dumps(state))
+
+    def test_max_attempts_one_tries_at_most_one_candidate(self):
+        candidates = [
+            {
+                "ip": "192.0.2.10",
+                "hostname": "first.synthetic.invalid",
+                "country": "Synthetic",
+                "country_code": "ZZ",
+                "speed_mbps": 1.0,
+                "ping_ms": 10,
+                "perf_score": 1.0,
+                "ovpn_b64": "",
+            },
+            {
+                "ip": "192.0.2.11",
+                "hostname": "second.synthetic.invalid",
+                "country": "Synthetic",
+                "country_code": "ZZ",
+                "speed_mbps": 1.0,
+                "ping_ms": 10,
+                "perf_score": 0.5,
+                "ovpn_b64": "",
+            },
+        ]
+        fetch = mock.Mock(return_value=candidates)
+        ovpn_attempt = mock.Mock(return_value=(False, "synthetic failure"))
+        state = {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 7,
+            "connected": False,
+            "active_tunnel": None,
+            "log": [],
+        }
+        output = io.StringIO()
+
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
+             mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
+             mock.patch.object(webui, "fetch_ranked_free_tunnels", fetch), \
+             mock.patch.object(webui, "_try_ovpn_candidate", ovpn_attempt), \
+             redirect_stdout(output):
+            webui._run_autoconnect_worker(max_attempts=1)
+
+        fetch.assert_called_once()
+        self.process.assert_not_called()
+        self.assertEqual(ovpn_attempt.call_count, 1)
+        self.assertEqual(state["attempt"], 1)
+        self.assertEqual(state["max_attempts"], 1)
+        self.assertFalse(state["running"])
+        self.assertFalse(state["connected"])
 
 
 class SentinelLCDKillSwitchTests(unittest.TestCase):
