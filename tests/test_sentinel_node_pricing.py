@@ -219,6 +219,32 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertNotIn("paid-hourly-plus-free-gb.synthetic.invalid", result["output"])
         self.assertNotIn("paid-gb-plus-free-hour.synthetic.invalid", result["output"])
 
+    def test_every_price_entry_in_both_schedules_must_be_zero(self):
+        self.use_responses(self.page([
+            node(
+                "paid-second-gigabyte-price.synthetic.invalid",
+                [price("0"), price("0.25")],
+                [price("0"), price("0")],
+            ),
+            node(
+                "paid-second-hourly-price.synthetic.invalid",
+                [price("0"), price("0")],
+                [price("0"), price("0.01")],
+            ),
+            node(
+                "all-zero-multiple-prices.synthetic.invalid",
+                [price("0"), price("0.00")],
+                [price("0"), price("0.000")],
+            ),
+        ]))
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertEqual(result["status"], "free_found")
+        self.assertIn("all-zero-multiple-prices.synthetic.invalid", result["output"])
+        self.assertNotIn("paid-second-gigabyte-price.synthetic.invalid", result["output"])
+        self.assertNotIn("paid-second-hourly-price.synthetic.invalid", result["output"])
+
     def test_uses_rest_nodes_directly_and_continues_with_next_key(self):
         paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
         cursor = "synthetic-cursor-do-not-log"
