@@ -919,12 +919,20 @@ import urllib.request
 url, max_bytes, chunk_size, timeout = sys.argv[1:5]
 max_bytes = int(max_bytes)
 chunk_size = int(chunk_size)
+
+class RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 try:
     request = urllib.request.Request(
         url,
         headers={"User-Agent": "OSINT-Sentinel/1.0", "Accept-Encoding": "gzip"},
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        RejectRedirects(),
+    )
     with opener.open(request, timeout=float(timeout)) as response:
         encoding = response.headers.get("Content-Encoding", "").strip().lower()
         sys.stdout.buffer.write(b"\x01" if encoding == "gzip" else b"\x00")
@@ -996,27 +1004,33 @@ def _decode_vpngate_body(body, content_encoding, deadline):
                 raise VPNGateFeedError()
             pending = body[offset:offset + VPNGATE_READ_CHUNK_BYTES]
             while pending:
+                remaining = VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded)
                 output = decoder.decompress(
                     pending,
-                    VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded) + 1,
+                    remaining + 1,
                 )
-                decoded.extend(output)
-                if len(decoded) > VPNGATE_MAX_DECOMPRESSED_BYTES:
+                if len(output) > remaining:
                     raise VPNGateFeedError()
+                decoded.extend(output)
                 next_pending = decoder.unconsumed_tail
                 if next_pending and len(next_pending) == len(pending) and not output:
                     raise VPNGateFeedError()
                 pending = next_pending
-        output = decoder.flush(VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded) + 1)
+        while True:
+            remaining = VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded)
+            output = decoder.decompress(b"", remaining + 1)
+            if len(output) > remaining:
+                raise VPNGateFeedError()
+            if not output:
+                break
+            decoded.extend(output)
     except VPNGateFeedError:
         raise
     except Exception:
         raise VPNGateFeedError() from None
 
-    decoded.extend(output)
     if (
-        len(decoded) > VPNGATE_MAX_DECOMPRESSED_BYTES
-        or not decoder.eof
+        not decoder.eof
         or decoder.unused_data
         or time.monotonic() >= deadline
     ):
