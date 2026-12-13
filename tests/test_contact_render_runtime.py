@@ -54,7 +54,7 @@ const html = elements.get('search-contact-list').innerHTML;
 assert.equal(section.hidden, false);
 assert.match(html, /Association ambiguë/);
 assert.match(html, /href="https:\/\/directory\.example\.invalid\/profile\/aster-example"/);
-assert.match(html, /Provenance:/);
+assert.match(html, /Provenance :/);
 assert.match(html, /searxng/);
 assert.match(html, /Aster Example/);
 assert.match(html, /Fiche synthétique de revue/);
