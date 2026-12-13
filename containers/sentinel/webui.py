@@ -415,7 +415,7 @@ def _node_cursor_state_expired(state, now):
     return not isinstance(expires_at, (int, float)) or expires_at <= now
 
 
-def _store_node_cursor(endpoint, offset, page_key, seen_key_hashes, total):
+def _store_node_cursor(endpoint, offset, page_key, seen_key_hashes):
     if len(seen_key_hashes) > MAX_NODE_CURSOR_SEEN_KEYS:
         return None
     now = time.monotonic()
@@ -446,7 +446,6 @@ def _store_node_cursor(endpoint, offset, page_key, seen_key_hashes, total):
             "offset": offset,
             "page_key": page_key,
             "seen_key_hashes": tuple(sorted(seen_key_hashes)),
-            "total": total,
             "created_at": now,
             "expires_at": now + NODE_CURSOR_TTL_SECONDS,
         }
@@ -477,7 +476,6 @@ def _consume_node_cursor(cursor):
     offset = state.get("offset")
     page_key = state.get("page_key")
     seen_hashes = state.get("seen_key_hashes")
-    total = state.get("total")
     page_key_hash = None
     if page_key is not None:
         try:
@@ -502,12 +500,6 @@ def _consume_node_cursor(cursor):
         or any(not isinstance(item, str) or re.fullmatch(r"[0-9a-f]{64}", item) is None for item in seen_hashes)
         or len(set(seen_hashes)) != len(seen_hashes)
         or (page_key is not None and page_key_hash not in seen_hashes)
-        or (total is not None and (
-            isinstance(total, bool)
-            or not isinstance(total, int)
-            or total < offset
-        ))
-        or (total is not None and page_key is not None and total == offset)
     ):
         return None
     return {
@@ -515,7 +507,6 @@ def _consume_node_cursor(cursor):
         "offset": offset,
         "page_key": page_key,
         "seen_key_hashes": set(seen_hashes),
-        "total": total,
     }
 
 
@@ -609,27 +600,12 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
         nodes = payload.get("nodes") if isinstance(payload, dict) else None
         pagination = payload.get("pagination") if isinstance(payload, dict) else None
         next_key = pagination.get("next_key") if isinstance(pagination, dict) else None
-        total_raw = pagination.get("total") if isinstance(pagination, dict) else None
-        total = None
-        if total_raw is not None:
-            if isinstance(total_raw, bool):
-                total = -1
-            elif isinstance(total_raw, int):
-                total = total_raw
-            elif isinstance(total_raw, str) and len(total_raw) <= 20 and total_raw.isdigit():
-                try:
-                    total = int(total_raw)
-                except ValueError:
-                    total = -1
-            else:
-                total = -1
         if (
             not isinstance(nodes, list)
             or not isinstance(pagination, dict)
             or len(nodes) > page_limit
             or any(not isinstance(node, dict) for node in nodes)
             or (next_key is not None and not isinstance(next_key, str))
-            or (total is not None and (total < 0 or total < page_offset + len(nodes)))
         ):
             last_error_kind = "schema_invalid"
             last_schema_error = last_error_kind
@@ -648,11 +624,7 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
             last_error_kind = "schema_invalid"
             last_schema_error = last_error_kind
             continue
-        if next_key and total is not None and page_offset + len(nodes) >= total:
-            last_error_kind = "schema_invalid"
-            last_schema_error = last_error_kind
-            continue
-        return nodes, next_key or None, total, None, response_endpoint
+        return nodes, next_key or None, None, None, response_endpoint
 
     error_kind = "upstream_error" if saw_upstream_error else (last_schema_error or last_error_kind)
     return None, None, None, error_kind, None
@@ -710,7 +682,6 @@ def _query_nodes_impl(free_only=True, limit=10, cursor=None):
     page_key = cursor_state["page_key"] if cursor_state else None
     endpoint = cursor_state["endpoint"] if cursor_state else None
     seen_key_hashes = cursor_state["seen_key_hashes"] if cursor_state else set()
-    expected_total = cursor_state["total"] if cursor_state else None
     page_requests = 0
     truncated = False
     next_cursor = None
@@ -721,7 +692,7 @@ def _query_nodes_impl(free_only=True, limit=10, cursor=None):
         page_requests += 1
         request_size = min(NODE_PAGE_SIZE, max_nodes - checked)
         try:
-            items, next_key, page_total, error_kind, selected_endpoint = _query_nodes_page(
+            items, next_key, _page_total, error_kind, selected_endpoint = _query_nodes_page(
                 request_size, offset, page_key, endpoint
             )
         except Exception:
@@ -736,11 +707,6 @@ def _query_nodes_impl(free_only=True, limit=10, cursor=None):
             or len(items) > request_size
             or any(not isinstance(item, dict) for item in items)
             or (next_key is not None and not isinstance(next_key, str))
-            or (page_total is not None and (
-                isinstance(page_total, bool)
-                or not isinstance(page_total, int)
-                or page_total < 0
-            ))
         ):
             return _query_nodes_page_failure("schema_invalid")
 
@@ -749,22 +715,9 @@ def _query_nodes_impl(free_only=True, limit=10, cursor=None):
             return _query_nodes_page_failure("schema_invalid")
         endpoint = normalized_endpoint
 
-        if page_total is not None:
-            if expected_total is not None and page_total != expected_total:
-                return _query_nodes_page_failure("schema_invalid")
-            expected_total = page_total
         next_offset = offset + len(items)
-        if expected_total is not None and next_offset > expected_total:
-            return _query_nodes_page_failure("schema_invalid")
-        if next_key and expected_total is not None and next_offset >= expected_total:
-            return _query_nodes_page_failure("schema_invalid")
-
-        has_more = bool(next_key) or (
-            expected_total is not None and next_offset < expected_total
-        )
-        may_have_more = has_more or (
-            expected_total is None and len(items) == request_size
-        )
+        has_more = bool(next_key)
+        may_have_more = has_more or len(items) == request_size
         if may_have_more and not next_key and next_offset <= offset:
             return _query_nodes_page_failure("schema_invalid")
 
@@ -804,14 +757,14 @@ def _query_nodes_impl(free_only=True, limit=10, cursor=None):
             if has_more:
                 try:
                     next_cursor = _store_node_cursor(
-                        endpoint, next_offset, next_key or None, seen_key_hashes, expected_total
+                        endpoint, next_offset, next_key or None, seen_key_hashes
                     )
                 except Exception:
                     return _query_nodes_page_failure("internal_error")
                 if next_cursor is None:
                     return _query_nodes_page_failure("internal_error")
                 truncated = True
-            elif expected_total is None and len(items) == request_size:
+            elif len(items) == request_size:
                 # A full final page without total/next_key cannot prove that the
                 # catalogue ended or that a continuation is valid.
                 return _query_nodes_page_failure("schema_invalid")
