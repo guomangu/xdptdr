@@ -835,7 +835,12 @@ def run_unified_searxng(
     engines="",
     inv_id="",
     allow_vpn_rotate=True,
+    searxng_engines=None,
 ):
+    searxng_engines = investigation_service.validate_searxng_engines(
+        [] if searxng_engines is None else searxng_engines
+    )
+    selected_engines = investigation_service.format_searxng_engines(searxng_engines) or engines
     spec = taxonomy.parse_target_spec(target)
     raw_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target, inv_id=inv_id), preset=preset), target)
     if inv_id:
@@ -887,7 +892,7 @@ def run_unified_searxng(
                 normalized.append((str(name).strip(), str(detail).strip()))
         return normalized
 
-    requested_engines = [item.strip() for item in str(engines or "").split(",") if item.strip()]
+    requested_engines = [item.strip() for item in str(selected_engines or "").split(",") if item.strip()]
 
     def _run_batch(batch):
         if not batch:
@@ -898,7 +903,7 @@ def run_unified_searxng(
                 results_map[batch[0]] = searxng_search(
                     batch[0],
                     categories=categories,
-                    engines=engines,
+                    engines=selected_engines,
                     inv_id=inv_id,
                     allow_vpn_rotate=allow_vpn_rotate,
                 )
@@ -912,7 +917,7 @@ def run_unified_searxng(
                         searxng_search,
                         q,
                         categories=categories,
-                        engines=engines,
+                        engines=selected_engines,
                         inv_id=inv_id,
                         allow_vpn_rotate=allow_vpn_rotate,
                     ): q
@@ -1067,12 +1072,17 @@ def run_delta_searxng(
     categories="general",
     inv_id="",
     allow_vpn_rotate=True,
+    searxng_engines=None,
 ):
     """
     Spec 06 (cahier UX §6.1) — Mode incrémental « Compléter la recherche » :
     ne génère que les requêtes booléennes impliquant les nouveaux `append_tokens`
     combinés au noyau (`core_entity`), et bloque toute ré-émission de requête déjà exécutée.
     """
+    searxng_engines = investigation_service.validate_searxng_engines(
+        [] if searxng_engines is None else searxng_engines
+    )
+    selected_engines = investigation_service.format_searxng_engines(searxng_engines)
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
     all_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(full_target, inv_id=inv_id), preset=preset), full_target)
     norm_tokens = [taxonomy.normalize_text(t) for t in append_tokens]
@@ -1106,6 +1116,7 @@ def run_delta_searxng(
             sr = searxng_search(
                 q,
                 categories=categories,
+                engines=selected_engines,
                 inv_id=inv_id,
                 allow_vpn_rotate=allow_vpn_rotate,
             )
@@ -2605,6 +2616,7 @@ def perform_investigation(
     inv_id=None,
     append_tokens=None,
     run_external_enrichments=True,
+    searxng_engines=None,
 ):
     """Orchestre une investigation complète ou limite ses enrichissements automatiques à SearXNG.
 
@@ -2619,6 +2631,12 @@ def perform_investigation(
     target = str(target or "").strip()
     if not target:
         return {"ok": False, "error": "Veuillez saisir une cible."}
+    try:
+        searxng_engines = investigation_service.validate_searxng_engines(
+            [] if searxng_engines is None else searxng_engines
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
     existing_inv = None
     incremental = False
@@ -2709,6 +2727,7 @@ def perform_investigation(
                 categories=categories,
                 inv_id=inv_id,
                 allow_vpn_rotate=run_external_enrichments,
+                searxng_engines=searxng_engines,
             )
         return run_unified_searxng(
             target,
@@ -2716,6 +2735,7 @@ def perform_investigation(
             categories=categories,
             inv_id=inv_id,
             allow_vpn_rotate=run_external_enrichments,
+            searxng_engines=searxng_engines,
         )
 
     def _exec_sf():
@@ -3077,7 +3097,11 @@ def perform_investigation(
         "searxng": searx_res,
         "search_status": searxng_status,
         "enrichment_controls": {
-            "searxng": {"requested": bool(run_searx), "status": searxng_status},
+            "searxng": {
+                "requested": bool(run_searx),
+                "status": searxng_status,
+                "engines": list(searxng_engines),
+            },
             "external_enrichments": {
                 "requested": bool(run_external_enrichments),
                 "status": "enabled" if run_external_enrichments else "ignored",
@@ -3437,6 +3461,12 @@ def dispatch_mcp(payload, actor="mcp_agent"):
     def _tool_investigate(args):
         run_searx = args.get("run_searxng", True)
         run_external_enrichments = args.get("run_external_enrichments", True)
+        try:
+            searxng_engines = investigation_service.validate_searxng_engines(
+                args["searxng_engines"] if "searxng_engines" in args else []
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         if not isinstance(run_searx, bool):
             return {"ok": False, "error": "run_searxng doit être un booléen."}
         if not isinstance(run_external_enrichments, bool):
@@ -3451,6 +3481,7 @@ def dispatch_mcp(payload, actor="mcp_agent"):
             autopivot_depth=int(args.get("autopivot_depth", 2) or 0),
             run_searx=run_searx,
             run_external_enrichments=run_external_enrichments,
+            searxng_engines=searxng_engines,
         )
 
     def _tool_archive(args):

@@ -93,6 +93,13 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         if not target:
             handler._send_json({"ok": False, "error": "Veuillez saisir une cible."}, status=400)
             return True
+        try:
+            searxng_engines = investigation_service.validate_searxng_engines(
+                body["searxng_engines"] if "searxng_engines" in body else []
+            )
+        except ValueError as exc:
+            handler._send_json({"ok": False, "error": str(exc)}, status=400)
+            return True
         run_external_enrichments = body.get("run_external_enrichments", True)
         if not isinstance(run_external_enrichments, bool):
             handler._send_json({
@@ -122,6 +129,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 auto_archive=bool(body.get("auto_archive", True)),
                 auto_forensics=bool(body.get("auto_forensics", True)),
                 run_external_enrichments=run_external_enrichments,
+                searxng_engines=searxng_engines,
                 preset=str(body.get("dork_preset", "general")),
                 categories=str(body.get("categories", "general")),
                 sf_usecase=str(body.get("sf_usecase", "passive")),

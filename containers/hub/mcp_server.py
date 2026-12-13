@@ -12,6 +12,8 @@ Expose 5 outils OSINT aux agents IA locaux :
 
 import json
 
+import investigation_service
+
 PROTOCOL_VERSION = "2024-11-05"
 
 MCP_PUBLIC_METHODS = frozenset({"initialize", "tools/list", "resources/list"})
@@ -135,6 +137,17 @@ MCP_TOOLS = [
                     "type": "boolean",
                     "description": "Lance ou non les recherches SearXNG (défaut: true).",
                     "default": True,
+                },
+                "searxng_engines": {
+                    "type": "array",
+                    "description": "Sélection optionnelle de moteurs SearXNG (au plus 5, défaut: sélection courante).",
+                    "items": {
+                        "type": "string",
+                        "enum": list(investigation_service.SEARXNG_ENGINE_ALLOWLIST),
+                    },
+                    "maxItems": investigation_service.SEARXNG_ENGINE_MAX_COUNT,
+                    "uniqueItems": True,
+                    "default": [],
                 },
                 "run_external_enrichments": {
                     "type": "boolean",
