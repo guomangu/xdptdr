@@ -257,7 +257,7 @@ class TestSyntheticSearchOutcome(unittest.TestCase):
         cls.app = importlib.import_module("app")
 
     def _run_search_with_stub(self, search_stub):
-        with patch.object(self.app, "expand_target_with_terms", side_effect=lambda target: target), \
+        with patch.object(self.app, "expand_target_with_terms", side_effect=lambda target, inv_id="": target), \
              patch.object(self.app, "searxng_search", side_effect=search_stub):
             return self.app.run_unified_searxng(SYNTHETIC_TARGET, preset="general")
 
