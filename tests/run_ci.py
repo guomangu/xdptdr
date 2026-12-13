@@ -21,6 +21,7 @@ SAFE_MODULES = (
     "test_build_context_fingerprint",
     "test_build_input_pins",
     "test_identity_search_reliability",
+    "test_api_research_scope",
     "test_keyless_cache_security",
     "test_mobile_overflow_runtime",
     "test_modular_ui",
