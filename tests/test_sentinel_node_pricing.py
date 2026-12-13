@@ -118,6 +118,35 @@ class SentinelNodePricingTests(unittest.TestCase):
             pagination["next_key"] = next_key
         return {"nodes": nodes, "pagination": pagination}
 
+    def full_free_pages(self, prefix, *, total=200, first_page=0, include_next_keys=True):
+        pages = []
+        for page_index in range(first_page, first_page + 10):
+            items = [
+                node(
+                    f"{prefix}-{page_index * 10 + item_index:03d}.synthetic.invalid",
+                    [price("0")],
+                    [price("0")],
+                )
+                for item_index in range(10)
+            ]
+            next_key = f"synthetic-{prefix}-page-{page_index + 1}" if include_next_keys else ""
+            pages.append(self.page(items, next_key=next_key, total=total))
+        return pages
+
+    def assert_cursor_error(self, result, *, status):
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], status)
+        self.assertEqual(result["error"], "Curseur invalide ou expiré." if status == "invalid_cursor" else "Impossible de lire la liste des nœuds Sentinel.")
+        self.assertEqual(result.get("output"), result["error"])
+        for field in (
+            "nodes_checked",
+            "verified_free_node_count",
+            "unknown_price_count",
+            "truncated",
+            "next_cursor",
+        ):
+            self.assertNotIn(field, result)
+
     @staticmethod
     def http_error(status=503, marker="synthetic HTTP body with node.secret.invalid"):
         def make_error(request, _timeout):
@@ -319,6 +348,197 @@ class SentinelNodePricingTests(unittest.TestCase):
             self.assertEqual(query.get("pagination.limit"), ["10"])
         self.assertEqual(self.fake_opener.responses, [])
 
+    def test_initial_scan_cursor_is_opaque_and_only_returned_at_the_cap(self):
+        calls = self.use_responses(*self.full_free_pages("cap", total=200))
+
+        result = webui.query_nodes(free_only=True, cursor="")
+
+        self.assertEqual(result["status"], "free_found")
+        self.assertEqual(result["verified_free_node_count"], 100)
+        self.assertEqual(result["nodes_checked"], 100)
+        self.assertTrue(result["truncated"])
+        cursor = result.get("next_cursor")
+        self.assertIsInstance(cursor, str)
+        self.assertRegex(cursor, r"^[A-Za-z0-9_-]+$")
+        self.assertLessEqual(len(cursor), 8192)
+        self.assertNotIn("lcd.sentinel.co", cursor)
+        self.assertNotIn("synthetic-cap-page-10", cursor)
+        self.assertNotIn("cap-000.synthetic.invalid", cursor)
+        self.assertEqual(len(calls), 10)
+        for call in calls:
+            _, query = self.assert_bounded_request(call)
+            self.assertEqual(query.get("pagination.limit"), ["10"])
+        summary = result["output"].split("\n\n", 1)[0]
+        metadata = {
+            name: result[name]
+            for name in ("verified_free_node_count", "nodes_checked", "truncated", "next_cursor")
+        }
+        self.assertNotIn("cap-000.synthetic.invalid", summary)
+        self.assertNotIn("vpn.synthetic.invalid", summary)
+        self.assertNotIn("cap-000.synthetic.invalid", json.dumps(metadata))
+        self.assertNotIn("vpn.synthetic.invalid", json.dumps(metadata))
+
+    def test_catalogue_end_and_empty_cursor_have_no_next_cursor(self):
+        calls = self.use_responses(self.page([
+            node("catalogue-end.synthetic.invalid", [price("0")], [price("0")])
+        ], total=1))
+
+        result = webui.query_nodes(free_only=True, cursor="")
+
+        self.assertEqual(result["status"], "free_found")
+        self.assertFalse(result["truncated"])
+        self.assertNotIn("next_cursor", result)
+        self.assertEqual(len(calls), 1)
+        _, query = self.assert_bounded_request(calls[0])
+        self.assertEqual(query.get("pagination.offset"), ["0"])
+        self.assertNotIn("pagination.key", query)
+
+    def test_cursor_continuation_uses_page_key_on_same_pinned_provider_and_caps_each_call(self):
+        initial_pages = self.full_free_pages("pinned", total=300)
+        calls = self.use_responses(self.http_error(503, "synthetic first provider failure"), *initial_pages)
+
+        first_result = webui.query_nodes(free_only=True)
+
+        self.assertEqual(first_result["nodes_checked"], 100)
+        cursor = first_result["next_cursor"]
+        self.assertEqual(len(calls), 11)  # One failed origin, then ten pinned pages.
+        pinned_host = self.request_info(calls[1])[0].hostname
+        self.assertEqual(pinned_host, DOCUMENTED_LCD_HOSTS[1])
+        _, initial_query = self.assert_bounded_request(calls[1])
+        self.assertEqual(initial_query.get("pagination.offset"), ["0"])
+
+        self.fake_opener.responses.extend(self.full_free_pages("continuation", total=300, first_page=10))
+        continuation_start = len(calls)
+        second_result = webui.query_nodes(free_only=True, cursor=cursor)
+        continuation_calls = calls[continuation_start:]
+
+        self.assertEqual(second_result["verified_free_node_count"], 100)
+        self.assertEqual(second_result["nodes_checked"], 100)
+        self.assertTrue(second_result["truncated"])
+        self.assertNotEqual(second_result["next_cursor"], cursor)
+        self.assertEqual(len(continuation_calls), 10)
+        self.assertTrue(all(self.request_info(call)[0].hostname == pinned_host for call in continuation_calls))
+        _, first_continuation_query = self.assert_bounded_request(continuation_calls[0])
+        self.assertEqual(first_continuation_query.get("pagination.key"), ["synthetic-pinned-page-10"])
+        self.assertNotIn("pagination.offset", first_continuation_query)
+        for call in continuation_calls:
+            _, query = self.assert_bounded_request(call)
+            self.assertEqual(query.get("pagination.limit"), ["10"])
+
+        calls_before_replay = len(calls)
+        replay = webui.query_nodes(free_only=True, cursor=cursor)
+        self.assert_cursor_error(replay, status="invalid_cursor")
+        self.assertNotIn(cursor, json.dumps(replay))
+        self.assertEqual(len(calls), calls_before_replay)
+
+    def test_cursor_continuation_uses_offset_when_lcd_has_no_next_key(self):
+        first_pages = self.full_free_pages("offset", total=200, include_next_keys=False)
+        calls = self.use_responses(*first_pages)
+
+        initial = webui.query_nodes(free_only=True)
+
+        self.assertEqual(initial["nodes_checked"], 100)
+        cursor = initial["next_cursor"]
+        self.fake_opener.responses.extend(self.full_free_pages(
+            "offset-continuation", total=200, first_page=10, include_next_keys=False
+        ))
+        start = len(calls)
+        continued = webui.query_nodes(free_only=True, cursor=cursor)
+
+        self.assertEqual(continued["nodes_checked"], 100)
+        continuation_calls = calls[start:]
+        self.assertEqual(len(continuation_calls), 10)
+        _, query = self.assert_bounded_request(continuation_calls[0])
+        self.assertEqual(query.get("pagination.offset"), ["100"])
+        self.assertNotIn("pagination.key", query)
+
+    def test_cursor_length_limit_includes_exactly_8192_url_safe_characters(self):
+        cursor = "A" * 8192
+        calls = self.use_responses(*self.full_free_pages("cursor-boundary", total=101))
+
+        with mock.patch.object(webui.secrets, "token_urlsafe", return_value=cursor):
+            initial = webui.query_nodes(free_only=True)
+
+        self.assertEqual(initial.get("next_cursor"), cursor)
+        self.assertEqual(len(cursor), 8192)
+        self.fake_opener.responses.append(self.page([
+            node("cursor-boundary-last.synthetic.invalid", [price("0")], [price("0")])
+        ], total=101))
+
+        continued = webui.query_nodes(free_only=True, cursor=cursor)
+
+        self.assertEqual(continued["status"], "free_found")
+        self.assertEqual(continued["nodes_checked"], 1)
+        self.assertNotIn("next_cursor", continued)
+        _, query = self.assert_bounded_request(calls[-1])
+        self.assertEqual(query.get("pagination.key"), ["synthetic-cursor-boundary-page-10"])
+
+    def test_repeated_lcd_next_key_fails_without_cursor_or_count_metadata(self):
+        first_page = [node(f"loop-first-{index}.synthetic.invalid", [price("0")], [price("0")]) for index in range(10)]
+        second_page = [node(f"loop-second-{index}.synthetic.invalid", [price("0")], [price("0")]) for index in range(10)]
+        calls = self.use_responses(
+            self.page(first_page, next_key="synthetic-loop-key", total=30),
+            self.page(second_page, next_key="synthetic-loop-key", total=30),
+        )
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assert_cursor_error(result, status="page_error")
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("synthetic-loop-key", json.dumps(result))
+        self.assertNotIn("loop-first-0.synthetic.invalid", json.dumps(result))
+
+    def test_malformed_unknown_and_free_only_false_cursors_are_rejected_without_fetch(self):
+        invalid_cursors = (
+            "unknown-synthetic-cursor",
+            "x" * 8193,
+            "synthetic-control\ncursor",
+        )
+        for cursor in invalid_cursors:
+            with self.subTest(cursor_length=len(cursor)):
+                result = webui.query_nodes(free_only=True, cursor=cursor)
+                self.assert_cursor_error(result, status="invalid_cursor")
+                self.assertNotIn(cursor, json.dumps(result))
+                self.assertEqual(self.fake_opener.calls, [])
+
+        with self.subTest(free_only_false=True):
+            cursor = "synthetic-free-false-cursor"
+            result = webui.query_nodes(free_only=False, cursor=cursor)
+            self.assert_cursor_error(result, status="invalid_cursor")
+            self.assertNotIn(cursor, json.dumps(result))
+            self.assertEqual(self.fake_opener.calls, [])
+
+    def test_provider_mismatch_and_error_after_partial_page_have_no_cursor_metadata(self):
+        calls = self.use_responses(*self.full_free_pages("provider-state", total=200))
+        first = webui.query_nodes(free_only=True)
+        cursor = first["next_cursor"]
+        self.fake_opener.responses.clear()
+
+        with mock.patch.object(
+            webui,
+            "_query_nodes_page",
+            return_value=([], None, 1000, None, "https://api.sentinel.validatus.com"),
+        ):
+            mismatched = webui.query_nodes(free_only=True, cursor=cursor)
+        self.assert_cursor_error(mismatched, status="page_error")
+        self.fake_opener.calls.clear()
+
+        node_page = [node(f"partial-{index}.synthetic.invalid", [price("0")], [price("0")]) for index in range(10)]
+        failing_calls = self.use_responses(
+            self.page(node_page, next_key="synthetic-partial-cursor", total=20),
+            self.http_error(503, "partial page synthetic secret"),
+        )
+        failed = webui.query_nodes(free_only=True)
+        self.assert_cursor_error(failed, status="page_error")
+        self.assertEqual(len(failing_calls), 2)
+        for private_value in (
+            "synthetic-partial-cursor",
+            "partial-0.synthetic.invalid",
+            "vpn.synthetic.invalid:1194",
+            "partial page synthetic secret",
+        ):
+            self.assertNotIn(private_value, json.dumps(failed))
+
     def test_page_error_fails_closed_without_any_node_rows_or_raw_errors(self):
         raw_error = "synthetic node.secret.invalid token=synthetic-secret-marker"
         first_page = self.page([node(
@@ -331,9 +551,7 @@ class SentinelNodePricingTests(unittest.TestCase):
 
         result = webui.query_nodes(free_only=True)
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["status"], "page_error")
-        self.assertEqual(result["error_kind"], "command_failed")
+        self.assert_cursor_error(result, status="page_error")
         self.assertNotIn("paid-first.synthetic.invalid", result["output"])
         self.assertNotIn("node.secret.invalid", result["output"])
         self.assertNotIn("synthetic-secret-marker", result["output"])
@@ -372,9 +590,7 @@ class SentinelNodePricingTests(unittest.TestCase):
 
         result = webui.query_nodes(free_only=True)
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["status"], "page_error")
-        self.assertEqual(result["error_kind"], "command_failed")
+        self.assert_cursor_error(result, status="page_error")
         self.assertEqual(
             [self.request_info(call)[0].hostname for call in calls],
             [DOCUMENTED_LCD_HOSTS[0], DOCUMENTED_LCD_HOSTS[1], DOCUMENTED_LCD_HOSTS[1]],
@@ -447,9 +663,7 @@ class SentinelNodePricingTests(unittest.TestCase):
 
         result = webui.query_nodes(free_only=True)
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["status"], "page_error")
-        self.assertEqual(result["error_kind"], "json_invalid")
+        self.assert_cursor_error(result, status="page_error")
         self.assertEqual(len(calls), len(DOCUMENTED_LCD_HOSTS))
         self.assertNotIn("invalid-json", result["output"])
 
@@ -829,6 +1043,20 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         self.assertNotIn('iptables_checked -A OUTPUT -p tcp --dport 26657 -j ACCEPT', source)
         self.assertNotIn('iptables_checked -A OUTPUT -p tcp --dport 9090 -j ACCEPT', source)
         self.assertNotIn('iptables_checked -A OUTPUT -p tcp --dport 443 -j ACCEPT', source)
+
+    def test_sentinel_http_log_redacts_cursor_value_but_keeps_parameter(self):
+        cursor = "synthetic-secret-cursor-token"
+        handler = webui.Handler.__new__(webui.Handler)
+        handler.address_string = lambda: "127.0.0.1"
+        request_line = f'GET /api/nodes?free=1&cursor={cursor} HTTP/1.1'
+
+        with mock.patch("builtins.print") as logged:
+            handler.log_message("%s", request_line)
+
+        entry = logged.call_args.args[0]
+        self.assertIn("/api/nodes?", entry)
+        self.assertIn("cursor=", entry)
+        self.assertNotIn(cursor, entry)
 
 
 if __name__ == "__main__":
