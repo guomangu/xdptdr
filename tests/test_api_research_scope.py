@@ -474,8 +474,30 @@ class TestSyntheticResearchScope(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         request_url = request.call_args.args[0]
-        self.assertEqual(parse_qs(urlsplit(request_url).query)["engines"], ["google cse"])
+        params = parse_qs(urlsplit(request_url).query)
+        self.assertEqual(params["engines"], ["google cse"])
+        self.assertNotIn("categories", params)
         self.assertIn("engines=google+cse", request_url)
+        rotate.assert_not_called()
+
+    def test_default_search_keeps_general_category_without_explicit_engines(self):
+        with mock.patch.object(self.app, "http_json", return_value={
+            "ok": True,
+            "status": 200,
+            "json": {"results": [], "unresponsive_engines": []},
+        }) as request, mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation") as rotate:
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                force_refresh=True,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertTrue(result["ok"])
+        request_url = request.call_args.args[0]
+        params = parse_qs(urlsplit(request_url).query)
+        self.assertEqual(params["categories"], ["general"])
+        self.assertNotIn("engines", params)
         rotate.assert_not_called()
 
     def test_limited_mode_429_and_503_are_single_searx_requests_without_sentinel_rotation(self):
