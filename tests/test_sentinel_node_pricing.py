@@ -205,6 +205,21 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertNotIn("node.synthetic.invalid", result["output"])
         self.assertNotIn("synthetic-secret-marker", result["output"])
 
+    def test_info_log_prefix_without_json_is_reported_without_echoing_log(self):
+        raw_output = "[INFO] RPC response omitted JSON for node.synthetic.invalid token=synthetic-secret-marker"
+        self.use_pages({
+            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
+        })
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "page_error")
+        self.assertEqual(result["error_kind"], "json_missing")
+        self.assertNotIn("[INFO]", result["output"])
+        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertNotIn("synthetic-secret-marker", result["output"])
+
     def test_malformed_page_json_fails_closed_without_node_rows(self):
         raw_output = '{"items": ["node.synthetic.invalid", "synthetic-secret-marker"'
         calls = self.use_pages({
