@@ -266,6 +266,30 @@ def _strip_full_birth_dates(text):
     return cleaned, matches
 
 
+_BIRTH_LABEL = (
+    r"(?:\bdate[\s_-]+de[\s_-]+naissance\b|\bdate[\s_-]+of[\s_-]+birth\b|"
+    r"\bbirth[\s_-]+date\b|\bdob\b|\bborn(?:\s+on)?\b|"
+    r"\bne(?:e)?(?:\s*\(\s*e\s*\))?(?:\s+le)?)"
+)
+_BIRTH_LABEL_BEFORE_DATE_RE = re.compile(rf"{_BIRTH_LABEL}\s*[:;,\.\-–—(\[]*\s*$", re.IGNORECASE)
+_BIRTH_LABEL_AFTER_DATE_RE = re.compile(rf"^\s*[:;,\.\-–—()\]]*\s*{_BIRTH_LABEL}\b", re.IGNORECASE)
+
+
+def _contextual_birth_dates(*source_fields):
+    """Retourne les dates valides explicitement présentées comme dates de naissance."""
+    matched = set()
+    for source in source_fields:
+        text = str(source or "")
+        _, records = _strip_full_birth_dates(text)
+        for record in records:
+            start, end = record["span"]
+            before = normalize_text(text[max(0, start - 96):start])
+            after = normalize_text(text[end:min(len(text), end + 96)])
+            if _BIRTH_LABEL_BEFORE_DATE_RE.search(before) or _BIRTH_LABEL_AFTER_DATE_RE.search(after):
+                matched.add(record["iso"])
+    return matched
+
+
 def extract_term_cooccurrences(text):
     """
     Boucle d'auto-enrichissement (Spec 06 — index des termes) : détecte dans un texte brut les
@@ -1245,9 +1269,7 @@ def compute_anchor_details(finding, target_spec):
         birth_dates.add(str(target_spec["birth_date"]))
     ordinary_qualifiers = [q for q in qualifiers if q.get("type") != "birth_date"]
     matched_quals, qual_weight = _match_qualifiers(combined, ordinary_qualifiers)
-    finding_dates_text = " ".join((title, value, snippet, url))
-    _, finding_date_records = _strip_full_birth_dates(finding_dates_text)
-    matched_birth_dates = birth_dates & {record["iso"] for record in finding_date_records}
+    matched_birth_dates = birth_dates & _contextual_birth_dates(title, value, snippet, url)
     for qualifier in qualifiers:
         if qualifier.get("type") == "birth_date" and qualifier.get("value") in matched_birth_dates:
             if qualifier["value"] not in matched_quals:
