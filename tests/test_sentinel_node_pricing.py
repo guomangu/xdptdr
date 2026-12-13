@@ -567,7 +567,13 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
             self.assertNotIn(ip_by_host[host], {command[command.index("-d") + 1] for command in destination_rules})
         self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
 
-    def run_killswitch_with_iptables_failure(self, failure_command):
+    def run_killswitch_with_iptables_failure(
+        self,
+        failure_command,
+        *,
+        observed_active=True,
+        status_query_ok=True,
+    ):
         ip_by_host = {
             host: f"192.0.2.{index}"
             for index, host in enumerate(
@@ -587,7 +593,10 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
             if command == failure_command:
                 return {"ok": False, "code": 1, "stdout": "", "stderr": "synthetic private failure detail"}
             if command == ["iptables", "-S", "OUTPUT"]:
-                return {"ok": True, "stdout": "-P OUTPUT DROP", "stderr": ""}
+                if not status_query_ok:
+                    return {"ok": False, "stdout": "", "stderr": "synthetic status query detail"}
+                policy = "DROP" if observed_active else "ACCEPT"
+                return {"ok": True, "stdout": f"-P OUTPUT {policy}", "stderr": ""}
             return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
 
         with mock.patch.object(webui.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
@@ -599,27 +608,42 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         policy = ["iptables", "-P", "OUTPUT", "DROP"]
         flush = ["iptables", "-F", "OUTPUT"]
         first_allow = ["iptables", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"]
+        status_query = ["iptables", "-S", "OUTPUT"]
 
-        for failure_command, expected_prefix in (
-            (policy, [policy]),
-            (flush, [policy, flush]),
-            (first_allow, [policy, flush, first_allow]),
-        ):
-            with self.subTest(failure_command=failure_command):
-                result, events, ip_by_host = self.run_killswitch_with_iptables_failure(failure_command)
+        failure_cases = (
+            (policy, [policy], False, True, False, True),
+            (policy, [policy], True, True, True, True),
+            (policy, [policy], False, False, False, False),
+            (flush, [policy, flush], True, True, True, True),
+            (first_allow, [policy, flush, first_allow], True, True, True, True),
+        )
+        for failure_command, expected_prefix, observed_active, status_query_ok, expected_active, state_known in failure_cases:
+            with self.subTest(failure_command=failure_command, active=expected_active, known=state_known):
+                result, events, ip_by_host = self.run_killswitch_with_iptables_failure(
+                    failure_command,
+                    observed_active=observed_active,
+                    status_query_ok=status_query_ok,
+                )
                 commands = [event[1] for event in events if event[0] == "command"]
                 dns_events = [event for event in events if event[0] == "dns"]
 
-                self.assertEqual(commands, expected_prefix)
+                self.assertEqual(commands, [*expected_prefix, status_query])
+                self.assertEqual(commands[:-1], expected_prefix)
                 self.assertEqual(
                     result,
-                    {"ok": False, "active": False, "error": "Impossible d'appliquer le kill switch."},
+                    {
+                        "ok": False,
+                        "active": expected_active,
+                        "state_known": state_known,
+                        "error": "Impossible d'appliquer le kill switch.",
+                    },
                 )
                 policy_index = events.index(("command", policy))
                 self.assertEqual({event[1] for event in events[:policy_index] if event[0] == "dns"}, set(ip_by_host))
                 self.assertEqual(len(dns_events), len(ip_by_host))
                 self.assertNotIn(["iptables", "-P", "OUTPUT", "ACCEPT"], commands)
                 self.assertNotIn("synthetic private failure detail", str(result))
+                self.assertNotIn("synthetic status query detail", str(result))
                 self.assertTrue(all(host not in str(result) for host in ip_by_host))
                 self.assertTrue(all(ip not in str(result) for ip in ip_by_host.values()))
 
