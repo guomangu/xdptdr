@@ -505,6 +505,187 @@ def get_identity_contact_facts(inv_id, limit=100):
             conn.close()
 
 
+def store_identity_contact_candidates(inv_id, candidates):
+    """Store source-linked contact candidates for independent human review.
+
+    A candidate is stored only when its HTTP(S) source URL and engine match a
+    non-root finding in this investigation. This table is deliberately separate
+    from ``extracted_entities``: reviewing a contact never validates its source
+    finding, promotes a pivot, or teaches the global term index.
+    """
+    inv = str(inv_id or "").strip()
+    if not inv:
+        return []
+
+    now = A._utc_now_iso()
+    stored = []
+    with A._DB_LOCK:
+        conn = A._connect()
+        try:
+            for candidate in list(candidates or [])[:200]:
+                if not isinstance(candidate, dict):
+                    continue
+                entity_type = str(candidate.get("entity_type") or "").strip().lower()
+                if entity_type not in ("type:email", "type:phone"):
+                    continue
+                value_raw = str(candidate.get("value_raw") or "").strip()[:500]
+                value_norm = str(candidate.get("value_norm") or "").strip()[:500]
+                source_url = str(candidate.get("source_url") or candidate.get("url") or "").strip()[:800]
+                engine = str(candidate.get("engine") or "").strip()[:120]
+                if not value_raw or not value_norm or not source_url or not engine:
+                    continue
+                try:
+                    parsed_url = urllib.parse.urlsplit(source_url)
+                except ValueError:
+                    continue
+                if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.hostname:
+                    continue
+
+                source_row = conn.execute(
+                    """
+                    SELECT id FROM findings
+                    WHERE inv_id = ? AND url = ? AND engine = ? AND LOWER(source) != 'target_root'
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (inv, source_url, engine),
+                ).fetchone()
+                if not source_row:
+                    continue
+                finding_id = str(source_row["id"])
+                requested_finding_id = str(candidate.get("finding_id") or "").strip()
+                if requested_finding_id and requested_finding_id != finding_id:
+                    continue
+
+                identity_match = str(candidate.get("identity_match") or "unclassified").strip().lower()[:40]
+                if identity_match not in ("name_match", "ambiguous", "unanchored", "unclassified", "candidate_match"):
+                    identity_match = "unclassified"
+                source = str(candidate.get("source") or "").strip()[:120]
+                title = str(candidate.get("title") or "").strip()[:300]
+                snippet_ctx = str(candidate.get("snippet_ctx") or candidate.get("snippet") or "").strip()[:240]
+                conn.execute(
+                    """
+                    INSERT INTO identity_contact_reviews
+                    (inv_id, finding_id, entity_type, value_raw, value_norm, identity_match,
+                     source_url, engine, source, title, snippet_ctx, review_status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    ON CONFLICT(inv_id, finding_id, entity_type, value_norm) DO UPDATE SET
+                        value_raw = excluded.value_raw,
+                        identity_match = excluded.identity_match,
+                        source_url = excluded.source_url,
+                        engine = excluded.engine,
+                        source = excluded.source,
+                        title = excluded.title,
+                        snippet_ctx = CASE WHEN length(excluded.snippet_ctx) > length(identity_contact_reviews.snippet_ctx)
+                                           THEN excluded.snippet_ctx ELSE identity_contact_reviews.snippet_ctx END,
+                        updated_at = excluded.updated_at
+                    """,
+                    (inv, finding_id, entity_type, value_raw, value_norm, identity_match,
+                     source_url, engine, source, title, snippet_ctx, now, now),
+                )
+                row = conn.execute(
+                    """
+                    SELECT id AS candidate_id, inv_id, finding_id, entity_type, value_raw,
+                           value_norm, identity_match, source_url, engine, source, title,
+                           snippet_ctx, review_status, created_at, updated_at
+                    FROM identity_contact_reviews
+                    WHERE inv_id = ? AND finding_id = ? AND entity_type = ? AND value_norm = ?
+                    """,
+                    (inv, finding_id, entity_type, value_norm),
+                ).fetchone()
+                if row:
+                    stored.append(dict(row))
+            conn.commit()
+        finally:
+            conn.close()
+    return stored
+
+
+def get_identity_contact_candidates(inv_id):
+    """Return reviewed and pending contacts with provenance for one investigation."""
+    inv = str(inv_id or "").strip()
+    if not inv:
+        return []
+    A.init_db()
+    with A._DB_LOCK:
+        conn = A._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT review.id AS candidate_id, review.inv_id, review.finding_id,
+                       review.entity_type, review.value_raw, review.value_norm,
+                       review.identity_match, review.source_url, review.engine, review.source,
+                       review.title, review.snippet_ctx, review.review_status,
+                       review.created_at, review.updated_at
+                FROM identity_contact_reviews AS review
+                JOIN findings AS finding
+                  ON finding.id = review.finding_id
+                 AND finding.inv_id = review.inv_id
+                 AND finding.url = review.source_url
+                 AND finding.engine = review.engine
+                 AND LOWER(finding.source) != 'target_root'
+                WHERE review.inv_id = ?
+                ORDER BY review.updated_at DESC, review.id DESC
+                """,
+                (inv,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+
+def set_identity_contact_review(inv_id, candidate_id, decision):
+    """Update one contact decision without changing its finding or extracted facts."""
+    inv = str(inv_id or "").strip()
+    state = str(decision or "").strip().lower()
+    if not inv:
+        return {"ok": False, "error": "missing_inv_id"}
+    if state not in ("validated", "rejected"):
+        return {"ok": False, "error": "invalid_decision"}
+    try:
+        candidate = int(candidate_id)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "invalid_candidate_id"}
+    if candidate <= 0:
+        return {"ok": False, "error": "invalid_candidate_id"}
+
+    A.init_db()
+    now = A._utc_now_iso()
+    with A._DB_LOCK:
+        conn = A._connect()
+        try:
+            cur = conn.execute(
+                """
+                UPDATE identity_contact_reviews SET review_status = ?, updated_at = ?
+                WHERE id = ? AND inv_id = ?
+                  AND EXISTS (
+                    SELECT 1 FROM findings AS finding
+                    WHERE finding.id = identity_contact_reviews.finding_id
+                      AND finding.inv_id = identity_contact_reviews.inv_id
+                      AND finding.url = identity_contact_reviews.source_url
+                      AND finding.engine = identity_contact_reviews.engine
+                      AND LOWER(finding.source) != 'target_root'
+                  )
+                """,
+                (state, now, candidate, inv),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return {"ok": False, "error": "contact_candidate_not_found"}
+            row = conn.execute(
+                """
+                SELECT id AS candidate_id, inv_id, finding_id, entity_type, value_raw,
+                       value_norm, identity_match, source_url, engine, source, title,
+                       snippet_ctx, review_status, created_at, updated_at
+                FROM identity_contact_reviews WHERE id = ? AND inv_id = ?
+                """,
+                (candidate, inv),
+            ).fetchone()
+            conn.commit()
+            return {"ok": True, **dict(row)} if row else {"ok": False, "error": "contact_candidate_not_found"}
+        finally:
+            conn.close()
+
+
 def enqueue_pivot(inv_id, entity_type, entity_raw, entity_norm="", source_finding_id="", priority_score=0.50, depth=1):
     # Ne jamais remettre en file un terme ou domaine déjà refusé par l'utilisateur (logique métier)
     if inv_id and is_rejected_value(inv_id, entity_raw):
