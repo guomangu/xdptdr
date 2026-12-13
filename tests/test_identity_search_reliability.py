@@ -234,7 +234,7 @@ class TestSyntheticSearchOutcome(unittest.TestCase):
         candidate = {
             "title": "Aster — équipe Nova Atelier (fictional)",
             "url": SYNTHETIC_URL,
-            "content": SYNTHETIC_SNIPPET,
+            "content": "Contact : contact@contact.invalid. Équipe fictive Nova Atelier.",
             "engine": "synthetic-engine",
             "engines": ["synthetic-engine"],
         }
