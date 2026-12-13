@@ -66,6 +66,78 @@ class TestSyntheticIdentityParsingAndPlan(unittest.TestCase):
             f"no employment-focused query found: {queries!r}",
         )
 
+    def test_general_dob_queries_preserve_user_anchors_in_targeted_searches(self):
+        target = "Aster Example née le 23/04/1991 développeur web Colmar 68000"
+        queries = investigation_service.build_osint_queries(target, preset="general")
+        normalized = [
+            taxonomy.normalize_text(query)
+            for query in queries
+        ]
+
+        self.assertGreaterEqual(len(queries), 3)
+        self.assertLessEqual(len(queries), 6, "the DOB-bound plan must remain bounded")
+        self.assertLessEqual(max(map(len, queries)), 512, "query clauses must stay reasonably short")
+        for query in queries:
+            query_norm = taxonomy.normalize_text(query)
+            self.assertIn("aster example", query_norm)
+            self.assertIn("1991-04-23", query)
+            self.assertIn("23/04/1991", query)
+            self.assertNotIn("nee", query_norm.split())
+            self.assertNotIn("le", query_norm.split())
+
+        contact_query = next(
+            (
+                query for query in normalized
+                if any(term in query for term in ("contact", "email", "phone", "telephone"))
+            ),
+            None,
+        )
+        employment_query = next(
+            (
+                query for query in normalized
+                if any(
+                    term in query
+                    for term in ("employment", "work", "company", "profession", "job")
+                )
+            ),
+            None,
+        )
+        self.assertIsNotNone(contact_query, f"no contact-focused query found: {queries!r}")
+        self.assertIsNotNone(employment_query, f"no employment-focused query found: {queries!r}")
+        for query in (contact_query, employment_query):
+            with self.subTest(query_type="targeted"):
+                self.assertIn("developpeur web", query)
+                self.assertIn("colmar", query)
+                self.assertIn("68000", query)
+
+    def test_dob_only_person_plan_stays_stable_and_ignores_birth_label_words(self):
+        target = "Aster Example née le 23/04/1991"
+        queries = investigation_service.build_osint_queries(target, preset="general")
+
+        self.assertEqual(
+            queries,
+            [
+                '"aster example" ("1991-04-23" OR "23/04/1991" OR "23/4/1991" OR '
+                '"23-04-1991" OR "23-4-1991" OR "23.04.1991" OR "23.4.1991" OR '
+                '"23 April 1991" OR "April 23, 1991" OR "23 avril 1991")',
+                '"aster example" ("1991-04-23" OR "23/04/1991" OR "23/4/1991" OR '
+                '"23-04-1991" OR "23-4-1991" OR "23.04.1991" OR "23.4.1991" OR '
+                '"23 April 1991" OR "April 23, 1991" OR "23 avril 1991") '
+                '(contact OR email OR phone OR telephone OR address)',
+                '"aster example" ("1991-04-23" OR "23/04/1991" OR "23/4/1991" OR '
+                '"23-04-1991" OR "23-4-1991" OR "23.04.1991" OR "23.4.1991" OR '
+                '"23 April 1991" OR "April 23, 1991" OR "23 avril 1991") '
+                '(employment OR work OR company OR profession OR job)',
+            ],
+        )
+        normalized_words = {
+            word
+            for query in queries
+            for word in taxonomy.normalize_text(query).split()
+        }
+        self.assertNotIn("nee", normalized_words)
+        self.assertNotIn("le", normalized_words)
+
 
 class TestSyntheticBirthDateScoring(unittest.TestCase):
     def _classify(self, source_snippet):
