@@ -62,6 +62,36 @@ def format_qualifier_clause(qualifiers, max_items: int = 4) -> str:
     return "(" + " OR ".join(parts) + ")" if len(parts) > 1 else parts[0]
 
 
+def format_person_search_anchor_clause(target_spec, max_items: int = 8, max_chars: int = 320) -> str:
+    """Formate des ancres utilisateur utiles en termes requis, sans marqueurs de DOB génériques."""
+    spec = target_spec or {}
+    priority = ("role", "location", "postal_code", "domain", "username", "email", "phone", "year", "keyword")
+    date_markers = {"nee", "le", "naissance", "date", "born", "on"}
+    qualifiers = spec.get("qualifiers") or []
+    ordered = []
+    for qualifier_type in priority:
+        ordered.extend(q for q in qualifiers if isinstance(q, dict) and q.get("type") == qualifier_type)
+
+    parts = []
+    seen = set()
+    for qualifier in ordered:
+        value = str(qualifier.get("value") or "").strip()
+        if not value:
+            continue
+        normalized = taxonomy.normalize_text(value)
+        if not normalized or normalized in seen:
+            continue
+        if qualifier.get("type") == "keyword" and set(normalized.split()).issubset(date_markers):
+            continue
+        part = f'"{value}"' if " " in value else value
+        candidate = " ".join((*parts, part))
+        if len(parts) >= max_items or len(candidate) > max_chars:
+            continue
+        seen.add(normalized)
+        parts.append(part)
+    return " ".join(parts)
+
+
 def birth_date_query_values(target_spec) -> list:
     """Retourne les formes ISO, source, numériques et textuelles d'un DOB valide."""
     spec = target_spec or {}
@@ -186,10 +216,12 @@ def build_osint_queries(target: str, preset: str = "general") -> list:
             # Une date de naissance valide est un garde-fou d'identité: chaque
             # recherche nominative, y compris contact et emploi, doit la garder.
             qualified_core = f"{core_q} {birth_clause}"
+            anchor_clause = format_person_search_anchor_clause(spec)
+            anchor_suffix = f" {anchor_clause}" if anchor_clause else ""
             queries = [
                 f"{qualified_core}{tail}",
-                f"{qualified_core} (contact OR email OR phone OR telephone OR address){tail}",
-                f"{qualified_core} (employment OR work OR company OR profession OR job){tail}",
+                f"{qualified_core}{anchor_suffix} (contact OR email OR phone OR telephone OR address){tail}",
+                f"{qualified_core}{anchor_suffix} (employment OR work OR company OR profession OR job){tail}",
             ]
         else:
             # Préserver les requêtes généralistes historiques quand aucun DOB
