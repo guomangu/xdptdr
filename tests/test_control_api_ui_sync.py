@@ -6,6 +6,7 @@ routes/control_api_routes.py, control_service.py, 11-events-init.js).
 """
 
 import importlib
+import io
 import json
 import os
 import sys
@@ -42,12 +43,15 @@ class ControlApiTestBase(unittest.TestCase):
         self.sse_bus = sse_bus
         self.ui = ui_controller
         self.control = control_service
+        token = self.apikeys.issue_agent_token("control-api-test", ["admin_opsec"])
+        self.assertTrue(token["ok"], token.get("error"))
+        self.agent_token = token["token"]
         self.vault.init_db()
 
     def tearDown(self):
         self._tmpdir.cleanup()
 
-    def make_handler(self, path, body=None):
+    def make_handler(self, path, body=None, include_token=True):
         app = self.app
         sent = {}
 
@@ -56,12 +60,19 @@ class ControlApiTestBase(unittest.TestCase):
                 sent["payload"] = payload
                 sent["status"] = status
 
-            def _read_json_body(self):
-                return body or {}
-
         handler = FakeHandler.__new__(FakeHandler)
         handler.path = path
-        handler.headers = {}
+        port = os.environ.get("HUB_PORT", "8090")
+        handler.headers = {
+            "Host": f"localhost:{port}",
+            "Origin": f"http://localhost:{port}",
+            "Content-Type": "application/json",
+        }
+        if include_token:
+            handler.headers["X-Agent-Token"] = self.agent_token
+        body_bytes = json.dumps(body or {}).encode("utf-8")
+        handler.headers["Content-Length"] = str(len(body_bytes))
+        handler.rfile = io.BytesIO(body_bytes)
         sent["handler"] = handler
         return sent
 
@@ -230,7 +241,7 @@ class TestControlApiRoutes(ControlApiTestBase):
         self.assertFalse(ko2["ok"])
 
         # sans header -> 403 quand des tokens existent
-        sent = self.make_handler("/api/v1/control/system/health")
+        sent = self.make_handler("/api/v1/control/system/health", include_token=False)
         sent["handler"].do_GET()
         self.assertEqual(sent["status"], 403)
 
