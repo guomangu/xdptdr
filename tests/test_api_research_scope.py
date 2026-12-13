@@ -307,6 +307,9 @@ class TestSyntheticResearchScope(unittest.TestCase):
                 calls = []
                 with ExitStack() as stack:
                     self._stub_external_launchers(stack, calls)
+                    stack.enter_context(mock.patch.object(
+                        self.app, "searxng_engine_selection_error", return_value=None
+                    ))
                     unified = mock.Mock(return_value=self._synthetic_search_result())
                     stack.enter_context(mock.patch.object(self.app, "run_unified_searxng", unified))
                     stack.enter_context(mock.patch.object(
@@ -342,6 +345,9 @@ class TestSyntheticResearchScope(unittest.TestCase):
         }])
         with ExitStack() as stack:
             self._stub_external_launchers(stack, calls)
+            stack.enter_context(mock.patch.object(
+                self.app, "searxng_engine_selection_error", return_value=None
+            ))
             delta_result = dict(self._synthetic_search_result(), delta=True)
             delta = mock.Mock(return_value=delta_result)
             stack.enter_context(mock.patch.object(self.app, "run_delta_searxng", delta))
@@ -387,7 +393,8 @@ class TestSyntheticResearchScope(unittest.TestCase):
             ({"target": SYNTHETIC_TARGET, "searxng_engines": []}, []),
             ({"target": SYNTHETIC_TARGET, "searxng_engines": SYNTHETIC_ENGINE_SELECTION}, SYNTHETIC_ENGINE_SELECTION),
         )
-        with mock.patch.object(self.app, "perform_investigation", return_value={"ok": True}) as perform:
+        with mock.patch.object(self.app, "searxng_engine_selection_error", return_value=None), \
+             mock.patch.object(self.app, "perform_investigation", return_value={"ok": True}) as perform:
             for req_id, (arguments, expected) in enumerate(cases, start=52):
                 with self.subTest(arguments=arguments):
                     response = self._mcp_investigate(arguments, req_id=req_id)
@@ -620,6 +627,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
                 force_refresh=True,
                 _allow_rotate=False,
                 allow_vpn_rotate=False,
+                inv_id="synthetic-strict-cache",
             )
 
         self.assertEqual(
@@ -632,7 +640,8 @@ class TestSyntheticResearchScope(unittest.TestCase):
         self.assertEqual(search_params["engines"], ["mojeek,startpage"])
         self.assertNotIn("categories", search_params)
         cached = self.vault.get_cached_call(
-            "searxng", SYNTHETIC_QUERY, "general", "mojeek,startpage"
+            "searxng", SYNTHETIC_QUERY, "general", "mojeek,startpage",
+            inv_id="synthetic-strict-cache",
         )
         self.assertIsNotNone(cached)
         self.assertEqual(
@@ -662,7 +671,8 @@ class TestSyntheticResearchScope(unittest.TestCase):
             "unresponsive_engines": [],
         }
         self.vault.put_cached_call(
-            "searxng", legacy_cache, 2, SYNTHETIC_QUERY, "general", "mojeek,startpage"
+            "searxng", legacy_cache, 2, SYNTHETIC_QUERY, "general", "mojeek,startpage",
+            inv_id="synthetic-legacy-cache",
         )
         requests = []
 
@@ -698,13 +708,15 @@ class TestSyntheticResearchScope(unittest.TestCase):
                 force_refresh=False,
                 _allow_rotate=False,
                 allow_vpn_rotate=False,
+                inv_id="synthetic-legacy-cache",
             )
 
         self.assertEqual([urlsplit(url).path.rsplit("/", 1)[-1] for url in requests], ["config", "search"])
         self.assertEqual([item["url"] for item in result["results"]], ["https://mojeek.example.invalid/fresh"])
         self.assertFalse(any("wikipedia.example.invalid" in item["url"] for item in result["results"]))
         cached = self.vault.get_cached_call(
-            "searxng", SYNTHETIC_QUERY, "general", "mojeek,startpage"
+            "searxng", SYNTHETIC_QUERY, "general", "mojeek,startpage",
+            inv_id="synthetic-legacy-cache",
         )
         self.assertIsNotNone(cached)
         self.assertEqual([item["url"] for item in cached["results"]], ["https://mojeek.example.invalid/fresh"])
