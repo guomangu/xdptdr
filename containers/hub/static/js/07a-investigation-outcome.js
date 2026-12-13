@@ -4,9 +4,10 @@ let _contactCandidatesForDisplay = [];
 let _contactReviewViewRestored = false;
 
 function safeUrl(raw) {
+  if (typeof safeHttpUrl === 'function') return safeHttpUrl(raw);
   try {
     const url = new URL(String(raw || ''), window.location.href);
-    return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : '';
   } catch (e) {
     return '';
   }

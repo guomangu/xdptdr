@@ -50,17 +50,19 @@ function renderBiaxialFilterBar(containerId, tagsData, selectedSet, toggleFnName
   const domPills = domKeys.map(k => {
     const active = selectedSet.has(k) ? 'active' : '';
     const lbl = domLabels[k] || k.replace('domain:', '');
-    return `<span class="tax-pill ${active}" onclick="${toggleFnName}('${esc(k)}')">${esc(lbl)} <span class="cnt">${byDomain[k]}</span></span>`;
+    const actionId = regAction(() => toggleVaultTag(k));
+    return `<span class="tax-pill ${active}" role="button" tabindex="0" data-action="run-registered" data-reg="${actionId}">${esc(lbl)} <span class="cnt">${esc(byDomain[k])}</span></span>`;
   }).join('');
 
   const typePills = typeKeys.slice(0, 14).map(k => {
     const active = selectedSet.has(k) ? 'active' : '';
     const lbl = typeLabels[k] || k.replace('type:', '');
-    return `<span class="tax-pill ${active}" onclick="${toggleFnName}('${esc(k)}')">${esc(lbl)} <span class="cnt">${byType[k]}</span></span>`;
+    const actionId = regAction(() => toggleVaultTag(k));
+    return `<span class="tax-pill ${active}" role="button" tabindex="0" data-action="run-registered" data-reg="${actionId}">${esc(lbl)} <span class="cnt">${esc(byType[k])}</span></span>`;
   }).join('');
 
   const clearBtn = selectedSet.size > 0
-    ? `<button class="sec sm" onclick="${clearFnName}()">✕ Réinitialiser (${selectedSet.size})</button>`
+    ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${regAction(() => clearVaultTags())}">✕ Réinitialiser (${selectedSet.size})</button>`
     : '';
 
   el.innerHTML = `
@@ -79,16 +81,20 @@ function renderBiaxialFilterBar(containerId, tagsData, selectedSet, toggleFnName
 function renderSignalBar(containerId, stats) {
   const el = document.getElementById(containerId);
   if (!el) return;
-  const total = stats.total_findings || 0;
+  const toCount = value => {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.max(0, n) : 0;
+  };
+  const total = toCount(stats.total_findings);
   if (!total) {
     el.innerHTML = '';
     return;
   }
   const bf = stats.by_family || {};
-  const d = bf['family:direct'] || 0;
-  const e = bf['family:ecosystem'] || 0;
-  const h = bf['family:homonym'] || 0;
-  const n = bf['family:noise'] || 0;
+  const d = toCount(bf['family:direct']);
+  const e = toCount(bf['family:ecosystem']);
+  const h = toCount(bf['family:homonym']);
+  const n = toCount(bf['family:noise']);
   const pct = v => Math.round((v / total) * 100);
   el.innerHTML = `
     <div class="signal-bar-wrap">
@@ -146,9 +152,13 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
   const context = opts.context || 'vault';
 
   function renderLeaf(lf) {
-    const ak = regData({url: lf.url || '', title: lf.title || '', invId: lf.inv_id || invId, target: lf.target || target});
-    const ok = regData({id: lf.archive_id || '', title: lf.title || lf.url || ''});
-    const pk = regData(lf.value || lf.target || '');
+    const sourceUrl = safeHttpUrl(lf.url);
+    const archiveAction = regAction((el, e) => { e.stopPropagation(); archiveOneUrl(sourceUrl, lf.title || '', lf.inv_id || invId, lf.target || target, el, false); });
+    const pngAction = regAction((el, e) => { e.stopPropagation(); archiveOneUrl(sourceUrl, lf.title || '', lf.inv_id || invId, lf.target || target, el, true); });
+    const webcheckAction = regAction((el, e) => { e.stopPropagation(); runWebCheck(sourceUrl, lf.inv_id || invId, lf.target || target); });
+    const forensicAction = regAction((el, e) => { e.stopPropagation(); inspectDocumentForensics(sourceUrl, lf.inv_id || invId, lf.target || target, el); });
+    const offlineAction = regAction((el, e) => { e.stopPropagation(); openOfflineArchive(lf.archive_id || '', lf.title || lf.url || ''); });
+    const pivotAction = regAction((el, e) => { e.stopPropagation(); pivotTarget(lf.value || lf.target || ''); });
     const confPct = Math.round((lf.confidence ?? 0.5) * 100);
     const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
     const visTags = (lf.tags || []).filter(t => t.startsWith('type:') || t.startsWith('art:') || t.startsWith('vitality:') || t.startsWith('qual:')).filter(t => t !== 'art:general' && t !== 'vitality:date_inconnue').slice(0, 5);
@@ -156,7 +166,7 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
     return `
       <div class="result-item" style="margin-bottom:8px;">
         <div class="row" style="justify-content:space-between;">
-          <div class="title">${lf.url ? `<a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value)}</div>
+          <div class="title">${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value)}</div>
           <span class="badge ${confCls}">${confPct}%</span>
         </div>
         ${lf.url ? `<div class="url">${esc(lf.url)}</div>` : `<div class="url">${esc(lf.value)}</div>`}
@@ -167,12 +177,12 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
           ${visTags.map(t => `<span class="tree-tag-mini">${esc(t)}</span>`).join('')}
           <span class="muted">${esc(lf.observed_at || lf.created_at || '')}</span>
           ${lf.archive_id
-            ? `<button class="sm" onclick="(function(d){openOfflineArchive(d.id,d.title)})(_actionStore.get('${ok}'))">📖 Lire hors-ligne</button>`
-            : (lf.url ? `<button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,false)})(_actionStore.get('${ak}'),this)">📦 Archiver</button>` : '')}
-          ${lf.url ? `<button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,true)})(_actionStore.get('${ak}'),this)">📸 PNG</button>` : ''}
-          ${lf.url ? `<button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${ak}'))">🌐 Web-Check</button>` : ''}
-          ${(lf.category === 'document' && lf.url) ? `<button class="sec sm" onclick="(function(d,b){inspectDocumentForensics(d.url,d.invId,d.target,b)})(_actionStore.get('${ak}'),this)">🔬 Forensics</button>` : ''}
-          <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivot</button>
+            ? `<button type="button" class="sm" data-action="run-registered" data-reg="${offlineAction}">📖 Lire hors-ligne</button>`
+            : (sourceUrl ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${archiveAction}">📦 Archiver</button>` : '')}
+          ${sourceUrl ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${pngAction}">📸 PNG</button>` : ''}
+          ${sourceUrl ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${webcheckAction}">🌐 Web-Check</button>` : ''}
+          ${(lf.category === 'document' && sourceUrl) ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${forensicAction}">🔬 Forensics</button>` : ''}
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${pivotAction}">Pivot</button>
         </div>
       </div>
     `;
@@ -181,28 +191,30 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
   function renderNode(node) {
     const isOpen = !!node.default_expanded;
     const profCls = node.node_type === 'profile_root' ? ' profile-root' : (node.node_type === 'sub_profile' ? ' sub-profile' : (node.node_type === 'sub_sub_profile' ? ' sub-sub-profile' : ''));
-    const famCls = (node.node_type === 'family' ? (' ' + String(node.key || '').replace(':', '-')) : '') + profCls;
+    const familyCls = node.node_type === 'family' ? (' ' + String(node.key || '').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 80)) : '';
+    const famCls = familyCls + profCls;
     const lvlText = node.node_type === 'profile_root' ? 'PROFIL' : (node.node_type === 'sub_profile' ? 'SOUS-PROFIL' : (node.node_type === 'sub_sub_profile' ? 'SOUS-SOUS-PROFIL' : (node.level_label || ('P' + node.depth))));
     const confPct = Math.round((node.max_confidence ?? 0) * 100);
     const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
     const isQuietFamily = node.node_type === 'family' && (node.key === 'family:homonym' || node.key === 'family:noise');
-    const idCount = node.identity_count || (node.children ? node.children.length : 0);
+    const idCount = Number(node.identity_count) || (node.children ? node.children.length : 0);
 
     // Actions contextuelles par type de palier
     let actionsHtml = '';
     if (node.node_type === 'identity') {
       const canMerge = mainIdentityId && node.primary_finding_id && node.primary_finding_id !== mainIdentityId;
       if (canMerge) {
-        const mk = regData({mainId: mainIdentityId, nodeId: node.primary_finding_id, invId, context});
-        actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();(function(d,b){mergeIdentityWithMain(d.mainId,d.nodeId,d.invId,d.context,b)})(_actionStore.get('${mk}'),this)">🔗 Fusionner avec principale</button>`;
+        const mergeAction = regAction((el, e) => { e.stopPropagation(); mergeIdentityWithMain(mainIdentityId, node.primary_finding_id, invId, context, el); });
+        actionsHtml += `<button type="button" class="sec sm" data-action="run-registered" data-reg="${mergeAction}">🔗 Fusionner avec principale</button>`;
       }
       if (node.primary_target) {
-        const pk = regData(node.primary_target);
-        actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();pivotTarget(_actionStore.get('${pk}'))" title="Chercher à partir de cette information">🔄 Rechercher à partir de cette piste</button>`;
+        const pivotAction = regAction((el, e) => { e.stopPropagation(); pivotTarget(node.primary_target); });
+        actionsHtml += `<button type="button" class="sec sm" data-action="run-registered" data-reg="${pivotAction}" title="Chercher à partir de cette information">🔄 Rechercher à partir de cette piste</button>`;
       }
     } else if (node.depth >= 2 && node.urls && node.urls.length) {
-      const bk = regData({urls: node.urls, invId, target});
-      actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();(function(d,b){archiveBranchUrls(d.urls,d.invId,d.target,b)})(_actionStore.get('${bk}'),this)">📦 Archiver branche (${node.urls.length})</button>`;
+      const branchUrls = node.urls.slice();
+      const archiveAction = regAction((el, e) => { e.stopPropagation(); archiveBranchUrls(branchUrls, invId, target, el); });
+      actionsHtml += `<button type="button" class="sec sm" data-action="run-registered" data-reg="${archiveAction}">📦 Archiver branche (${node.urls.length})</button>`;
     }
 
     const domBadges = Object.keys(node.tags_summary || {})
@@ -212,32 +224,42 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
       .join('');
 
     const compactHint = isQuietFamily
-      ? `<span class="tree-compact-hint">— ${idCount} groupe(s), ${node.total_leaves} élément(s) masqué(s) par défaut</span>`
+      ? `<span class="tree-compact-hint">— ${esc(idCount)} groupe(s), ${esc(node.total_leaves)} élément(s) masqué(s) par défaut</span>`
       : '';
 
     const childrenHtml = (node.children || []).map(renderNode).join('');
     const leavesHtml = (node.leaves || []).map(renderLeaf).join('');
 
-    const chanceColor = (node.chance_pct || 0) >= 80 ? '#22c55e' : ((node.chance_pct || 0) >= 50 ? '#38bdf8' : '#f59e0b');
-    const chanceBadge = (node.chance_pct !== undefined && node.chance_pct !== null)
-      ? `<span class="chance-meter" title="Chance cible estimée (modèle bayésien)"><span class="chance-track"><span class="chance-fill" style="width:${Math.min(100, Math.max(5, node.chance_pct))}%; background:${chanceColor};"></span></span><span style="color:${chanceColor};">${node.chance_pct}%</span></span>`
+    const rawChance = Number(node.chance_pct);
+    const hasChance = node.chance_pct !== undefined && node.chance_pct !== null && Number.isFinite(rawChance);
+    const chancePct = hasChance ? Math.min(100, Math.max(0, rawChance)) : 0;
+    const chanceColor = chancePct >= 80 ? '#22c55e' : (chancePct >= 50 ? '#38bdf8' : '#f59e0b');
+    const chanceBadge = hasChance
+      ? `<span class="chance-meter" title="Chance cible estimée (modèle bayésien)"><span class="chance-track"><span class="chance-fill" style="width:${Math.max(5, chancePct)}%; background:${chanceColor};"></span></span><span style="color:${chanceColor};">${chancePct}%</span></span>`
       : `<span class="badge ${confCls}">${confPct}%</span>`;
 
     const softHtml = (node.soft_candidates && node.soft_candidates.length)
-      ? node.soft_candidates.map(sc => `
+      ? node.soft_candidates.map(sc => {
+        const chanceRaw = Number(sc.chance_pct);
+        const softChance = Number.isFinite(chanceRaw) ? Math.min(100, Math.max(0, chanceRaw)) : 0;
+        const profilePath = node.profile_path || node.label || '';
+        const confirmAction = regAction((el, e) => { e.stopPropagation(); confirmProfileHyp(invId, sc.id, profilePath, 'confirm'); });
+        const rejectAction = regAction((el, e) => { e.stopPropagation(); confirmProfileHyp(invId, sc.id, profilePath, 'reject'); });
+        return `
           <div class="result-item" style="margin-bottom:6px; border:1px dashed #64748b; background:var(--deep);">
             <div class="row" style="justify-content:space-between; gap:8px;">
               <div style="font-size:0.82rem;">
-                <span class="badge b-warn">🔀 Hypothèse ${sc.chance_pct}%</span>
+                <span class="badge b-warn">🔀 Hypothèse ${softChance}%</span>
                 <strong>${esc(sc.title)}</strong>
               </div>
               <div class="row" style="gap:4px;">
-                <button class="sm" onclick="confirmProfileHyp('${esc(invId)}','${esc(sc.id)}','${esc(node.profile_path || node.label)}','confirm')">✓ Confirmer ici</button>
-                <button class="sec sm" onclick="confirmProfileHyp('${esc(invId)}','${esc(sc.id)}','${esc(node.profile_path || node.label)}','reject')">✕ Écarter</button>
+                <button type="button" class="sm" data-action="run-registered" data-reg="${confirmAction}">✓ Confirmer ici</button>
+                <button type="button" class="sec sm" data-action="run-registered" data-reg="${rejectAction}">✕ Écarter</button>
               </div>
             </div>
           </div>
-        `).join('')
+        `;
+      }).join('')
       : '';
 
     return `
@@ -247,7 +269,7 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
             <span class="tree-caret">▸</span>
             <span class="tree-lvl">${esc(lvlText)}</span>
             <span class="tree-label">${esc(node.label)}</span>
-            <span class="badge b-info">${node.total_leaves}</span>
+            <span class="badge b-info">${esc(node.total_leaves)}</span>
             ${chanceBadge}
             ${domBadges}
             ${compactHint}

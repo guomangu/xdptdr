@@ -104,10 +104,10 @@ async function verifyAllArchives() {
     </tr>
   `).join('');
   openInspectModal(
-    `🛡️ Audit cryptographique : ${res.valid}/${res.total} archive(s) intègre(s)`,
+    `🛡️ Audit cryptographique : ${esc(res.valid)}/${esc(res.total)} archive(s) intègre(s)`,
     `<div class="chips" style="margin-bottom:10px;">
-       <span class="badge b-ok">Valides : ${res.valid}</span>
-       <span class="badge ${res.tampered ? 'b-err' : 'b-info'}">Altérées : ${res.tampered}</span>
+       <span class="badge b-ok">Valides : ${esc(res.valid)}</span>
+       <span class="badge ${res.tampered ? 'b-err' : 'b-info'}">Altérées : ${esc(res.tampered)}</span>
      </div>
      ${rows ? `<table><thead><tr><th>Statut</th><th>Archive</th><th>Scellement</th><th>Date UTC</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="muted">Aucune archive dans ce périmètre.</p>'}`
   );
@@ -136,11 +136,14 @@ async function runQuickSocmint(btn) {
   }
   const hits = res.results || [];
   const listHtml = hits.length
-    ? hits.map(h => `<div class="result-item"><strong>${esc(h.site || h.service || '')}</strong> ${h.url ? `<div class="url"><a href="${esc(h.url)}" target="_blank">${esc(h.url)}</a></div>` : ''}</div>`).join('')
+    ? hits.map(h => {
+      const url = safeHttpUrl(h.url);
+      return `<div class="result-item"><strong>${esc(h.site || h.service || '')}</strong> ${url ? `<div class="url"><a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(h.url)}</a></div>` : (h.url ? `<div class="url">${esc(h.url)}</div>` : '')}</div>`;
+    }).join('')
     : '<p class="muted">Aucun compte public confirmé.</p>';
   openInspectModal(
-    `🧑‍💻 SOCMINT (${res.engine}) : ${res.count} résultat(s)`,
-    `<div class="badge b-ok" style="margin-bottom:10px;">+${res.stored_findings || 0} découvertes classées dans le Coffre</div>${listHtml}`
+    `🧑‍💻 SOCMINT (${String(res.engine || '')}) : ${String(res.count || 0)} résultat(s)`,
+    `<div class="badge b-ok" style="margin-bottom:10px;">+${esc(res.stored_findings || 0)} découvertes classées dans le Coffre</div>${listHtml}`
   );
   refreshHealth();
   loadActivityFeed();
@@ -219,7 +222,7 @@ async function inspectDocumentForensics(url, invId, target, btn) {
     return;
   }
   const html = `
-    <div class="badge b-ok" style="margin-bottom:10px;">+${res.stored_findings || 0} entités &amp; métadonnées indexées dans le Coffre FTS5</div>
+    <div class="badge b-ok" style="margin-bottom:10px;">+${esc(res.stored_findings || 0)} entités &amp; métadonnées indexées dans le Coffre FTS5</div>
     <h3>📋 Métadonnées extraites (ExifTool)</h3>
     <pre>${esc(JSON.stringify(res.metadata || {}, null, 2))}</pre>
     <h3>🧩 Entités extraites</h3>

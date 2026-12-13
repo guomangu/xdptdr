@@ -62,6 +62,9 @@ function _renderNativeInfoRow(c, valSet, rejSet) {
   const isRej = rejSet.has(key);
   const tier = _normTier(c.tier);
   const rk = regData(c);
+  const validateAction = regAction(() => triageValidate(rk));
+  const rejectAction = regAction(() => triageReject(rk));
+  const socialUrl = safeHttpUrl(c.socialPivot && c.socialPivot.profileUrl);
   const valListHtml = typeof renderValidatedLinksListHtml === 'function' ? renderValidatedLinksListHtml(c.matchedValidatedTokens) : '';
   const citesHtml = typeof renderLinkedCitationsHtml === 'function'
     ? renderLinkedCitationsHtml(c.linkedCitations, 3)
@@ -71,8 +74,8 @@ function _renderNativeInfoRow(c, valSet, rejSet) {
       <div class="row" style="gap:6px; align-items:center;">
         <span class="chip-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${tier}" data-kind="${esc(c.kind || '')}" title="Changer le type">${esc(fluxKindLabel(c.kind))}</span>
         <strong style="font-size:0.88rem; word-break:break-word;">${esc(c.label)}</strong>
-        ${c.socialPivot && c.socialPivot.profileUrl ? `<a class="lc-pivot" href="${esc(c.socialPivot.profileUrl)}" target="_blank" rel="noreferrer" title="Compte pivot identifié">👤 ${esc(c.socialPivot.account || c.socialPivot.platform)} ↗</a>` : ''}
-        ${c.evidence ? `<span class="badge b-ok" style="font-size:0.68rem;">★${c.evidence}</span>` : ''}
+        ${socialUrl ? `<a class="lc-pivot" href="${esc(socialUrl)}" target="_blank" rel="noopener noreferrer" title="Compte pivot identifié">👤 ${esc(c.socialPivot.account || c.socialPivot.platform)} ↗</a>` : ''}
+        ${c.evidence ? `<span class="badge b-ok" style="font-size:0.68rem;">★${esc(c.evidence)}</span>` : ''}
         ${isVal ? `<span class="badge b-ok" style="font-size:0.68rem;">✓ Validé</span>` : ''}
         ${isRej ? `<span class="badge b-err" style="font-size:0.68rem;">✕ Refusé</span>` : ''}
       </div>
@@ -80,8 +83,8 @@ function _renderNativeInfoRow(c, valSet, rejSet) {
       ${citesHtml}
     </div>
     <div class="native-info-acts">
-      ${!isVal ? `<button type="button" class="btn-ok" style="padding:4px 9px; font-size:0.74rem;" onclick="triageValidate('${rk}')" title="Valider et ajouter à l'Arbre Personnel">✓ Valider</button>` : ''}
-      ${!isRej ? `<button type="button" class="btn-rej" style="padding:4px 9px; font-size:0.74rem;" onclick="triageReject('${rk}')" title="Refuser et déplacer dans l'Arbre Refusé">✕ Refuser</button>` : ''}
+      ${!isVal ? `<button type="button" class="btn-ok" style="padding:4px 9px; font-size:0.74rem;" data-action="run-registered" data-reg="${validateAction}" title="Valider et ajouter à l'Arbre Personnel">✓ Valider</button>` : ''}
+      ${!isRej ? `<button type="button" class="btn-rej" style="padding:4px 9px; font-size:0.74rem;" data-action="run-registered" data-reg="${rejectAction}" title="Refuser et déplacer dans l'Arbre Refusé">✕ Refuser</button>` : ''}
       <button type="button" class="btn-ghost" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur cette info">Pivoter</button>
       <button type="button" class="btn-ghost" data-action="filter-info" data-token="${esc(c.token)}" title="Voir les sources contenant cette info">Sources</button>
     </div>
@@ -171,7 +174,7 @@ function renderFluxFeed() {
         </summary>
         <div class="native-branch-body">
           ${shown.map(c => _renderNativeInfoRow(c, valSet, rejSet)).join('')}
-          ${more > 0 ? `<div class="load-more-bar"><button type="button" class="sec sm" onclick="nativeLoadMoreTier('${tierObj.key}')">Afficher +25 suivants (${more} restant(s))</button></div>` : ''}
+          ${more > 0 ? `<div class="load-more-bar"><button type="button" class="sec sm" data-action="run-registered" data-reg="${regAction(() => nativeLoadMoreTier(tierObj.key))}">Afficher +25 suivants (${more} restant(s))</button></div>` : ''}
         </div>
       </details>`;
     }).join('');
@@ -226,6 +229,7 @@ function _fluxConfBadge(lf) {
 // Carte source propre et lisible (tags sur 1 ligne, snippet sur 2 lignes, actions hiérarchisées)
 function renderFluxCard(lf) {
   const id = lf.id || '';
+  const sourceUrl = safeHttpUrl(lf.url);
   const {pct, cls} = _fluxConfBadge(lf);
   const host = extractRootDomain(lf.url || '');
   const vlinks = typeof countValidatedLinksForFinding === 'function' ? countValidatedLinksForFinding(lf) : {count: 0, matchedTokens: []};
@@ -253,11 +257,11 @@ function renderFluxCard(lf) {
   const remainingHtml = remaining.map(c => renderInfoChip(Object.assign({count: 1}, c))).join('');
   return `<div class="src-card ${HubState.selectedCardId === id ? 'kbd-focus' : ''}" data-card-id="${esc(id)}" data-action="select-card">
     <div class="src-title-row">
-      <span class="src-title" style="flex:1; min-width:0;">${lf.url ? `<a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value || '—')}</span>
+      <span class="src-title" style="flex:1; min-width:0;">${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(lf.title || lf.url)}</a>` : esc(lf.title || lf.value || '—')}</span>
       <span class="conf-badge ${cls}" title="Confiance C(v)">${pct}%</span>
     </div>
     ${lf.url
-      ? `<div class="src-sub" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(host || lf.url)} ↗</a>${lf.engine || lf.source ? ' · ' + esc(lf.engine || lf.source) : ''}${lf.observed_at ? ' · ' + esc(String(lf.observed_at).slice(0, 16)) : ''}</div>`
+      ? `<div class="src-sub" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(host || lf.url)} ↗</a>` : `<span>${esc(lf.url)}</span>`}${lf.engine || lf.source ? ' · ' + esc(lf.engine || lf.source) : ''}${lf.observed_at ? ' · ' + esc(String(lf.observed_at).slice(0, 16)) : ''}</div>`
       : `<div class="src-sub">${esc(lf.value || '')}</div>`}
     ${lf.snippet ? `<div class="src-snippet">${esc(lf.snippet)}</div>` : ''}
     ${(corrBadges || validated >= 2 || isDelta) ? `<div class="corr-row">${corrBadges}${validated >= 2 ? `<span class="corr-badge" style="margin-top:0;">✓ ${validated} combinées</span>` : ''}${isDelta ? `<span class="delta-badge" style="margin-top:0;">Nouveau</span>` : ''}</div>` : ''}
@@ -265,10 +269,10 @@ function renderFluxCard(lf) {
     <div class="src-actions">
       <button type="button" class="btn-ghost" data-action="pivot-branch" data-reg="${pk}">Pivoter</button>
       <button type="button" class="btn-rej" style="padding:3px 8px; font-size:0.74rem;" data-action="refuse-card" data-reg="${pk}">✕ Rejeter</button>
-      ${lf.archive_id ? `<button type="button" class="btn-ok" style="padding:3px 8px; font-size:0.74rem;" data-action="offline" data-reg="${ok}">Lire hors-ligne</button>` : (lf.url ? `<button type="button" class="btn-ghost" data-action="archive" data-reg="${ak}">Archiver</button>` : '')}
-      ${lf.url ? `<button type="button" class="btn-ghost" data-action="webcheck" data-reg="${ak}">Web-Check</button>` : ''}
-      ${lf.url ? `<button type="button" class="btn-ghost" data-action="png" data-reg="${ak}">PNG</button>` : ''}
-      ${isDoc && lf.url ? `<button type="button" class="btn-ghost" data-action="forensics" data-reg="${ak}">Forensics</button>` : ''}
+      ${lf.archive_id ? `<button type="button" class="btn-ok" style="padding:3px 8px; font-size:0.74rem;" data-action="offline" data-reg="${ok}">Lire hors-ligne</button>` : (sourceUrl ? `<button type="button" class="btn-ghost" data-action="archive" data-reg="${ak}">Archiver</button>` : '')}
+      ${sourceUrl ? `<button type="button" class="btn-ghost" data-action="webcheck" data-reg="${ak}">Web-Check</button>` : ''}
+      ${sourceUrl ? `<button type="button" class="btn-ghost" data-action="png" data-reg="${ak}">PNG</button>` : ''}
+      ${isDoc && sourceUrl ? `<button type="button" class="btn-ghost" data-action="forensics" data-reg="${ak}">Forensics</button>` : ''}
       <button type="button" class="btn-ghost" data-action="enrich-result" data-reg="${ek}">Enrichir</button>
       <button type="button" class="btn-ghost" data-action="inspect" data-card-id="${esc(id)}" style="margin-left:auto;">Inspecter ↗</button>
     </div>
@@ -298,7 +302,7 @@ function renderFluxRails(portrait, tagsData) {
     const artLabels = (tagsData.labels && tagsData.labels.arts) || {};
     tagsEl.innerHTML = (top.length || topArt.length)
       ? [...top.map(([k, n]) => ({k, n, l: labels[k] || k})), ...topArt.map(([k, n]) => ({k, n, l: artLabels[k] || k}))]
-          .map(x => `<button type="button" class="micro-tag" data-action="add-token" data-token="${esc(x.k)}" data-tier="characteristic" title="${esc(x.n)} source(s) — ajouter à la barre">${esc(x.l)} <span style="opacity:.6;">${x.n}</span></button>`).join('')
+          .map(x => `<button type="button" class="micro-tag" data-action="add-token" data-token="${esc(x.k)}" data-tier="characteristic" title="${esc(x.n)} source(s) — ajouter à la barre">${esc(x.l)} <span style="opacity:.6;">${esc(x.n)}</span></button>`).join('')
       : '<span class="muted" style="font-size:0.76rem;">—</span>';
   }
 }

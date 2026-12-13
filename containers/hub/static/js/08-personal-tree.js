@@ -174,16 +174,19 @@ function _rarityScore(c, total) {
 function _infoSourcesHtml(c) {
   const srcs = (c.sources || []).slice(0, 2);
   if (!srcs.length) return '';
-  return `<span class="info-srcs" title="Source(s) de cette information">` + srcs.map(s => s.url
-    ? `<a class="info-src" href="${esc(s.url)}" target="_blank" rel="noreferrer" title="${esc(s.title || s.url)}">${esc(s.host || 'source')} ↗</a>`
-    : `<span class="info-src" title="${esc(s.source || '')}">${esc(s.source || 'src')}</span>`).join('') + '</span>';
+  return `<span class="info-srcs" title="Source(s) de cette information">` + srcs.map(s => {
+    const url = safeHttpUrl(s.url);
+    return url
+    ? `<a class="info-src" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.title || s.url)}">${esc(s.host || 'source')} ↗</a>`
+    : `<span class="info-src" title="${esc(s.source || '')}">${esc(s.source || 'src')}</span>`;
+  }).join('') + '</span>';
 }
 function renderInfoChip(c) {
   const tier = _normTier(c.tier);
   return `<button type="button" class="micro-tag tier-${esc(tier)}" data-action="add-token" data-token="${esc(c.token)}" data-tier="${esc(tier)}" data-kind="${esc(c.kind || '')}"
     title="Valider « ${esc(c.token)} » (${esc(fluxKindLabel(c.kind))}) — ajouter à l'Arbre Personnel Validé">
     <span class="tag-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${esc(tier)}" data-kind="${esc(c.kind || '')}" title="Changer le type">${esc(fluxKindLabel(c.kind))}</span>
-    <span>${esc(c.label)}</span>${c.evidence ? `<span class="ev">★${c.evidence}</span>` : ''}
+    <span>${esc(c.label)}</span>${c.evidence ? `<span class="ev">★${esc(c.evidence)}</span>` : ''}
     <span class="tag-act ok" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur cette info">⇄</span>
     <span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Refuser cette info">✕</span>
   </button>`;
@@ -319,7 +322,7 @@ function _renderPersonalInfoCard(t, isRejected, infoMap) {
   const info = infoMap.get(String(t.token || '').toLowerCase());
   const tier = _normTier(t.tier || (info && info.tier));
   const tierObj = _RARITY_TIERS.find(x => x.key === tier) || _RARITY_TIERS[3];
-  const srcUrl = t.sourceUrl || (info && info.bestSource && info.bestSource.url) || '';
+  const srcUrl = safeHttpUrl(t.sourceUrl || (info && info.bestSource && info.bestSource.url) || '');
   const srcHost = t.sourceHost || (info && info.bestSource && info.bestSource.host) || '';
   const citation = t.citation || (info && info.citation) || (t.origin === 'initial' ? 'Information initiale fournie' : '');
   const count = info ? info.count : 0;
@@ -332,7 +335,7 @@ function _renderPersonalInfoCard(t, isRejected, infoMap) {
       ${count > 0 ? `<span class="badge b-info" style="margin-left:auto; font-size:0.68rem;">×${count} src</span>` : ''}
     </div>
     ${srcUrl
-      ? `<div class="pt-card-src"><a href="${esc(srcUrl)}" target="_blank" rel="noreferrer" title="${esc(srcUrl)}">${esc(srcHost || srcUrl)} ↗</a></div>`
+      ? `<div class="pt-card-src"><a href="${esc(srcUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(srcUrl)}">${esc(srcHost || srcUrl)} ↗</a></div>`
       : (srcHost ? `<div class="pt-card-src muted">Source : ${esc(srcHost)}</div>` : '')}
     ${citation ? `<div class="pt-card-quote" title="${esc(citation)}">« ${esc(citation)} »</div>` : ''}
     <div class="pt-card-foot">
@@ -411,6 +414,11 @@ function renderPersonalTree() {
       const first = queue[0];
       const rk = regData(first);
       const bs = first.bestSource || {};
+      const validateAction = regAction(() => triageValidate(rk));
+      const rejectAction = regAction(() => triageReject(rk));
+      const skipAction = regAction(() => triageSkip(first.token));
+      const rejectDomainAction = bs.host ? regAction(() => triageRejectDomain(bs.host)) : '';
+      const socialUrl = safeHttpUrl(first.socialPivot && first.socialPivot.profileUrl);
       const valListHtml = typeof renderValidatedLinksListHtml === 'function' ? renderValidatedLinksListHtml(first.matchedValidatedTokens) : '';
       const citesHtml = typeof renderLinkedCitationsHtml === 'function'
         ? renderLinkedCitationsHtml(first.linkedCitations, 3)
@@ -424,22 +432,22 @@ function renderPersonalTree() {
         <div class="triage-val-row">
           <span class="chip-kind" data-action="set-kind" data-token="${esc(first.token)}" data-tier="${tierObj.key}" data-kind="${esc(first.kind || '')}" title="Changer le type">${esc(fluxKindLabel(first.kind))}</span>
           <span class="triage-val">${esc(first.label)}</span>
-          ${first.socialPivot && first.socialPivot.profileUrl ? `<a class="lc-pivot" href="${esc(first.socialPivot.profileUrl)}" target="_blank" rel="noreferrer" title="Compte social pivot (valider 1 seule fois)">👤 ${esc(first.socialPivot.account || first.socialPivot.platform)} ↗</a>` : ''}
+          ${socialUrl ? `<a class="lc-pivot" href="${esc(socialUrl)}" target="_blank" rel="noopener noreferrer" title="Compte social pivot (valider 1 seule fois)">👤 ${esc(first.socialPivot.account || first.socialPivot.platform)} ↗</a>` : ''}
         </div>
         ${valListHtml}
         ${citesHtml}
         <div class="triage-actions">
-          <button type="button" class="btn-ok" aria-label="Garder cette information : ${esc(first.label)}" onclick="triageValidate('${rk}')">✓ Garder</button>
-          <button type="button" class="btn-rej" aria-label="Refuser cette information : ${esc(first.label)}" onclick="triageReject('${rk}')">✕ Refuser</button>
-          <button type="button" class="btn-ghost" onclick="triageSkip('${esc(first.token)}')" title="Afficher la piste suivante sans décider">» Passer</button>
-          ${bs.host ? `<button type="button" class="btn-ghost" onclick="triageRejectDomain('${esc(bs.host)}')" title="Refuser tout le domaine racine ${esc(bs.host)}">✕ ${esc(bs.host)}</button>` : ''}
+          <button type="button" class="btn-ok" aria-label="Garder cette information : ${esc(first.label)}" data-action="run-registered" data-reg="${validateAction}">✓ Garder</button>
+          <button type="button" class="btn-rej" aria-label="Refuser cette information : ${esc(first.label)}" data-action="run-registered" data-reg="${rejectAction}">✕ Refuser</button>
+          <button type="button" class="btn-ghost" data-action="run-registered" data-reg="${skipAction}" title="Afficher la piste suivante sans décider">» Passer</button>
+          ${bs.host ? `<button type="button" class="btn-ghost" data-action="run-registered" data-reg="${rejectDomainAction}" title="Refuser tout le domaine racine ${esc(bs.host)}">✕ ${esc(bs.host)}</button>` : ''}
         </div>
       </div>`;
     }).join('');
     deckEl.innerHTML = `<div class="triage-deck">
       <div class="triage-deck-hdr">
       <span class="triage-deck-title">Pistes à examiner — une proposition par catégorie <span class="badge b-info" style="margin-left:4px;">${pendingAll.length} en attente</span></span>
-      ${skippedSet.size > 0 ? `<button type="button" class="btn-ghost" onclick="triageResetSkipped()">↺ Réafficher les ${skippedSet.size} pistes passées</button>` : ''}
+      ${skippedSet.size > 0 ? `<button type="button" class="btn-ghost" data-action="run-registered" data-reg="${regAction(() => triageResetSkipped())}">↺ Réafficher les ${skippedSet.size} pistes passées</button>` : ''}
       </div>
       <div class="triage-grid">${cardsHtml}</div>
     </div>`;

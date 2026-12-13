@@ -115,7 +115,7 @@ function drawGraph() {
 
   // Nœuds
   for (const n of _gNodes) {
-    const color = CAT_COLORS[n.category] || '#94a3b8';
+    const color = Object.prototype.hasOwnProperty.call(CAT_COLORS, n.category) ? CAT_COLORS[n.category] : '#94a3b8';
     ctx.beginPath();
     ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
     ctx.fillStyle = n.source === 'target_root' ? '#f8fafc' : color;
@@ -233,8 +233,11 @@ async function onGraphNodeClick(node) {
   _gSelectedId = node.id;
   drawGraph();
   const rels = _gEdges.filter(e => e.src_finding_id === node.id || e.dst_finding_id === node.id);
-  const pk = regData(node.value || node.target || '');
-  const wk = regData({url: node.url || node.value || '', invId: node.inv_id || '', target: node.target || ''});
+  const sourceUrl = safeHttpUrl(node.url);
+  const pivotAction = regAction(() => pivotTarget(node.value || node.target || ''));
+  const vaultAction = regAction(() => openVaultForInv(node.inv_id));
+  const webcheckAction = regAction(() => runWebCheck(sourceUrl, node.inv_id || '', node.target || ''));
+  const archiveAction = regAction(() => { switchTab('vault'); openOfflineArchive(node.archive_id, 'Archive'); });
   const famLabels = {
     'family:direct': '🎯 Cible directe',
     'family:ecosystem': '🔗 Écosystème lié',
@@ -244,7 +247,7 @@ async function onGraphNodeClick(node) {
   const famCls = node.family === 'family:direct' ? 'b-ok' : (node.family === 'family:ecosystem' ? 'b-info' : 'b-warn');
   document.getElementById('graph-node-inspector').innerHTML = `
     <div style="margin-bottom:8px; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
-      <span class="badge b-ok">${CAT_COLORS[node.category] ? CAT_LABELS[node.category] : esc(node.category)}</span>
+      <span class="badge b-ok">${esc(CAT_COLORS[node.category] ? CAT_LABELS[node.category] : node.category)}</span>
       ${node.family ? `<span class="badge ${famCls}">${famLabels[node.family] || esc(node.family)}</span>` : ''}
       <span class="badge b-info">${esc(node.source)}</span>
       <span class="muted">conf ${Math.round((node.confidence ?? 0.85) * 100)}%</span>
@@ -264,10 +267,10 @@ async function onGraphNodeClick(node) {
     ${(node.created_at_ext || node.updated_at_ext || node.closed_at_ext) ? `<div class="muted" style="font-size:0.76rem; margin-bottom:6px;">🕒 Cycle de vie : ${node.created_at_ext ? 'Créé ' + esc(node.created_at_ext.slice(0, 10)) : ''} ${node.updated_at_ext ? '· MAJ ' + esc(node.updated_at_ext.slice(0, 10)) : ''} ${node.closed_at_ext ? '· Clos ' + esc(node.closed_at_ext.slice(0, 10)) : ''}</div>` : ''}
     <div class="muted" style="font-size:0.78rem; margin-bottom:10px;">Observé : ${esc(node.observed_at || node.created_at)} · Relations : ${rels.length}</div>
     <div class="row">
-      <button class="sm" onclick="pivotTarget(_actionStore.get('${pk}'))">🎯 Pivoter</button>
-      ${node.inv_id ? `<button class="sec sm" onclick="openVaultForInv('${esc(node.inv_id)}')">🌲 Voir dans l'Arbre</button>` : ''}
-      ${node.url ? `<button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${wk}'))">🌐 Web-Check</button>` : ''}
-      ${node.archive_id ? `<button class="sec sm" onclick="switchTab('vault');openOfflineArchive('${esc(node.archive_id)}','Archive')">📖 Archive</button>` : ''}
+      <button type="button" class="sm" data-action="run-registered" data-reg="${pivotAction}">🎯 Pivoter</button>
+      ${node.inv_id ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${vaultAction}">🌲 Voir dans l'Arbre</button>` : ''}
+      ${sourceUrl ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${webcheckAction}">🌐 Web-Check</button>` : ''}
+      ${node.archive_id ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${archiveAction}">📖 Archive</button>` : ''}
     </div>
   `;
 }
@@ -296,18 +299,22 @@ function renderConflictsPanel(containerId, conflicts, invId) {
   el.innerHTML = `
     <div class="card" style="border:1px solid #f59e0b; background:rgba(245,158,11,0.07); margin-bottom:12px;">
       <h2><span>⚖️ Arbitrage humain des contradictions CONFLICTS_WITH (${conflicts.length})</span></h2>
-      ${conflicts.map(c => `
+      ${conflicts.map(c => {
+        const conflictInvId = invId || c.inv_id || '';
+        const confirmAction = regAction(() => resolveConflictAction(conflictInvId, c.src_id, c.dst_id, 'confirm_homonym'));
+        const mergeAction = regAction(() => resolveConflictAction(conflictInvId, c.src_id, c.dst_id, 'force_merge'));
+        return `
         <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; margin-bottom:6px; background:var(--deep); border-radius:8px; border:1px solid var(--deep);">
           <div style="min-width:260px; flex:1;">
             <div style="font-weight:600;">${esc(c.src_title)} <span style="color:#f59e0b;">⚡ CONFLICTS_WITH ⚡</span> ${esc(c.dst_title)}</div>
             <div class="muted" style="font-size:0.76rem;">${esc(c.evidence || 'Contradiction factuelle ou chronologique détectée')} ${c.resolved ? '· <span style="color:#22c55e;">Arbitré</span>' : ''}</div>
           </div>
           <div class="row" style="gap:6px;">
-            <button class="sec sm" onclick="resolveConflictAction('${esc(invId || c.inv_id || '')}','${esc(c.src_id)}','${esc(c.dst_id)}','confirm_homonym')">✅ Confirmer homonyme distinct</button>
-            <button class="sm" onclick="resolveConflictAction('${esc(invId || c.inv_id || '')}','${esc(c.src_id)}','${esc(c.dst_id)}','force_merge')">🔗 Forcer la fusion</button>
+            <button type="button" class="sec sm" data-action="run-registered" data-reg="${confirmAction}">✅ Confirmer homonyme distinct</button>
+            <button type="button" class="sm" data-action="run-registered" data-reg="${mergeAction}">🔗 Forcer la fusion</button>
           </div>
         </div>
-      `).join('')}
+      `;}).join('')}
     </div>
   `;
 }
@@ -334,14 +341,15 @@ function renderTimeline() {
     return;
   }
   strip.innerHTML = _gTimeline.slice(-60).map(t => {
-    const col = CAT_COLORS[t.category] || '#94a3b8';
+    const col = Object.prototype.hasOwnProperty.call(CAT_COLORS, t.category) ? CAT_COLORS[t.category] : '#94a3b8';
     const life = [
       t.created_at_ext ? `C:${t.created_at_ext.slice(0, 10)}` : '',
       t.updated_at_ext ? `U:${t.updated_at_ext.slice(0, 10)}` : '',
       t.closed_at_ext ? `X:${t.closed_at_ext.slice(0, 10)}` : '',
     ].filter(Boolean).join(' · ');
+    const focusAction = regAction(() => focusGraphNode(t.id));
     return `
-      <div class="tl-item" onclick="focusGraphNode('${esc(t.id)}')">
+      <div class="tl-item" role="button" tabindex="0" data-action="run-registered" data-reg="${focusAction}">
         <div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
           <span class="dot" style="background:${col};"></span>
           <span class="muted" style="font-size:0.72rem;">${esc(t.ts)}</span>

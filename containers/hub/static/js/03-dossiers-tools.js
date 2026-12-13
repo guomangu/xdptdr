@@ -80,10 +80,18 @@ function renderDossiersList() {
       ? `<details class="dossier-excl-tags"><summary><span class="badge b-err" style="font-size:0.68rem;">✕ ${excl.length} refusé(s)</span></summary><div class="dossier-tags-wrap">${excl.map(it => _renderDossierChip(it, true)).join('')}</div></details>`
       : '';
     const notePreview = String(inv.notes || '').trim();
+    const dossierId = String(inv.id ?? '');
+    const openAction = regAction(() => fluxLoadInv(dossierId));
+    const relaunchAction = regAction(() => relaunchDossier(dossierId));
+    const vaultAction = regAction(() => openVaultForInv(dossierId));
+    const graphAction = regAction(() => openGraphForInv(dossierId));
+    const pivotAction = regAction(() => triggerAutoPivot(dossierId));
+    const deleteAction = regAction(() => deleteDossier(dossierId));
+    const notesAction = regAction(() => saveNotes(dossierId));
     return `
     <div class="dossier-card${isActive ? ' active' : ''}" data-inv-id="${esc(inv.id)}">
       <div class="dossier-head">
-        <div class="dossier-title-col" onclick="fluxLoadInv('${esc(inv.id)}')" title="Cliquer pour ouvrir ce dossier dans Investigation">
+        <div class="dossier-title-col" role="button" tabindex="0" data-action="run-registered" data-reg="${openAction}" title="Cliquer pour ouvrir ce dossier dans Investigation">
           <div class="row" style="gap:6px; align-items:center;">
             ${isActive ? '<span class="badge b-ok">ACTIF</span>' : ''}
             <strong class="dossier-name">${esc(displayName)}</strong>
@@ -92,20 +100,20 @@ function renderDossiersList() {
           <div class="dossier-meta">
             <span>${esc(inv.created_at || '')}</span>
             <span>· VPN ${esc(inv.vpn_ip || '—')}</span>
-            <span>· ${inv.searxng_count || 0} résultat(s)</span>
+            <span>· ${esc(inv.searxng_count || 0)} résultat(s)</span>
             <span>· ${pos.length} validé(s)</span>
             ${excl.length ? `<span>· ${excl.length} refusé(s)</span>` : ''}
           </div>
         </div>
         <div class="dossier-actions">
-          <button class="sm" onclick="fluxLoadInv('${esc(inv.id)}')" title="Ouvrir dans l'onglet Investigation">Ouvrir</button>
-          <button class="sec sm" onclick="relaunchDossier('${esc(inv.id)}')" title="Ouvrir ce dossier et relancer en respectant ses refus">Relancer</button>
-          <button class="sec sm" onclick="openVaultForInv('${esc(inv.id)}')">Arbre</button>
-          <button class="sec sm" onclick="openGraphForInv('${esc(inv.id)}')">Graphe</button>
-          <button class="sec sm" onclick="triggerAutoPivot('${esc(inv.id)}')" title="Chercher des informations complémentaires à partir des pistes du dossier">Recherches complémentaires</button>
+          <button type="button" class="sm" data-action="run-registered" data-reg="${openAction}" title="Ouvrir dans l'onglet Investigation">Ouvrir</button>
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${relaunchAction}" title="Ouvrir ce dossier et relancer en respectant ses refus">Relancer</button>
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${vaultAction}">Arbre</button>
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${graphAction}">Graphe</button>
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${pivotAction}" title="Chercher des informations complémentaires à partir des pistes du dossier">Recherches complémentaires</button>
           <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=md"><button class="sec sm" type="button">MD</button></a>
           <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=json"><button class="sec sm" type="button">JSON</button></a>
-          <button class="danger sm" onclick="deleteDossier('${esc(inv.id)}')">Supprimer</button>
+          <button type="button" class="danger sm" data-action="run-registered" data-reg="${deleteAction}">Supprimer</button>
         </div>
       </div>
       <div class="dossier-tags-wrap">${posHtml || '<span class="muted" style="font-size:0.78rem;">Aucun tag structuré</span>'}${exclHtml}</div>
@@ -114,7 +122,7 @@ function renderDossiersList() {
         <div style="margin-top:8px;">
           <textarea id="note-${esc(inv.id)}" rows="2" style="width:100%;" placeholder="Notes d'analyste OSINT...">${esc(inv.notes || '')}</textarea>
           <div style="margin-top:6px;">
-            <button class="sec sm" onclick="saveNotes('${esc(inv.id)}')">Enregistrer les notes</button>
+            <button type="button" class="sec sm" data-action="run-registered" data-reg="${notesAction}">Enregistrer les notes</button>
           </div>
         </div>
       </details>
@@ -146,11 +154,20 @@ async function saveNotes(id) {
 }
 
 async function deleteDossier(id) {
-  await api('/api/investigations/delete', {
-    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id})
+  if (!id) return {ok: false, error: 'Dossier introuvable.'};
+  if (!window.confirm('Supprimer définitivement ce dossier et son historique ? Cette action ne peut pas être annulée.')) {
+    return {ok: false, cancelled: true};
+  }
+  const res = await api('/api/investigations/delete', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id, human_confirmed: true})
   });
+  if (!res || !res.ok) {
+    toast((res && res.error) || 'La suppression du dossier a échoué.');
+    return res;
+  }
   toast('Dossier supprimé.');
   loadDossiers();
+  return res;
 }
 
 // --- Outils connectés ---
@@ -216,18 +233,22 @@ function renderToolsCards() {
     {icon: '🤖', name: 'Passerelle MCP (Agents IA)', up: true, port: 'POST 127.0.0.1:8090/api/mcp', desc: 'Serveur JSON-RPC 2.0 exposant 6 outils OSINT natifs (search_vault, get_tree, investigate, archive, correlations, vpn_rotate).'},
   ];
   document.getElementById('tools-cards').innerHTML =
-    tools.map(t => `
+    tools.map(t => {
+      const port = Number(t.port);
+      const url = Number.isInteger(port) && port > 0 && port <= 65535 ? safeHttpUrl(`http://127.0.0.1:${port}`) : '';
+      return `
       <div class="card">
-        <h2><span>${t.icon} ${t.name}</span><span class="badge b-info">:${t.port}</span></h2>
-        <p class="muted">${t.desc}</p>
-        <a href="http://127.0.0.1:${t.port}" target="_blank"><button type="button">Ouvrir l'interface ↗</button></a>
+        <h2><span>${esc(t.icon)} ${esc(t.name)}</span><span class="badge b-info">:${esc(t.port)}</span></h2>
+        <p class="muted">${esc(t.desc)}</p>
+        ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer"><span class="sec sm">Ouvrir l'interface ↗</span></a>` : '<span class="muted">Interface non disponible</span>'}
       </div>
-    `).join('') +
+    `;
+    }).join('') +
     micro.map(m => `
       <div class="card">
-        <h2><span>${m.icon} ${m.name}</span><span class="badge ${m.up ? 'b-ok' : 'b-warn'}">${m.up ? 'ACTIF' : 'ARRÊTÉ'}</span></h2>
-        <p class="muted">${m.desc}</p>
-        <code class="muted">${m.port}</code>
+        <h2><span>${esc(m.icon)} ${esc(m.name)}</span><span class="badge ${m.up ? 'b-ok' : 'b-warn'}">${m.up ? 'ACTIF' : 'ARRÊTÉ'}</span></h2>
+        <p class="muted">${esc(m.desc)}</p>
+        <code class="muted">${esc(m.port)}</code>
       </div>
     `).join('');
 }
@@ -243,7 +264,7 @@ function renderCorrelationsBanner(containerId, correlations) {
     return;
   }
   const rowsHtml = correlations.slice(0, 8).map(c => {
-    const pk = regData(c.indicator || '');
+    const pivotAction = regAction(() => pivotTarget(c.indicator || ''));
     const desc = String(c.description || '');
     const shortDesc = desc.length > 110 ? desc.slice(0, 110) + '…' : desc;
     return `
@@ -256,7 +277,7 @@ function renderCorrelationsBanner(containerId, correlations) {
             ? `<details class="corr-details"><summary>${esc(shortDesc)} (voir détails)</summary><div style="margin-top:4px; word-break:break-word;">${esc(desc)}</div></details>`
             : (desc ? `<div class="muted" style="font-size:0.76rem; margin-top:2px;">${esc(desc)}</div>` : '')}
         </div>
-        <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivoter</button>
+        <button type="button" class="sec sm" data-action="run-registered" data-reg="${pivotAction}">Pivoter</button>
       </div>
     `;
   }).join('');
@@ -342,29 +363,39 @@ async function pollAutoPivot(invId) {
   if (bar) {
     bar.style.display = 'block';
     if (st.running) {
+      const currentLevel = Number.isFinite(Number(st.current_level)) ? Number(st.current_level) : 1;
+      const maxDepth = Number.isFinite(Number(st.max_depth)) ? Number(st.max_depth) : 2;
+      const safeAdded = Number.isFinite(Number(added)) ? Number(added) : 0;
+      const resumeAction = regAction(() => resumeAutoPivot(invId));
+      const pauseAction = regAction(() => pauseAutoPivot(invId));
+      const stopAction = regAction(() => stopAutoPivot(invId));
       bar.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div>
-            <span class="badge ${st.paused ? 'b-warn' : 'b-info'}">${st.paused ? '⏸️ EN PAUSE' : '🔄 RECHERCHES COMPLÉMENTAIRES'} · ÉTAPE ${st.current_level || 1}/${st.max_depth || 2}</span>
+            <span class="badge ${st.paused ? 'b-warn' : 'b-info'}">${st.paused ? '⏸️ EN PAUSE' : '🔄 RECHERCHES COMPLÉMENTAIRES'} · ÉTAPE ${currentLevel}/${maxDepth}</span>
             <strong style="margin-left:8px;">${esc(st.current_entity || 'Recherche en cours…')}</strong>
-            <span class="muted" style="margin-left:8px;">${pivotsCount} recherche(s) lancée(s) · +${added} découverte(s)</span>
+            <span class="muted" style="margin-left:8px;">${pivotsCount} recherche(s) lancée(s) · +${safeAdded} découverte(s)</span>
           </div>
           <div class="row" style="gap:6px;">
             ${st.paused
-              ? `<button class="sec sm" onclick="resumeAutoPivot('${esc(invId)}')">▶️ Reprendre</button>`
-              : `<button class="sec sm" onclick="pauseAutoPivot('${esc(invId)}')" title="Met en pause sans arrêter : aucune requête externe pendant la pause">⏸️ Pause</button>`}
-            <button class="danger sm" aria-label="Arrêter les recherches complémentaires" onclick="stopAutoPivot('${esc(invId)}')">⏹️ Arrêter</button>
+              ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${resumeAction}">▶️ Reprendre</button>`
+              : `<button type="button" class="sec sm" data-action="run-registered" data-reg="${pauseAction}" title="Met en pause sans arrêter : aucune requête externe pendant la pause">⏸️ Pause</button>`}
+            <button type="button" class="danger sm" aria-label="Arrêter les recherches complémentaires" data-action="run-registered" data-reg="${stopAction}">⏹️ Arrêter</button>
           </div>
         </div>
       `;
     } else {
+      const currentLevel = Number.isFinite(Number(st.current_level)) ? Number(st.current_level) : 0;
+      const maxDepth = Number.isFinite(Number(st.max_depth)) ? Number(st.max_depth) : 2;
+      const safeAdded = Number.isFinite(Number(added)) ? Number(added) : 0;
+      const correlationsCount = Number.isFinite(Number(st.correlations_count)) ? Number(st.correlations_count) : 0;
       const lastLog = (Array.isArray(st.log) && st.log.length) ? st.log[st.log.length - 1] : '';
       const reasonHtml = (pivotsCount === 0 && lastLog) ? `<div class="muted" style="font-size:0.78rem; margin-top:4px;">${esc(lastLog)}</div>` : '';
       bar.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div>
-            <span class="badge ${pivotsCount > 0 ? 'b-ok' : 'b-warn'}">${pivotsCount > 0 ? '✅' : 'ℹ️'} RECHERCHES COMPLÉMENTAIRES TERMINÉES (${st.current_level || 0}/${st.max_depth || 2} étapes)</span>
-            <span style="margin-left:8px;"><strong>${pivotsCount}</strong> recherche(s) lancée(s) · <strong>+${added}</strong> découverte(s) · <strong>${st.correlations_count || 0}</strong> rapprochement(s)</span>
+            <span class="badge ${pivotsCount > 0 ? 'b-ok' : 'b-warn'}">${pivotsCount > 0 ? '✅' : 'ℹ️'} RECHERCHES COMPLÉMENTAIRES TERMINÉES (${currentLevel}/${maxDepth} étapes)</span>
+            <span style="margin-left:8px;"><strong>${pivotsCount}</strong> recherche(s) lancée(s) · <strong>+${safeAdded}</strong> découverte(s) · <strong>${correlationsCount}</strong> rapprochement(s)</span>
             ${reasonHtml}
           </div>
           <button class="sec sm" onclick="document.getElementById('autopivot-live-bar').style.display='none'">Masquer</button>
@@ -465,7 +496,7 @@ async function runWebCheck(url, invId = '', target = '') {
   const html = `
     <div class="chips" style="margin-bottom:12px;">
       <span class="badge b-ok">HTTP ${esc(http.status)} · ${esc(wc.elapsed_ms)} ms</span>
-      <span class="badge b-info">+${res.stored_findings || 0} découvertes injectées dans le Coffre</span>
+      <span class="badge b-info">+${esc(res.stored_findings || 0)} découvertes injectées dans le Coffre</span>
       ${tls.tls_version ? `<span class="badge b-ok">${esc(tls.tls_version)}</span>` : ''}
     </div>
     <h3>🛠️ Technologies &amp; Analytics</h3>
@@ -475,7 +506,7 @@ async function runWebCheck(url, invId = '', target = '') {
     </div>
     <h3>🔐 Certificat TLS/X.509 &amp; SAN (${sans.length})</h3>
     <div class="muted" style="margin-bottom:6px;">Émetteur : ${esc((tls.issuer || {}).organizationName || 'Inconnu')} · Validité : ${esc(tls.notBefore || '')} → ${esc(tls.notAfter || '')}</div>
-    <div class="chips">${sans.slice(0, 30).map(s => `<span class="chip">${esc(s)} <button class="sec" onclick="closeInspectModal();pivotTarget('${esc(s.replace(/^\*\./, ''))}')">Pivot</button></span>`).join('') || '<span class="muted">Aucun SAN</span>'}</div>
+    <div class="chips">${sans.slice(0, 30).map(s => `<span class="chip">${esc(s)} <button type="button" class="sec" data-action="run-registered" data-reg="${regAction(() => { closeInspectModal(); pivotTarget(String(s).replace(/^\*\./, '')); })}">Pivot</button></span>`).join('') || '<span class="muted">Aucun SAN</span>'}</div>
     <h3>🛡️ En-têtes HTTP &amp; Sécurité</h3>
     <pre>${esc(JSON.stringify({headers: http.headers, security_headers: http.security_headers, redirects: http.redirects}, null, 2))}</pre>
     ${wc.robots_txt && wc.robots_txt.present ? `<h3>🤖 /robots.txt</h3><pre>${esc((wc.robots_txt.content || '').slice(0, 1500))}</pre>` : ''}
