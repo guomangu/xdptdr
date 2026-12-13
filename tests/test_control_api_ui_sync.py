@@ -263,14 +263,16 @@ class TestPivotEngineBounds(ControlApiTestBase):
         d = pivot_engine.should_pivot("email", "alice@proton.me", depth=1, budget_used=0, max_budget=15, max_depth=2)
         self.assertTrue(d["pivot"])
         d2 = pivot_engine.should_pivot("email", "alice@proton.me", depth=2, budget_used=0, max_budget=15, max_depth=2)
-        self.assertFalse(d2["pivot"])
-        self.assertEqual(d2["reasons"]["fail"], "max_depth_reached")
-        d3 = pivot_engine.should_pivot("keyword", "admin", depth=1, budget_used=0)
+        self.assertTrue(d2["pivot"])
+        d3 = pivot_engine.should_pivot("email", "alice@proton.me", depth=3, budget_used=0, max_budget=15, max_depth=2)
         self.assertFalse(d3["pivot"])
-        self.assertEqual(d3["reasons"]["fail"], "entropy_below_tau")
-        d4 = pivot_engine.should_pivot("email", "alice@proton.me", depth=1, budget_used=15, max_budget=15)
+        self.assertEqual(d3["reasons"]["fail"], "max_depth_reached")
+        d4 = pivot_engine.should_pivot("keyword", "admin", depth=1, budget_used=0)
         self.assertFalse(d4["pivot"])
-        self.assertEqual(d4["reasons"]["fail"], "budget_exhausted")
+        self.assertEqual(d4["reasons"]["fail"], "entropy_below_tau")
+        d5 = pivot_engine.should_pivot("email", "alice@proton.me", depth=1, budget_used=15, max_budget=15)
+        self.assertFalse(d5["pivot"])
+        self.assertEqual(d5["reasons"]["fail"], "budget_exhausted")
 
     def test_single_flight_and_recursive_expansion(self):
         import pivot_engine
