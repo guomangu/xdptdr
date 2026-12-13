@@ -42,6 +42,14 @@ fi
 
 # 2. Mise en place du Kill Switch strict iptables
 # Aucun trafic sortant vers Internet ne peut fuiter hors d'un tunnel VPN actif (wg+/awg+/tun+/hyst+)
+iptables_checked() {
+    if iptables "$@" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "[!] Impossible d'appliquer le kill switch." >&2
+    return 1
+}
+
 apply_killswitch() {
     echo "[*] Activation du Kill Switch strict (iptables)..."
     # Résoudre les trois classes d'hôtes avant le verrouillage; une erreur DNS
@@ -63,43 +71,48 @@ print(" ".join(sorted(ips)))
     VPNGATE_IPS="$(resolve_ipv4_hosts "${VPNGATE_HOSTS}")"
     LCD_IPS="$(resolve_ipv4_hosts "${SENTINEL_LCD_HOSTS}")"
 
-    iptables -F OUTPUT 2>/dev/null || true
-    iptables -P OUTPUT DROP
+    # Apply DROP before touching any existing rules. Every critical operation
+    # is checked explicitly because this function is invoked from an `if`.
+    iptables_checked -P OUTPUT DROP || return 1
+    iptables_checked -F OUTPUT || return 1
 
     # Boucle locale (communications internes Hub <-> Sentinel <-> SpiderFoot <-> SearXNG)
-    iptables -A OUTPUT -o lo -j ACCEPT
+    iptables_checked -A OUTPUT -o lo -j ACCEPT || return 1
 
     # Réponses aux connexions entrantes (accès local aux Web UI)
-    iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
-        || iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null \
-        || true
+    if ! iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1; then
+        if ! iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1; then
+            echo "[!] Impossible d'appliquer le kill switch." >&2
+            return 1
+        fi
+    fi
 
     # Trafic chiffré uniquement via les interfaces tunnel VPN (WireGuard, AmneziaWG, OpenVPN/V2Ray, Hysteria2)
-    iptables -A OUTPUT -o wg+ -j ACCEPT
-    iptables -A OUTPUT -o awg+ -j ACCEPT
-    iptables -A OUTPUT -o tun+ -j ACCEPT
-    iptables -A OUTPUT -o hyst+ -j ACCEPT
+    iptables_checked -A OUTPUT -o wg+ -j ACCEPT || return 1
+    iptables_checked -A OUTPUT -o awg+ -j ACCEPT || return 1
+    iptables_checked -A OUTPUT -o tun+ -j ACCEPT || return 1
+    iptables_checked -A OUTPUT -o hyst+ -j ACCEPT || return 1
 
     # Réseaux privés locaux (Podman / Docker bridge & DNS local conteneur)
-    iptables -A OUTPUT -d 10.0.0.0/8 -j ACCEPT
-    iptables -A OUTPUT -d 172.16.0.0/12 -j ACCEPT
-    iptables -A OUTPUT -d 192.168.0.0/16 -j ACCEPT
+    iptables_checked -A OUTPUT -d 10.0.0.0/8 -j ACCEPT || return 1
+    iptables_checked -A OUTPUT -d 172.16.0.0/12 -j ACCEPT || return 1
+    iptables_checked -A OUTPUT -d 192.168.0.0/16 -j ACCEPT || return 1
 
     # Accès RPC/gRPC seulement aux serveurs RPC Sentinel résolus.
     for ip in ${RPC_IPS}; do
-        iptables -A OUTPUT -d "${ip}" -p tcp --dport 26657 -j ACCEPT
-        iptables -A OUTPUT -d "${ip}" -p tcp --dport 9090 -j ACCEPT
-        iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT
+        iptables_checked -A OUTPUT -d "${ip}" -p tcp --dport 26657 -j ACCEPT || return 1
+        iptables_checked -A OUTPUT -d "${ip}" -p tcp --dport 9090 -j ACCEPT || return 1
+        iptables_checked -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT || return 1
     done
 
     # VPN Gate est joignable uniquement en HTTPS pour son annuaire.
     for ip in ${VPNGATE_IPS}; do
-        iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT
+        iptables_checked -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT || return 1
     done
 
     # Accès HTTPS aux seules adresses résolues des LCD Sentinel documentés.
     for ip in ${LCD_IPS}; do
-        iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT
+        iptables_checked -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT || return 1
     done
 
     echo "[+] Kill Switch ACTIF : trafic hors tunnel bloqué; seuls les hôtes RPC, VPN Gate et LCD configurés ont des exceptions HTTPS/RPC."
@@ -107,7 +120,8 @@ print(" ".join(sorted(ips)))
 
 if [ "${KILLSWITCH_ENABLED}" = "true" ]; then
     if ! apply_killswitch; then
-        echo "[!] Avertissement : impossible d'appliquer toutes les règles iptables (vérifiez cap_add: NET_ADMIN)." >&2
+        echo "[!] Kill Switch non appliqué; démarrage de l'interface annulé." >&2
+        exit 1
     fi
 else
     echo "[!] KILLSWITCH_ENABLED=false : Kill Switch désactivé par configuration."
