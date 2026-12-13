@@ -285,17 +285,25 @@ class TestPivotEngineBounds(ControlApiTestBase):
 
         def fake_run(inv_id, etype, value, options=None):
             calls.append((etype, value))
-            return [{"connector": "fake", "value": value, "pivot_candidates": [{"type": "email", "value": "a@b.co", "priority": 0.9}]}]
+            next_candidate = {
+                "username": {"type": "email", "value": "alice@b.co", "priority": 0.9},
+                "email": {"type": "domain", "value": "b.co", "priority": 0.9},
+            }.get(etype)
+            return [{
+                "connector": "fake",
+                "value": value,
+                "pivot_candidates": [next_candidate] if next_candidate else [],
+            }]
 
         summary = pivot_engine.expand_recursive(
             "inv_piv", "username", "alice_dev", max_depth=2, max_budget=10,
             run_fn=fake_run, sse_publish=lambda i, e, d: self.sse_bus.publish(i, e, d),
         )
         self.assertTrue(summary["ok"])
-        self.assertGreaterEqual(summary["run"], 1)
-        self.assertIn(("username", "alice_dev"), calls)
-        # profondeur bornée : le candidat email (profondeur 2) est exécuté, pas au-delà
-        self.assertTrue(all(depth <= 2 for (_, _), depth in zip(calls, [1] * len(calls))))
+        self.assertEqual(summary["run"], 2)
+        self.assertEqual(calls, [("username", "alice_dev"), ("email", "alice@b.co")])
+        self.assertNotIn(("domain", "b.co"), calls)
+        self.assertEqual(summary["depth_max"], 2)
         events = [e["event"] for e in self.sse_bus.BUS.get_since("inv_piv", 0)]
         self.assertIn("pivot.progress", events)
 
