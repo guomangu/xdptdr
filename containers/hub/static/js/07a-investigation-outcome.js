@@ -105,4 +105,3 @@ function renderInvestigationOutcome(response, phase = 'complete') {
     </article>`;
   }).join('');
 }
-
