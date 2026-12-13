@@ -134,6 +134,17 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("focusDossierDeleteResult()", self.js)
         self.assertIn("document.getElementById('toast')", self.js)
 
+    def test_operations_module_loads_after_dossiers_before_runtime_handlers(self):
+        scripts = re.findall(r'<script\s+src="/static/js/([^"]+)"', self.index_html)
+        self.assertLess(scripts.index("03-dossiers-tools.js"), scripts.index("03c-operations-tools.js"))
+        self.assertLess(scripts.index("03c-operations-tools.js"), scripts.index("03b-quick-tools.js"))
+        self.assertLess(scripts.index("03b-quick-tools.js"), scripts.index("11-events-init.js"))
+        operations = (HUB_DIR / "static" / "js" / "03c-operations-tools.js").read_text(encoding="utf-8")
+        self.assertIn("function renderToolsCards()", operations)
+        self.assertIn("async function archiveOneUrl(", operations)
+        self.assertIn("async function triggerAutoPivot(", operations)
+        self.assertIn("async function runWebCheck(", operations)
+
     def test_save_resume_and_stop_controls_have_existing_actions(self):
         self.assertIn("btn-save-dossier", self.elements)
         self.assertIn("btn-stop-live-scan", self.elements)
@@ -153,6 +164,18 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn(":focus-visible", self.css)
         self.assertRegex(self.css, r"@media\s*\(prefers-reduced-motion:\s*reduce\)")
         self.assertRegex(self.css, r"prefers-reduced-motion:[\s\S]{0,500}(?:animation|transition|scroll-behavior)")
+
+    def test_mobile_dossier_actions_are_constrained_and_remain_visible(self):
+        layout_css = (HUB_DIR / "static" / "css" / "02-layout.css").read_text(encoding="utf-8")
+        mobile_rules = re.search(r"@media\s*\(max-width:\s*767px\)\s*\{([\s\S]*?)\n\s*\}", layout_css)
+        self.assertIsNotNone(mobile_rules)
+        rules = mobile_rules.group(1)
+        self.assertRegex(rules, r"\.dossier-card[^{}]*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%")
+        self.assertRegex(rules, r"\.dossier-head\s*\{[^}]*flex-direction:\s*column")
+        self.assertRegex(rules, r"\.dossier-actions\s*\{[^}]*width:\s*100%[^}]*flex-wrap:\s*wrap")
+        self.assertRegex(rules, r"\.dossier-actions\s*\{[^}]*min-width:\s*0")
+        self.assertRegex(rules, r"\.dossier-actions\s*>\s*button\s*\{[^}]*min-height:\s*44px")
+        self.assertNotRegex(rules, r"\.dossier-actions\s*\{[^}]*display:\s*none")
 
 
 if __name__ == "__main__":
