@@ -1,10 +1,15 @@
-"""Synthetic, offline tests for Sentinel's free-node listing contract."""
+"""Synthetic, offline tests for Sentinel's REST free-node listing contract."""
 
 import importlib
+import io
 import json
+from email.message import Message
 from pathlib import Path
 import sys
 import unittest
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request
 from unittest import mock
 
 
@@ -15,8 +20,59 @@ if str(SENTINEL_DIR) not in sys.path:
 webui = importlib.import_module("webui")
 
 
+DOCUMENTED_LCD_HOSTS = (
+    "lcd.sentinel.co",
+    "api-sentinel.busurnode.com",
+    "api.sentinel.validatus.com",
+    "sentinel-rest.publicnode.com",
+    "sentinel-api.polkachu.com",
+    "api.sentineldao.com",
+)
+
+
+class FakeResponse(io.BytesIO):
+    """Minimal urllib response carrying only synthetic fixture data."""
+
+    def __init__(self, payload, *, url="https://lcd.sentinel.co/sentinel/node/v3/nodes", content_type="application/json", status=200):
+        if isinstance(payload, (dict, list)):
+            body = json.dumps(payload).encode("utf-8")
+        elif isinstance(payload, str):
+            body = payload.encode("utf-8")
+        else:
+            body = bytes(payload)
+        super().__init__(body)
+        self.status = status
+        self.headers = Message()
+        self.headers["Content-Type"] = content_type
+        self._url = url
+
+    def geturl(self):
+        return self._url
+
+
+class FakeOpener:
+    """Deterministic opener fake; it never creates a socket."""
+
+    def __init__(self):
+        self.calls = []
+        self.responses = []
+
+    def open(self, request, timeout=0):
+        self.calls.append((request, timeout))
+        if not self.responses:
+            raise AssertionError("Unexpected HTTP attempt with no queued fixture")
+        response = self.responses.pop(0)
+        if callable(response):
+            response = response(request, timeout)
+        if isinstance(response, BaseException):
+            raise response
+        if isinstance(response, FakeResponse):
+            return response
+        return FakeResponse(response, url=request.full_url)
+
+
 def node(address, gigabyte_prices=None, hourly_prices=None, *, include_prices=True):
-    """Return a synthetic dvpncli item; deliberately uses no real endpoints."""
+    """Return a synthetic direct REST node; never wraps it in a CLI `node` key."""
     value = {
         "address": address,
         "remote_addrs": ["vpn.synthetic.invalid:1194"],
@@ -26,61 +82,72 @@ def node(address, gigabyte_prices=None, hourly_prices=None, *, include_prices=Tr
             value["gigabyte_prices"] = gigabyte_prices
         if hourly_prices is not None:
             value["hourly_prices"] = hourly_prices
-    return {"node": value}
+    return value
 
 
 def price(value, denom="udvpn"):
-    return {"base_value": value, "denom": denom}
+    return {"base_value": str(value), "denom": denom, "quote_value": str(value)}
 
 
 class SentinelNodePricingTests(unittest.TestCase):
     def setUp(self):
-        self.run_cmd = mock.patch.object(webui, "run_cmd")
-        self.mock_run_cmd = self.run_cmd.start()
-        self.addCleanup(self.run_cmd.stop)
+        self.fake_opener = FakeOpener()
+        self.opener_patch = mock.patch.object(webui, "DIRECT_OPENER", self.fake_opener)
+        self.opener_patch.start()
+        self.addCleanup(self.opener_patch.stop)
 
     @staticmethod
-    def page(items):
-        return {"ok": True, "code": 0, "stdout": json.dumps({"items": items}), "stderr": ""}
+    def page(nodes, *, next_key="", total=None, include_next_key=True):
+        pagination = {"total": str(total if total is not None else len(nodes))}
+        if include_next_key:
+            pagination["next_key"] = next_key
+        return {"nodes": nodes, "pagination": pagination}
 
     @staticmethod
-    def error(message="synthetic page error"):
-        return {"ok": False, "code": 1, "stdout": "", "stderr": message}
+    def http_error(status=503, marker="synthetic HTTP body with node.secret.invalid"):
+        def make_error(request, _timeout):
+            headers = Message()
+            headers["Content-Type"] = "text/plain"
+            return HTTPError(request.full_url, status, "synthetic failure", headers, io.BytesIO(marker.encode()))
+        return make_error
 
-    def use_pages(self, by_offset):
-        calls = []
-
-        def fake_run_cmd(args, timeout=15):
-            args = list(args)
-            calls.append(args)
-            self.assertIn("--page.limit", args)
-            limit = int(args[args.index("--page.limit") + 1])
-            offset = int(args[args.index("--page.offset") + 1]) if "--page.offset" in args else 0
-            self.assertEqual(limit, 10, "Sentinel queries must use bounded pages of ten")
-            return by_offset.get(offset, self.page([]))
-
-        self.mock_run_cmd.side_effect = fake_run_cmd
-        return calls
+    def use_responses(self, *responses):
+        self.fake_opener.responses = list(responses)
+        return self.fake_opener.calls
 
     @staticmethod
-    def offsets(calls):
-        return [
-            int(args[args.index("--page.offset") + 1]) if "--page.offset" in args else 0
-            for args in calls
-        ]
+    def request_info(call):
+        request, timeout = call
+        parsed = urlsplit(request.full_url if hasattr(request, "full_url") else str(request))
+        return parsed, parse_qs(parsed.query, keep_blank_values=True), timeout
+
+    def assert_bounded_request(self, call, *, limit=10):
+        parsed, query, timeout = self.request_info(call)
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.path, "/sentinel/node/v3/nodes")
+        self.assertEqual(query.get("status"), ["1"])
+        self.assertEqual(query.get("pagination.limit"), [str(limit)])
+        self.assertLessEqual(timeout, 10)
+        return parsed, query
 
     def test_explicit_zero_gigabyte_price_is_listed_as_free(self):
-        calls = self.use_pages({0: self.page([node("free-gb.synthetic.invalid", [price("0.00")], [])])})
+        calls = self.use_responses(self.page([
+            node("free-gb.synthetic.invalid", [price("0.00")], [])
+        ]))
 
         result = webui.query_nodes(free_only=True)
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["status"], "free_found")
         self.assertIn("free-gb.synthetic.invalid", result["output"])
-        self.assertEqual(self.offsets(calls), [0])
+        self.assertEqual(len(calls), 1)
+        _, query = self.assert_bounded_request(calls[0])
+        self.assertEqual(query.get("pagination.offset"), ["0"])
 
     def test_explicit_zero_hourly_price_is_listed_as_free(self):
-        self.use_pages({0: self.page([node("free-hour.synthetic.invalid", [], [price("0")])])})
+        self.use_responses(self.page([
+            node("free-hour.synthetic.invalid", [], [price("0")])
+        ]))
 
         result = webui.query_nodes(free_only=True)
 
@@ -89,7 +156,9 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertIn("free-hour.synthetic.invalid", result["output"])
 
     def test_paid_hourly_only_node_is_not_mistaken_for_free(self):
-        self.use_pages({0: self.page([node("paid-hour.synthetic.invalid", [], [price("0.25")])])})
+        self.use_responses(self.page([
+            node("paid-hour.synthetic.invalid", [], [price("0.25")])
+        ]))
 
         result = webui.query_nodes(free_only=True)
 
@@ -97,16 +166,15 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertNotIn("paid-hour.synthetic.invalid", result["output"])
 
     def test_missing_or_unreadable_prices_are_unknown_not_free(self):
-        self.use_pages({
-            0: self.page([
-                node("missing-price.synthetic.invalid", include_prices=False),
-                node("empty-prices.synthetic.invalid", [], []),
-                node("missing-hourly-schedule.synthetic.invalid", [price("0")], None),
-                node("missing-gigabyte-schedule.synthetic.invalid", None, [price("0")]),
-                node("invalid-price.synthetic.invalid", [price("not-a-number")], []),
-                node("missing-value.synthetic.invalid", [{"denom": "udvpn"}], []),
-            ])
-        })
+        self.use_responses(self.page([
+            node("missing-price.synthetic.invalid", include_prices=False),
+            node("empty-prices.synthetic.invalid", [], []),
+            node("missing-hourly-schedule.synthetic.invalid", [price("0")], None),
+            node("missing-gigabyte-schedule.synthetic.invalid", None, [price("0")]),
+            node("invalid-price.synthetic.invalid", [price("not-a-number")], []),
+            node("missing-value.synthetic.invalid", [{"denom": "udvpn", "quote_value": "0"}], []),
+            node("missing-denom.synthetic.invalid", [{"base_value": "0", "quote_value": "0"}], []),
+        ]))
 
         result = webui.query_nodes(free_only=True)
 
@@ -118,17 +186,16 @@ class SentinelNodePricingTests(unittest.TestCase):
             "missing-gigabyte-schedule.synthetic.invalid",
             "invalid-price.synthetic.invalid",
             "missing-value.synthetic.invalid",
+            "missing-denom.synthetic.invalid",
         ):
             self.assertNotIn(address, result["output"])
 
     def test_all_gigabyte_and_hourly_prices_must_be_zero(self):
-        self.use_pages({
-            0: self.page([
-                node("paid-hourly-plus-free-gb.synthetic.invalid", [price("0")], [price("0.1")]),
-                node("paid-gb-plus-free-hour.synthetic.invalid", [price("0.1")], [price("0")]),
-                node("fully-zero.synthetic.invalid", [price("0")], [price("0.00")]),
-            ])
-        })
+        self.use_responses(self.page([
+            node("paid-hourly-plus-free-gb.synthetic.invalid", [price("0")], [price("0.1")]),
+            node("paid-gb-plus-free-hour.synthetic.invalid", [price("0.1")], [price("0")]),
+            node("fully-zero.synthetic.invalid", [price("0")], [price("0.00")]),
+        ]))
 
         result = webui.query_nodes(free_only=True)
 
@@ -137,49 +204,72 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertNotIn("paid-hourly-plus-free-gb.synthetic.invalid", result["output"])
         self.assertNotIn("paid-gb-plus-free-hour.synthetic.invalid", result["output"])
 
-    def test_paginates_in_pages_of_ten_to_find_free_node_after_first_page(self):
+    def test_uses_rest_nodes_directly_and_continues_with_next_key(self):
         paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
-        calls = self.use_pages({
-            0: self.page(paid),
-            10: self.page([node("later-free.synthetic.invalid", [price("0")], [])]),
-        })
+        cursor = "synthetic-cursor-do-not-log"
+        calls = self.use_responses(
+            self.page(paid, next_key=cursor, total=11),
+            self.page([node("later-free.synthetic.invalid", [price("0")], [])], total=11),
+        )
 
         result = webui.query_nodes(free_only=True)
 
         self.assertEqual(result["status"], "free_found")
         self.assertIn("later-free.synthetic.invalid", result["output"])
-        self.assertEqual(self.offsets(calls), [0, 10])
         self.assertEqual(len(calls), 2)
+        _, first_query = self.assert_bounded_request(calls[0])
+        self.assertEqual(first_query.get("pagination.offset"), ["0"])
+        _, second_query = self.assert_bounded_request(calls[1])
+        self.assertEqual(second_query.get("pagination.key"), [cursor])
+        self.assertNotIn("pagination.offset", second_query)
 
-    def test_no_verified_free_node_never_discloses_paid_or_unknown_nodes(self):
-        paid_pages = {
-            offset: self.page([
-                node(f"paid-{offset + i:03d}.synthetic.invalid", [price("1")], [])
-                for i in range(10)
-            ])
-            for offset in range(0, 100, 10)
-        }
-        paid_pages[90] = self.page([
-            node(f"paid-{i:03d}.synthetic.invalid", [price("1")], [])
-            for i in range(90, 99)
-        ] + [node("unknown-final.synthetic.invalid", include_prices=False)])
-        calls = self.use_pages(paid_pages)
+    def test_uses_offset_when_next_key_is_absent(self):
+        paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
+        calls = self.use_responses(
+            self.page(paid, total=11, include_next_key=False),
+            self.page([node("later-free.synthetic.invalid", [price("0")], [])], total=11),
+        )
 
         result = webui.query_nodes(free_only=True)
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["status"], "no_verified_free_nodes")
-        for address in ("paid-000.synthetic.invalid", "paid-099.synthetic.invalid", "unknown-final.synthetic.invalid"):
-            self.assertNotIn(address, result["output"])
-        self.assertEqual(self.offsets(calls), list(range(0, 100, 10)))
-        self.assertLessEqual(max(self.offsets(calls)), 90)
+        self.assertEqual(result["status"], "free_found")
+        self.assertEqual(len(calls), 2)
+        _, first_query = self.assert_bounded_request(calls[0])
+        self.assertEqual(first_query.get("pagination.offset"), ["0"])
+        _, second_query = self.assert_bounded_request(calls[1])
+        self.assertEqual(second_query.get("pagination.offset"), ["10"])
+        self.assertNotIn("pagination.key", second_query)
 
-    def test_page_error_fails_closed_without_any_node_rows(self):
-        raw_error = "synthetic failure for node.synthetic.invalid with token synthetic-secret-marker"
-        calls = self.use_pages({
-            0: self.page([node("paid-first.synthetic.invalid", [price("1")], []) for _ in range(10)]),
-            10: self.error(raw_error),
-        })
+    def test_scan_is_bounded_to_one_hundred_nodes(self):
+        pages = []
+        for page_index in range(10):
+            items = [
+                node(f"paid-{page_index * 10 + i:03d}.synthetic.invalid", [price("1")], [])
+                for i in range(10)
+            ]
+            next_key = f"synthetic-cursor-{page_index + 1}" if page_index < 9 else "synthetic-cursor-over-limit"
+            pages.append(self.page(items, next_key=next_key, total="1000"))
+        calls = self.use_responses(*pages)
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertEqual(result["status"], "no_verified_free_nodes")
+        self.assertEqual(result["nodes_checked"], 100)
+        self.assertEqual(len(calls), 10)
+        for call in calls:
+            _, query = self.assert_bounded_request(call)
+            self.assertEqual(query.get("pagination.limit"), ["10"])
+        self.assertEqual(self.fake_opener.responses, [])
+
+    def test_page_error_fails_closed_without_any_node_rows_or_raw_errors(self):
+        raw_error = "synthetic node.secret.invalid token=synthetic-secret-marker"
+        first_page = self.page([node(
+            "paid-first.synthetic.invalid", [price("1")], []
+        ) for _ in range(10)], next_key="synthetic-cursor-1", total=100)
+        calls = self.use_responses(
+            first_page,
+            *(self.http_error(503, raw_error) for _ in DOCUMENTED_LCD_HOSTS),
+        )
 
         result = webui.query_nodes(free_only=True)
 
@@ -187,95 +277,89 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertEqual(result["status"], "page_error")
         self.assertEqual(result["error_kind"], "command_failed")
         self.assertNotIn("paid-first.synthetic.invalid", result["output"])
-        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertNotIn("node.secret.invalid", result["output"])
         self.assertNotIn("synthetic-secret-marker", result["output"])
-        self.assertEqual(self.offsets(calls), [0, 10])
+        self.assertEqual(len(calls), 1 + len(DOCUMENTED_LCD_HOSTS))
 
-    def test_non_json_stdout_is_reported_without_echoing_raw_output(self):
-        raw_output = "synthetic CLI log: node.synthetic.invalid token=synthetic-secret-marker"
-        self.use_pages({
-            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
-        })
+    def test_http_failure_fails_over_to_next_documented_provider(self):
+        calls = self.use_responses(
+            self.http_error(403, "synthetic-secret-marker"),
+            self.page([node("free-fallback.synthetic.invalid", [price("0")], [])]),
+        )
 
         result = webui.query_nodes(free_only=True)
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["status"], "page_error")
-        self.assertEqual(result["error_kind"], "json_missing")
-        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "free_found")
+        self.assertIn("free-fallback.synthetic.invalid", result["output"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([self.request_info(call)[0].hostname for call in calls], list(DOCUMENTED_LCD_HOSTS[:2]))
         self.assertNotIn("synthetic-secret-marker", result["output"])
 
-    def test_info_log_prefix_without_json_is_reported_without_echoing_log(self):
-        raw_output = "[INFO] RPC response omitted JSON for node.synthetic.invalid token=synthetic-secret-marker"
-        self.use_pages({
-            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
-        })
+    def test_invalid_schema_fails_over_without_echoing_bad_payload(self):
+        calls = self.use_responses(
+            {"unexpected": "synthetic-secret-marker"},
+            self.page([node("free-after-schema-fallback.synthetic.invalid", [price("0")], [])]),
+        )
 
         result = webui.query_nodes(free_only=True)
 
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["status"], "page_error")
-        self.assertEqual(result["error_kind"], "json_missing")
-        self.assertNotIn("[INFO]", result["output"])
-        self.assertNotIn("node.synthetic.invalid", result["output"])
+        self.assertEqual(result["status"], "free_found")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([self.request_info(call)[0].hostname for call in calls], list(DOCUMENTED_LCD_HOSTS[:2]))
         self.assertNotIn("synthetic-secret-marker", result["output"])
 
-    def test_malformed_page_json_fails_closed_without_node_rows(self):
-        raw_output = '{"items": ["node.synthetic.invalid", "synthetic-secret-marker"'
-        calls = self.use_pages({
-            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
-        })
+    def test_only_documented_hosts_are_used_when_all_providers_fail(self):
+        calls = self.use_responses(*(self.http_error(503) for _ in DOCUMENTED_LCD_HOSTS))
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertEqual(result["status"], "page_error")
+        requested_hosts = [self.request_info(call)[0].hostname for call in calls]
+        self.assertEqual(requested_hosts, list(DOCUMENTED_LCD_HOSTS))
+        self.assertNotIn("lcd.sentinel.co", result["output"])
+        self.assertNotIn("api-sentinel.busurnode.com", result["output"])
+        self.assertNotIn("node.secret.invalid", result["output"])
+
+    def test_malformed_json_fails_over_and_all_malformed_pages_fail_closed(self):
+        calls = self.use_responses(*(FakeResponse("{invalid-json", content_type="application/json") for _ in DOCUMENTED_LCD_HOSTS))
 
         result = webui.query_nodes(free_only=True)
 
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "page_error")
         self.assertEqual(result["error_kind"], "json_invalid")
-        self.assertNotIn("node.synthetic.invalid", result["output"])
-        self.assertNotIn("synthetic-secret-marker", result["output"])
-        self.assertEqual(self.offsets(calls), [0])
+        self.assertEqual(len(calls), len(DOCUMENTED_LCD_HOSTS))
+        self.assertNotIn("invalid-json", result["output"])
 
-    def test_unexpected_json_schema_fails_closed_without_echoing_raw_output(self):
-        raw_output = json.dumps({
-            "nodes": [{"address": "node.synthetic.invalid"}],
-            "token": "synthetic-secret-marker",
-        })
-        self.use_pages({
-            0: {"ok": True, "code": 0, "stdout": raw_output, "stderr": ""},
-        })
-
-        result = webui.query_nodes(free_only=True)
-
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["status"], "page_error")
-        self.assertEqual(result["error_kind"], "schema_invalid")
-        self.assertNotIn("node.synthetic.invalid", result["output"])
-        self.assertNotIn("synthetic-secret-marker", result["output"])
-
-    def test_scan_is_bounded_to_one_hundred_nodes(self):
-        pages = {
-            offset: self.page([
-                node(f"paid-{offset + i:03d}.synthetic.invalid", [price("1")], [])
-                for i in range(10)
-            ])
-            for offset in range(0, 100, 10)
-        }
-        calls = self.use_pages(pages)
-
-        result = webui.query_nodes(free_only=True)
-
-        self.assertEqual(result["status"], "no_verified_free_nodes")
-        self.assertEqual(self.offsets(calls), list(range(0, 100, 10)))
-        self.assertEqual(len(calls), 10)
-        self.assertTrue(all(int(a[a.index("--page.limit") + 1]) == 10 for a in calls))
+    def test_redirect_handler_rejects_untrusted_host_scheme_and_changed_query(self):
+        handler = webui._SentinelLCDRedirectHandler()
+        request = Request(
+            "https://lcd.sentinel.co/sentinel/node/v3/nodes?status=1&pagination.limit=1&pagination.offset=0"
+        )
+        headers = Message()
+        allowed = handler.redirect_request(
+            request,
+            None,
+            302,
+            "Found",
+            headers,
+            "https://fullapi-sentinel.busurnode.com/sentinel/node/v3/nodes?status=1&pagination.limit=1&pagination.offset=0",
+        )
+        self.assertIsNotNone(allowed)
+        for target in (
+            "https://untrusted.invalid/sentinel/node/v3/nodes?status=1&pagination.limit=1&pagination.offset=0",
+            "http://api-sentinel.busurnode.com/sentinel/node/v3/nodes?status=1&pagination.limit=1&pagination.offset=0",
+            "https://api-sentinel.busurnode.com/sentinel/node/v3/nodes?status=1&pagination.limit=100&pagination.offset=0",
+        ):
+            with self.subTest(target_class=target.split("/")[2]):
+                self.assertIsNone(handler.redirect_request(request, None, 302, "Found", headers, target))
 
     def test_free_only_false_lists_gigabyte_and_hourly_prices_without_free_filter(self):
-        calls = self.use_pages({
-            0: self.page([
-                node("paid-all-prices.synthetic.invalid", [price("2.5")], [price("0.75")]),
-                node("unknown-prices-visible.synthetic.invalid", include_prices=False),
-            ])
-        })
+        calls = self.use_responses(self.page([
+            node("paid-all-prices.synthetic.invalid", [price("2.5")], [price("0.75")]),
+            node("unknown-prices-visible.synthetic.invalid", include_prices=False),
+        ]))
 
         result = webui.query_nodes(free_only=False)
 
@@ -286,7 +370,8 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertIn("GB", result["output"])
         self.assertTrue(any(label in result["output"].lower() for label in ("/h", "hour", "heure")))
         self.assertIn("unknown-prices-visible.synthetic.invalid", result["output"])
-        self.assertEqual(self.offsets(calls), [0])
+        self.assertEqual(len(calls), 1)
+        self.assert_bounded_request(calls[0])
 
 
 if __name__ == "__main__":
