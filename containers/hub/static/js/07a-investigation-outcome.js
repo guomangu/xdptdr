@@ -3,6 +3,15 @@ const _contactReviewStatesByInv = new Map();
 let _contactCandidatesForDisplay = [];
 let _contactReviewViewRestored = false;
 
+function safeUrl(raw) {
+  try {
+    const url = new URL(String(raw || ''), window.location.href);
+    return ['http:', 'https:'].includes(url.protocol) ? url.href : '';
+  } catch (e) {
+    return '';
+  }
+}
+
 function renderInvestigationOutcome(response, phase = 'complete') {
   const summary = document.getElementById('search-outcome-summary');
   const contactSection = document.getElementById('search-contact-results');
@@ -24,10 +33,6 @@ function renderInvestigationOutcome(response, phase = 'complete') {
     deep: 'Recherche approfondie', deepweb: 'Recherche approfondie', darkweb: 'Recherche spécialisée', social: 'Sources sociales',
   };
   const labelEngine = name => engineLabels[String(name || '').toLowerCase()] || String(name || 'Moteur');
-  const safeUrl = raw => {
-    try { const url = new URL(String(raw || ''), window.location.href); return ['http:', 'https:'].includes(url.protocol) ? url.href : ''; }
-    catch (e) { return ''; }
-  };
   const asItems = value => Array.isArray(value) ? value : (value == null ? [] : [value]);
   const toText = value => {
     if (value && typeof value === 'object') return value.error || value.message || value.name || value.engine || value.task || JSON.stringify(value);
