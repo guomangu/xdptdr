@@ -380,8 +380,26 @@ class TestSyntheticSearchOutcome(unittest.TestCase):
             [full_name, reversed_name, contact_only, *false_positives], spec
         )
 
+        # An email local-part cannot establish the full name. The legacy filter
+        # drops this contact result because its URL path contains only "aster".
         self.assertEqual(dropped, 3)
-        self.assertEqual(kept, [full_name, reversed_name, contact_only])
+        self.assertEqual(kept, [full_name, reversed_name, false_positives[2]])
+
+    def test_keep_ambiguous_ignores_domain_tokens_and_near_homonyms(self):
+        spec = taxonomy.parse_target_spec(SYNTHETIC_TARGET)
+        near_homonym_on_generic_domain = {
+            "title": "Asteria Exampleton — profil fictif",
+            "url": "https://directory.example.invalid/profile/asteria-exampleton",
+            "content": "Ce profil concerne une autre personne fictive.",
+        }
+
+        kept, dropped = taxonomy.filter_name_collisions(
+            [near_homonym_on_generic_domain], spec, keep_ambiguous=True
+        )
+
+        self.assertEqual(dropped, 0)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["identity_match"], "unanchored")
 
     def test_search_outcome_helper_distinguishes_not_run_no_results_and_degraded(self):
         summarize = investigation_service.summarize_search_outcome
