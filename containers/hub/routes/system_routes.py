@@ -42,6 +42,7 @@ SENTINEL_NODE_ERROR_KINDS = frozenset({
     "json_missing",
     "json_invalid",
     "schema_invalid",
+    "upstream_error",
     "internal_error",
 })
 
