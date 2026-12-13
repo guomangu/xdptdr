@@ -405,6 +405,17 @@
   .dossier-id { font-size: 0.72rem; color: var(--muted); background: var(--card); padding: 1px 6px; border-radius: 5px; }
   .dossier-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; font-size: 0.76rem; color: var(--muted); }
   .dossier-actions { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; flex-shrink: 0; }
+  @media (max-width: 767px) {
+    .dossier-card, .dossier-head, .dossier-title-col, .dossier-actions { min-width: 0; max-width: 100%; }
+    .dossier-head { flex-direction: column; align-items: stretch; }
+    .dossier-title-col { flex: 0 1 auto; width: 100%; }
+    .dossier-id { max-width: 100%; overflow-wrap: anywhere; }
+    .dossier-actions { width: 100%; min-width: 0; flex: 0 1 auto; flex-shrink: 1; flex-wrap: wrap; align-items: flex-start; }
+    .dossier-actions > button, .dossier-actions > a { min-width: 0; max-width: 100%; }
+    .dossier-actions > button { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+    .dossier-actions > a { display: inline-flex; }
+    .dossier-actions > a > button { min-width: 0; max-width: 100%; min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
+  }
   .dossier-tags-wrap { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
   .dossier-chip { font-size: 0.76rem; padding: 2px 9px; cursor: default; max-width: 100%; }
   .dossier-more-tags, .dossier-excl-tags { display: inline-block; }

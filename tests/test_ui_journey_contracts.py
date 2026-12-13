@@ -154,6 +154,18 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertRegex(self.css, r"@media\s*\(prefers-reduced-motion:\s*reduce\)")
         self.assertRegex(self.css, r"prefers-reduced-motion:[\s\S]{0,500}(?:animation|transition|scroll-behavior)")
 
+    def test_mobile_dossier_actions_are_constrained_and_remain_visible(self):
+        layout_css = (HUB_DIR / "static" / "css" / "02-layout.css").read_text(encoding="utf-8")
+        mobile_rules = re.search(r"@media\s*\(max-width:\s*767px\)\s*\{([\s\S]*?)\n\s*\}", layout_css)
+        self.assertIsNotNone(mobile_rules)
+        rules = mobile_rules.group(1)
+        self.assertRegex(rules, r"\.dossier-card[^{}]*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%")
+        self.assertRegex(rules, r"\.dossier-head\s*\{[^}]*flex-direction:\s*column")
+        self.assertRegex(rules, r"\.dossier-actions\s*\{[^}]*width:\s*100%[^}]*flex-wrap:\s*wrap")
+        self.assertRegex(rules, r"\.dossier-actions\s*\{[^}]*min-width:\s*0")
+        self.assertRegex(rules, r"\.dossier-actions\s*>\s*button\s*\{[^}]*min-height:\s*44px")
+        self.assertNotRegex(rules, r"\.dossier-actions\s*\{[^}]*display:\s*none")
+
 
 if __name__ == "__main__":
     unittest.main()
