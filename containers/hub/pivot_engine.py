@@ -137,7 +137,7 @@ def should_pivot(entity_type: str, value: str, depth: int = 1, budget_used: int 
                  max_budget: int = DEFAULT_MAX_BUDGET, max_depth: int = DEFAULT_MAX_DEPTH,
                  tau: float = TAU_H, connector: str = "pivot", inv_id: str = "") -> dict:
     """
-    Décision de rebond (§4.2) : entropie >= tau ET profondeur < max_depth ET
+    Décision de rebond (§4.2) : entropie >= tau ET profondeur <= max_depth ET
     budget restant ET pas déjà exécuté/en vol (single-flight).
     Retourne {pivot: bool, reasons: {...}}.
     """
@@ -157,7 +157,7 @@ def should_pivot(entity_type: str, value: str, depth: int = 1, budget_used: int 
     if h < tau:
         reasons["fail"] = "entropy_below_tau"
         return {"pivot": False, "reasons": reasons}
-    if int(depth) >= int(max_depth):
+    if int(depth) > int(max_depth):
         reasons["fail"] = "max_depth_reached"
         return {"pivot": False, "reasons": reasons}
     if int(budget_used) >= int(max_budget):
