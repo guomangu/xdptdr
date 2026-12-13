@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T10:35:45+01:00_
+_Dernière mise à jour : 2026-12-13T10:58:27+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T10:35:45+01:00)
-  - Sélection API vérifiée en live via `/config` côté hôte et Hub: google cse, Mojeek et Startpage étaient actifs et le préflight est passé. Deux variantes d’ordre du nom ont été recherchées avec DOB, enrichissements externes coupés et uniquement ces trois moteurs sélectionnés. Résultat: 0 source; Google CSE `too many requests`, Mojeek `access denied`, Startpage `CAPTCHA`; aucune coordonnée attribuable. Réseau, Hub, SearXNG, image et stockage temporaires supprimés. Reste à reprendre via le chemin de sortie prévu par la stack (Sentinel dVPN) ou un moteur alternatif actif, puis valider strictement la source; ne pas relâcher la DOB.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T10:58:27+01:00)
+  - Reprise du 13/12: aucun appel de recherche envoyé. Le diagnostic réseau a été interrompu avant tunnel: /health local du conteneur Sentinel temporaire n’a pas répondu sous 30 s; aucune connexion VPN ni requête identité n’a été lancée. Conteneur, image et dossier temporaires supprimés; aucun volume persistant monté. Plan local vérifié: trois requêtes conservent le nom complet et DOB non ambiguë. Reprise: diagnostiquer le démarrage/endpoint health du conteneur Sentinel dans un environnement temporaire, puis vérifier kill switch et tunnel avant API.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
