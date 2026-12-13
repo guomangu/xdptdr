@@ -41,6 +41,7 @@ RUN printf '%s\n' \
 
 WORKDIR /opt/sentinel-webui
 COPY webui.py /opt/sentinel-webui/webui.py
+COPY dns_resolver.py /opt/sentinel-webui/dns_resolver.py
 
 EXPOSE 3845
 

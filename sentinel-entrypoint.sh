@@ -52,24 +52,83 @@ iptables_checked() {
 
 apply_killswitch() {
     echo "[*] Activation du Kill Switch strict (iptables)..."
-    # Résoudre les trois classes d'hôtes avant le verrouillage; une erreur DNS
-    # laisse simplement la classe concernée sans règle de destination.
-    resolve_ipv4_hosts() {
-        HOSTS="$1" python3 -c '
-import os, socket
-ips = set()
-for host in os.environ.get("HOSTS", "").split():
-    try:
-        for result in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
-            ips.add(result[4][0])
-    except OSError:
-        continue
-print(" ".join(sorted(ips)))
-' 2>/dev/null || true
+    # One helper call enforces one three-second global DNS budget for every
+    # class. Timeout/error/malformed output means no allowlist IPs; OUTPUT DROP
+    # is still applied below before any allow rules are appended.
+    DNS_RESULTS=""
+    if DNS_RESULTS="$(python3 /opt/sentinel-webui/dns_resolver.py --resolve 443 128 \
+        rpc "${SENTINEL_RPC_HOSTS}" \
+        vpngate "${VPNGATE_HOSTS}" \
+        lcd "${SENTINEL_LCD_HOSTS}" 2>/dev/null)"; then
+        :
+    else
+        DNS_RESULTS=""
+    fi
+
+    RPC_IPS=""
+    VPNGATE_IPS=""
+    LCD_IPS=""
+    RPC_SEEN=false
+    VPNGATE_SEEN=false
+    LCD_SEEN=false
+    DNS_OUTPUT_VALID=true
+    DNS_RESULT_COUNT=0
+
+    is_ipv4_literal() {
+        value="$1"
+        case "${value}" in
+            ''|.*|*..*|*.|*[!0-9.]*) return 1 ;;
+        esac
+        old_ifs="${IFS}"
+        IFS=.
+        # The value is restricted above to digits and dots before splitting.
+        set -- ${value}
+        IFS="${old_ifs}"
+        [ "$#" -eq 4 ] || return 1
+        for octet do
+            case "${octet}" in
+                0|[1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5]) ;;
+                *) return 1 ;;
+            esac
+        done
+        return 0
     }
-    RPC_IPS="$(resolve_ipv4_hosts "${SENTINEL_RPC_HOSTS}")"
-    VPNGATE_IPS="$(resolve_ipv4_hosts "${VPNGATE_HOSTS}")"
-    LCD_IPS="$(resolve_ipv4_hosts "${SENTINEL_LCD_HOSTS}")"
+
+    while IFS=' ' read -r group ip extra; do
+        [ -n "${group}" ] || continue
+        if [ -n "${extra:-}" ] || ! is_ipv4_literal "${ip}"; then
+            DNS_OUTPUT_VALID=false
+            break
+        fi
+        DNS_RESULT_COUNT=$((DNS_RESULT_COUNT + 1))
+        if [ "${DNS_RESULT_COUNT}" -gt 128 ]; then
+            DNS_OUTPUT_VALID=false
+            break
+        fi
+        case "${group}" in
+            rpc) RPC_SEEN=true; RPC_IPS="${RPC_IPS}${RPC_IPS:+ }${ip}" ;;
+            vpngate) VPNGATE_SEEN=true; VPNGATE_IPS="${VPNGATE_IPS}${VPNGATE_IPS:+ }${ip}" ;;
+            lcd) LCD_SEEN=true; LCD_IPS="${LCD_IPS}${LCD_IPS:+ }${ip}" ;;
+            *) DNS_OUTPUT_VALID=false; break ;;
+        esac
+    done <<EOF
+${DNS_RESULTS}
+EOF
+
+    if [ "${DNS_RESULT_COUNT}" -gt 0 ] && {
+        [ "${RPC_SEEN}" != "true" ] ||
+        [ "${VPNGATE_SEEN}" != "true" ] ||
+        [ "${LCD_SEEN}" != "true" ];
+    }; then
+        DNS_OUTPUT_VALID=false
+    fi
+
+    if [ "${DNS_OUTPUT_VALID}" != "true" ]; then
+        RPC_IPS=""
+        VPNGATE_IPS=""
+        LCD_IPS=""
+    fi
+    unset DNS_RESULTS
 
     # Apply DROP before touching any existing rules. Every critical operation
     # is checked explicitly because this function is invoked from an `if`.
