@@ -14,14 +14,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TEST_ROOT = Path(__file__).resolve().parent
 SAFE_MODULES = (
     "test_ci_network_guard",
+    "test_compose_compat",
     "test_contact_render_runtime",
     "test_contact_review_journey",
     "test_drawer_focus_runtime",
+    "test_build_context_fingerprint",
     "test_identity_search_reliability",
     "test_keyless_cache_security",
     "test_mobile_overflow_runtime",
     "test_modular_ui",
     "test_phase4_storage_security",
+    "test_phase5_mcp_security",
+    "test_phase5_startup_migration",
     "test_ui_journey_contracts",
 )
 

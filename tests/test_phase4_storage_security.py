@@ -1772,19 +1772,21 @@ class Phase4SearxngSecretHelperTests(unittest.TestCase):
     def setUpClass(cls):
         cls.script_path = REPO_ROOT / "osint-stack.sh"
         cls.script_text = cls.script_path.read_text(encoding="utf-8")
+        cls.compose_helper_path = REPO_ROOT / "compose_compat.sh"
         cls.prepare_function = re.search(
             r"(?ms)^prepare_searxng_secret\(\) \{\n.*?^\}", cls.script_text,
         )
         cls.compose_function = re.search(
             r"(?ms)^get_compose_cmd\(\) \{\n.*?^\}", cls.script_text,
         )
-        if not cls.prepare_function or not cls.compose_function:
+        if not cls.prepare_function or not cls.compose_function or not cls.compose_helper_path.is_file():
             raise AssertionError("SearXNG secret helper or compose guard is missing")
 
     def _invoke(self, project_dir, *, use_compose_guard=True):
         prelude = r'''
 SCRIPT_DIR="$1"
 COMPOSE_FILE="$SCRIPT_DIR/compose.yml"
+source "$COMPAT_HELPER_PATH"
 info() { printf '%s\n' "$*"; }
 ok() { printf '%s\n' "$*"; }
 warn() { printf '%s\n' "$*"; }
@@ -1799,10 +1801,29 @@ err() { printf '%s\n' "$*" >&2; }
         script = prelude + "\n".join(snippets)
         with tempfile.TemporaryDirectory(prefix="synthetic-podman-bin-") as fake_bin_dir:
             fake_bin = Path(fake_bin_dir)
+            podman = fake_bin / "podman"
+            podman.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  '--version') printf '%s\\n' 'podman version 5.8.0' ;;\n"
+                "  'compose version') printf '%s\\n' 'Docker Compose version v2.4.0' ;;\n"
+                "  *) printf '%s\\n' 'unexpected synthetic podman command' >&2; exit 97 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            podman.chmod(0o700)
             podman_compose = fake_bin / "podman-compose"
-            podman_compose.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            podman_compose.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = '--version' ]; then printf '%s\\n' 'podman-compose version 1.6.0'; exit 0; fi\n"
+                "printf '%s\\n' 'unexpected synthetic podman-compose command' >&2; exit 97\n",
+                encoding="utf-8",
+            )
             podman_compose.chmod(0o700)
-            env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+            env = {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "COMPAT_HELPER_PATH": str(self.compose_helper_path),
+            }
             return subprocess.run(
                 ["bash", "-c", script, "synthetic-shell", str(project_dir)],
                 capture_output=True,
