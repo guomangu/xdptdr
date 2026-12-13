@@ -175,6 +175,15 @@ def _assert_alpine_package_closure_lock(test_case, containerfile_path):
         ):
             header_seen = True
             continue
+        if line.lower().startswith("# columns:"):
+            header_terms = set(re.findall(r"[a-z0-9-]+", line.lower()))
+            header_seen = (
+                bool(header_terms & {"arch", "architecture"})
+                and "package" in header_terms
+                and "version" in header_terms
+                and bool(header_terms & {"sha256", "sha-256"})
+            )
+            continue
         if line.startswith("#"):
             continue
         fields = line.split()
@@ -186,7 +195,7 @@ def _assert_alpine_package_closure_lock(test_case, containerfile_path):
         test_case.assertRegex(digest, r"^[0-9a-f]{64}$")
         rows.append((arch, package, version, digest.lower()))
 
-    test_case.assertTrue(header_seen, "APK lock must declare APK_ARCH package version SHA256 columns")
+    test_case.assertTrue(header_seen, "APK lock must document architecture, package, version, and SHA-256 columns")
     for arch in ("x86_64", "aarch64"):
         arch_rows = [row for row in rows if row[0] == arch]
         test_case.assertEqual(len(arch_rows), 22, f"expected 22 locked APKs for {arch}")
@@ -208,7 +217,12 @@ def _assert_alpine_package_closure_lock(test_case, containerfile_path):
     )
     test_case.assertRegex(
         normalized,
-        r"https://dl-cdn\.alpinelinux\.org/alpine/v3\.24/main/\$\{?(?:apk_)?arch\}?/\$\{?package\}?-\$\{?version\}?\.apk",
+        r"filename\s*=\s*[\"']?\$\{package\}-\$\{version\}\.apk",
+        "APK filename must be derived from its locked package name and version",
+    )
+    test_case.assertRegex(
+        normalized,
+        r"https://dl-cdn\.alpinelinux\.org/alpine/v3\.24/main/\$\{apk_arch\}/\$\{filename\}",
         "APK archive URLs must use the official Alpine v3.24/main repository",
     )
     test_case.assertRegex(normalized, r"\b(?:apk_arch|arch)\b")
