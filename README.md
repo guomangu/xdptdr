@@ -30,7 +30,7 @@ L’interface utilise les routes historiques depuis une origine locale. Les appe
 podman exec -it osint-hub python3 /opt/osint-hub/apikeys.py issue-token --name local-operator --scopes admin_opsec
 ```
 
-Les origines d’interface supplémentaires doivent être déclarées dans `HUB_ALLOWED_ORIGINS` sous forme de liste séparée par des virgules. Les mutations historiques exigent `Content-Type: application/json` et un corps limité à 2 Mio. Les requêtes vers des URL externes sont limitées à HTTP(S) et refusent les destinations IP locales ou privées; le rendu Chromium applique aussi ce filtrage aux sous-ressources.
+Les origines d’interface supplémentaires doivent être déclarées dans `HUB_ALLOWED_ORIGINS` sous forme de liste séparée par des virgules. Les mutations historiques exigent `Content-Type: application/json` et un corps limité à 2 Mio. Le script crée le secret SearXNG dans le fichier ignoré `.secrets/searxng.env`; Compose l’injecte comme variable obligatoire `SEARXNG_SECRET`. Les requêtes vers des URL externes sont limitées à HTTP(S) et refusent les destinations IP locales ou privées; le rendu Chromium applique aussi ce filtrage aux sous-ressources.
 
 La suppression d’un dossier exige `human_confirmed: true` et purge ses données locales avant de retirer son entrée. Les archives envoyées au service ArchiveBox partagé ne sont pas supprimées à distance, car leur attribution et leur compteur de références ne sont pas vérifiables; aucune suppression par URL partagée n’est tentée. Dans ce cas la réponse reste `ok: true`, mais contient `complete: false`, `partial: true`, `retained_external_archives` et un avertissement.
 
@@ -92,7 +92,7 @@ Toutes les données persistantes vivent dans ce dossier :
 - `archivebox-data/` : base et snapshots ArchiveBox.
 - `sentinel-data/` : configuration et clés locales Sentinel dVPN.
 - `spiderfoot-data/` : base SQLite (`spiderfoot.db`), logs et cache SpiderFoot.
-- `searxng-data/` : configuration `settings.yml` (JSON activé, clé secrète auto-générée).
+- `searxng-data/` : configuration `settings.yml` (JSON activé); `.secrets/searxng.env` contient le secret local généré pour SearXNG.
 - `portainer-data/` : configuration Portainer CE.
 
 ```bash

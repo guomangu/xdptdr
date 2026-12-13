@@ -77,6 +77,8 @@ services:
   searxng:
     image: docker.io/searxng/searxng:latest
     container_name: searxng-osint
+    env_file:
+      - ./.secrets/searxng.env
     network_mode: "service:sentinel-dvpn"
     depends_on:
       - sentinel-dvpn

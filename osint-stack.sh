@@ -97,6 +97,7 @@ install_host_dependencies() {
 
 # Sélection de la commande compose disponible
 get_compose_cmd() {
+    prepare_searxng_secret || exit 1
     if command -v podman-compose >/dev/null 2>&1; then
         COMPOSE_CMD=(podman-compose -f "${COMPOSE_FILE}")
     elif podman compose version >/dev/null 2>&1; then
@@ -143,6 +144,81 @@ setup_podman_runtime() {
 # ------------------------------------------------------------------------------
 # 3. Préparation des répertoires locaux et génération dynamique de .env
 # ------------------------------------------------------------------------------
+prepare_searxng_secret() {
+    local secrets_dir="${1:-${SCRIPT_DIR}/.secrets}"
+    local secret_file="${secrets_dir}/searxng.env"
+    if [ -L "${secrets_dir}" ]; then
+        warn "Lien symbolique refusé pour le répertoire de secrets SearXNG."
+        return 1
+    fi
+    if [ -e "${secrets_dir}" ] && [ ! -d "${secrets_dir}" ]; then
+        warn "Le répertoire de secrets SearXNG n'est pas un dossier."
+        return 1
+    fi
+    mkdir -p "${secrets_dir}" || { warn "Impossible de créer le répertoire de secrets SearXNG."; return 1; }
+    if [ -L "${secrets_dir}" ] || [ -L "${secret_file}" ]; then
+        warn "Lien symbolique refusé pour le secret SearXNG."
+        return 1
+    fi
+    chmod 700 "${secrets_dir}" || { warn "Impossible de restreindre le répertoire de secrets à 0700."; return 1; }
+
+    if [ -e "${secret_file}" ]; then
+        if [ ! -f "${secret_file}" ]; then
+            warn "Le fichier de secret SearXNG n'est pas un fichier régulier."
+            return 1
+        fi
+        chmod 600 "${secret_file}" || { warn "Impossible de restreindre le secret SearXNG à 0600."; return 1; }
+        local secret_size secret_line secret_key="" secret_lines=0
+        secret_size="$(wc -c < "${secret_file}")"
+        secret_size="${secret_size//[[:space:]]/}"
+        if [ "${secret_size}" != "80" ]; then
+            warn "Le fichier de secret SearXNG est corrompu; il est conservé sans modification."
+            return 1
+        fi
+        while IFS= read -r secret_line || [ -n "${secret_line}" ]; do
+            secret_lines=$((secret_lines + 1))
+            if [ "${secret_lines}" -ne 1 ] || [[ "${secret_line}" != SEARXNG_SECRET=* ]]; then
+                warn "Le fichier de secret SearXNG est corrompu; il est conservé sans modification."
+                return 1
+            fi
+            secret_key="${secret_line#SEARXNG_SECRET=}"
+        done < "${secret_file}"
+        if [ "${secret_lines}" -ne 1 ] || [[ ! "${secret_key}" =~ ^[[:xdigit:]]{64}$ ]]; then
+            warn "Le fichier de secret SearXNG est corrompu; il est conservé sans modification."
+            return 1
+        fi
+        return 0
+    fi
+
+    local secret_key old_umask secret_tmp
+    old_umask="$(umask)"
+    umask 077
+    secret_key="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')" || {
+        umask "${old_umask}"
+        warn "Impossible de générer le secret SearXNG."
+        return 1
+    }
+    if [[ ! "${secret_key}" =~ ^[[:xdigit:]]{64}$ ]]; then
+        umask "${old_umask}"
+        warn "Le secret généré pour SearXNG a un format invalide."
+        return 1
+    fi
+    secret_tmp="$(mktemp "${secrets_dir}/.searxng.env.XXXXXX")" || {
+        umask "${old_umask}"
+        warn "Impossible de créer le fichier temporaire du secret SearXNG."
+        return 1
+    }
+    if ! printf 'SEARXNG_SECRET=%s\n' "${secret_key}" > "${secret_tmp}" || ! chmod 600 "${secret_tmp}" || ! mv -f -- "${secret_tmp}" "${secret_file}"; then
+        rm -f -- "${secret_tmp}"
+        umask "${old_umask}"
+        warn "Impossible d'enregistrer atomiquement le secret SearXNG."
+        return 1
+    fi
+    umask "${old_umask}"
+    ok "Secret SearXNG créé dans .secrets/searxng.env."
+    return 0
+}
+
 prepare_workspace() {
     info "Préparation des répertoires locaux portables dans ${SCRIPT_DIR}..."
     mkdir -p \
@@ -155,28 +231,9 @@ prepare_workspace() {
         "${SCRIPT_DIR}/portainer-data" \
         "${IMAGES_DIR}"
 
-    local searxng_cfg="${SCRIPT_DIR}/searxng-data/settings.yml"
-    if [ -L "${SCRIPT_DIR}/searxng-data" ] || [ -L "${searxng_cfg}" ]; then
-        warn "Lien symbolique refusé pour searxng-data/settings.yml."
-        return 1
-    fi
-    chmod 700 "${SCRIPT_DIR}/searxng-data" || { warn "Impossible de restreindre searxng-data à 0700."; return 1; }
-    if [ -f "${searxng_cfg}" ]; then
-        chmod 600 "${searxng_cfg}" || { warn "Impossible de restreindre settings.yml à 0600."; return 1; }
-    fi
+    prepare_searxng_secret || return 1
 
     chmod +x "${SCRIPT_DIR}/sentinel-entrypoint.sh"
-
-    # Génération d'une clé secrète aléatoire pour SearXNG si le placeholder est encore présent
-    if [ -f "${searxng_cfg}" ] && grep -q "__SEARXNG_SECRET_KEY__" "${searxng_cfg}"; then
-        local rand_key
-        rand_key="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
-        sed -i "s/__SEARXNG_SECRET_KEY__/${rand_key}/g" "${searxng_cfg}"
-        ok "Clé secrète SearXNG générée automatiquement dans searxng-data/settings.yml."
-    fi
-    if [ -f "${searxng_cfg}" ]; then
-        chmod 600 "${searxng_cfg}" || warn "Permissions de searxng-data/settings.yml non restreintes."
-    fi
 
     # Détection dynamique de l'UID, du socket Podman et de SELinux (Fedora vs autres distros)
     local uid runtime_dir sock_path vol_label vol_label_comma
