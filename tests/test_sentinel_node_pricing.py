@@ -4,10 +4,13 @@ import importlib
 import io
 import json
 from email.message import Message
+import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
+import tempfile
 import unittest
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
@@ -564,6 +567,133 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
             self.assertNotIn(ip_by_host[host], {command[command.index("-d") + 1] for command in destination_rules})
         self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
 
+    def run_killswitch_with_iptables_failure(self, failure_command):
+        ip_by_host = {
+            host: f"192.0.2.{index}"
+            for index, host in enumerate(
+                (*webui.SENTINEL_RPC_HOSTS, *webui.VPNGATE_HOSTS, *webui.SENTINEL_LCD_HOSTS),
+                start=1,
+            )
+        }
+        events = []
+
+        def fake_getaddrinfo(host, port, family, *args):
+            events.append(("dns", host))
+            return [(family, args[0] if args else socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip_by_host[host], port))]
+
+        def fake_run_cmd(args, timeout=15):
+            command = list(args)
+            events.append(("command", command))
+            if command == failure_command:
+                return {"ok": False, "code": 1, "stdout": "", "stderr": "synthetic private failure detail"}
+            if command == ["iptables", "-S", "OUTPUT"]:
+                return {"ok": True, "stdout": "-P OUTPUT DROP", "stderr": ""}
+            return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+
+        with mock.patch.object(webui.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+             mock.patch.object(webui, "run_cmd", side_effect=fake_run_cmd):
+            result = webui.set_killswitch(True)
+        return result, events, ip_by_host
+
+    def test_python_killswitch_fails_closed_at_policy_flush_and_allow_rule(self):
+        policy = ["iptables", "-P", "OUTPUT", "DROP"]
+        flush = ["iptables", "-F", "OUTPUT"]
+        first_allow = ["iptables", "-A", "OUTPUT", "-o", "lo", "-j", "ACCEPT"]
+
+        for failure_command, expected_prefix in (
+            (policy, [policy]),
+            (flush, [policy, flush]),
+            (first_allow, [policy, flush, first_allow]),
+        ):
+            with self.subTest(failure_command=failure_command):
+                result, events, ip_by_host = self.run_killswitch_with_iptables_failure(failure_command)
+                commands = [event[1] for event in events if event[0] == "command"]
+                dns_events = [event for event in events if event[0] == "dns"]
+
+                self.assertEqual(commands, expected_prefix)
+                self.assertEqual(
+                    result,
+                    {"ok": False, "active": False, "error": "Impossible d'appliquer le kill switch."},
+                )
+                policy_index = events.index(("command", policy))
+                self.assertEqual({event[1] for event in events[:policy_index] if event[0] == "dns"}, set(ip_by_host))
+                self.assertEqual(len(dns_events), len(ip_by_host))
+                self.assertNotIn(["iptables", "-P", "OUTPUT", "ACCEPT"], commands)
+                self.assertNotIn("synthetic private failure detail", str(result))
+                self.assertTrue(all(host not in str(result) for host in ip_by_host))
+                self.assertTrue(all(ip not in str(result) for ip in ip_by_host.values()))
+
+    @staticmethod
+    def write_executable(path, content):
+        path.write_text(content, encoding="utf-8")
+        path.chmod(0o755)
+
+    def run_shell_killswitch_with_iptables_failure(self, failure_stage):
+        script_path = Path(__file__).resolve().parent.parent / "sentinel-entrypoint.sh"
+        with tempfile.TemporaryDirectory(prefix="sentinel-killswitch-test-") as temporary_directory:
+            root = Path(temporary_directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            home = root / "sentinel-home"
+            home.mkdir()
+            (home / "config.toml").write_text("# synthetic config\n", encoding="utf-8")
+            event_log = root / "events.log"
+
+            self.write_executable(bin_dir / "dvpncli", "#!/bin/sh\nexit 0\n")
+            self.write_executable(
+                bin_dir / "python3",
+                "#!/bin/sh\n"
+                'if [ "$1" = "-c" ]; then printf "192.0.2.10\\n"; exit 0; fi\n'
+                'printf "webui\\n" >> "$EVENT_LOG"\n'
+                "exit 0\n",
+            )
+            self.write_executable(
+                bin_dir / "iptables",
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$*" >> "$EVENT_LOG"\n'
+                'if [ "$FAIL_STAGE" = "policy" ] && [ "$1" = "-P" ]; then exit 31; fi\n'
+                'if [ "$FAIL_STAGE" = "flush" ] && [ "$1" = "-F" ]; then exit 32; fi\n'
+                'if [ "$FAIL_STAGE" = "allow" ] && [ "$1" = "-A" ]; then exit 33; fi\n'
+                "exit 0\n",
+            )
+
+            environment = os.environ.copy()
+            environment.update({
+                "PATH": f"{bin_dir}{os.pathsep}{environment.get('PATH', '')}",
+                "EVENT_LOG": str(event_log),
+                "FAIL_STAGE": failure_stage,
+                "SENTINEL_HOME": str(home),
+                "KILLSWITCH_ENABLED": "true",
+            })
+            completed = subprocess.run(
+                ["/bin/sh", str(script_path)],
+                cwd=root,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            events = event_log.read_text(encoding="utf-8").splitlines() if event_log.exists() else []
+            return completed, events
+
+    def test_shell_entrypoint_aborts_on_policy_flush_and_allow_failures(self):
+        for failure_stage, expected_prefix in (
+            ("policy", ["-P OUTPUT DROP"]),
+            ("flush", ["-P OUTPUT DROP", "-F OUTPUT"]),
+            ("allow", ["-P OUTPUT DROP", "-F OUTPUT", "-A OUTPUT -o lo -j ACCEPT"]),
+        ):
+            with self.subTest(failure_stage=failure_stage):
+                completed, events = self.run_shell_killswitch_with_iptables_failure(failure_stage)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertEqual(events, expected_prefix)
+                self.assertNotIn("-P OUTPUT ACCEPT", events)
+                self.assertNotIn("webui", events)
+                if failure_stage == "policy":
+                    self.assertFalse(any(event.startswith(("-F ", "-A ")) for event in events))
+                elif failure_stage == "flush":
+                    self.assertFalse(any(event.startswith("-A ") for event in events))
+
     @staticmethod
     def shell_host_lists(source):
         assignments = dict(re.findall(r'(?m)^([A-Z_]+)="([^"]*)"$', source))
@@ -584,7 +714,7 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         }
         self.assertEqual(shell_hosts, expected_hosts)
 
-        drop_index = source.index("iptables -P OUTPUT DROP")
+        drop_index = source.index("iptables_checked -P OUTPUT DROP")
         before_drop = source[:drop_index]
         self.assertIn("resolve_ipv4_hosts()", before_drop)
         for variable, hosts_variable in (
@@ -606,32 +736,32 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         self.assertRegex(
             source,
             r"for ip in \$\{RPC_IPS\}; do\s+"
-            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 26657 -j ACCEPT\s+'
-            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 9090 -j ACCEPT\s+'
-            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT\s+done',
+            r'iptables_checked -A OUTPUT -d "\$\{ip\}" -p tcp --dport 26657 -j ACCEPT \|\| return 1\s+'
+            r'iptables_checked -A OUTPUT -d "\$\{ip\}" -p tcp --dport 9090 -j ACCEPT \|\| return 1\s+'
+            r'iptables_checked -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT \|\| return 1\s+done',
         )
         self.assertRegex(
             source,
             r"for ip in \$\{VPNGATE_IPS\}; do\s+"
-            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT',
+            r'iptables_checked -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT \|\| return 1',
         )
         self.assertRegex(
             source,
             r"for ip in \$\{LCD_IPS\}; do\s+"
-            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT',
+            r'iptables_checked -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT \|\| return 1',
         )
         for line in source.splitlines():
-            if "iptables -A OUTPUT" in line and "--dport" in line:
+            if "iptables_checked -A OUTPUT" in line and "--dport" in line:
                 self.assertIn('-d "${ip}"', line)
         port_rule_lines = [
             line for line in source.splitlines()
-            if "iptables -A OUTPUT" in line and "--dport" in line
+            if "iptables_checked -A OUTPUT" in line and "--dport" in line
         ]
         self.assertEqual(len(port_rule_lines), 5)
-        self.assertNotRegex(source, r"iptables -A OUTPUT -p tcp --dport (?:26657|9090|443) -j ACCEPT")
-        self.assertNotIn('iptables -A OUTPUT -p tcp --dport 26657 -j ACCEPT', source)
-        self.assertNotIn('iptables -A OUTPUT -p tcp --dport 9090 -j ACCEPT', source)
-        self.assertNotIn('iptables -A OUTPUT -p tcp --dport 443 -j ACCEPT', source)
+        self.assertNotRegex(source, r"iptables(?:_checked)? -A OUTPUT -p tcp --dport (?:26657|9090|443) -j ACCEPT")
+        self.assertNotIn('iptables_checked -A OUTPUT -p tcp --dport 26657 -j ACCEPT', source)
+        self.assertNotIn('iptables_checked -A OUTPUT -p tcp --dport 9090 -j ACCEPT', source)
+        self.assertNotIn('iptables_checked -A OUTPUT -p tcp --dport 443 -j ACCEPT', source)
 
 
 if __name__ == "__main__":
