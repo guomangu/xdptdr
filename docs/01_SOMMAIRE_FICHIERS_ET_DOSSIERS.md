@@ -46,7 +46,7 @@ osint/
 │   │   ├── webcheck.py                        # Audit passif TLS/X.509 SAN, HTTP headers, technologies, analytics IDs, rel="me", external_uid
 │   │   ├── deep_sources.py                    # Connecteurs Deep Web gratuits sans clé API (Git commits & .keys, PGP HKP, crt.sh, Wayback CDX, Telegram t.me/s/, Pastes)
 │   │   ├── darkweb.py                         # Collecteur Dark Web (Ahmia passif + client SOCKS5h RFC 1928 .onion v3 opt-in scellé HMAC)
-│   │   ├── apikeys.py                         # Coffre local chiffré par permissions 0600 (api_keys.json) & synchro SpiderFoot
+│   │   ├── apikeys.py                         # Clés API stockées en JSON local avec permissions 0600 (non chiffrées au repos) & synchro SpiderFoot
 │   │   ├── tor_control.py                     # LOT 1 : client asyncio ControlPort Tor (SIGNAL NEWNYM, cooldown 10 s) + rotation sur 403/429
 │   │   ├── keyless_cache.py                   # Cache SQLite versionnée, clé de requête HMAC, payload JSON en clair, TTL/purge par dossier
 │   │   ├── keyless_providers.py               # LOT 3 : 6 sources Clearnet zero-key (InternetDB, crt.sh, Wayback, RIPEstat, DoH, OTX)

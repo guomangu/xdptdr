@@ -111,16 +111,23 @@ Ces digests sont ceux des manifests Docker produits par le build QA, pas des art
 
 ---
 
+## Données persistées et chiffrement au repos
+
+Les répertoires ci-dessous sont des stockages persistants déclarés par Compose. Le relevé détaillé des fichiers, de leur sensibilité et des limites d’effacement est dans [la section Phase 6 de la documentation sécurité](docs/05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md#2quater-inventaire-du-stockage-persistant-et-chiffrement-au-repos-phase-6). En l’état, les permissions `0600`/`0700` restreignent l’accès local, mais **ne chiffrent pas** les données sur le support. Les sceaux HMAC vérifient l’intégrité; ils ne masquent pas le contenu.
+
+- `hub-data/` : base du Coffre et sidecars SQLite, cache keyless et sidecars, clés/secrets, index des dossiers, journaux de contrôle, chaînes de garde, archives HTML/TXT/PNG et snapshots gzip. Ces fichiers peuvent contenir des recherches, coordonnées, identifiants, clés API ou pages complètes.
+- `archivebox-data/` : base et contenu ArchiveBox stockés localement. Les archives d’un ArchiveBox distant ou partagé ont leur propre politique de stockage; le Hub ne garantit ni leur chiffrement ni leur suppression sans preuve d’ownership/références.
+- `sentinel-data/` : état persistant du client Sentinel dVPN.
+- `spiderfoot-data/` : base SQLite, logs et cache SpiderFoot.
+- `searxng-data/` : configuration SearXNG. Le contenu runtime de ce répertoire n’est pas inspecté ici.
+- `portainer-data/` : état et configuration Portainer CE.
+- `.secrets/searxng.env` : secret local Compose, distinct des volumes applicatifs mais pas chiffré par ce projet.
+
+La phase d’évaluation compare SQLCipher pour les bases SQLite avec un stockage chiffré transparent de type FUSE pour un volume complet. **Cette documentation ne signifie pas qu’un chiffrement au repos est déjà activé**; consultez l’état de la Phase 6 avant une migration. Aucun chemin de données runtime ne doit être migré automatiquement sans sauvegarde vérifiée et procédure de reprise.
+
 ## Exporter / Importer par copier-coller
 
-Toutes les données persistantes vivent dans ce dossier :
-- `hub-data/` : coffre SQLite FTS5 + Graphe (`osint_vault.db`), cache réseau keyless (`keyless_cache.db`), clé HMAC (`vault_secret.key`), clés API (`api_keys.json`), dossiers (`investigations.json`) et pages archivées hors-ligne (`archives/<cible>/` avec `.html`, `.txt`, `.png`). Le cache est scoped par dossier et purgé à sa suppression; ses réponses ne sont pas chiffrées au repos.
-- `archivebox-data/` : base et snapshots ArchiveBox.
-- `sentinel-data/` : configuration et clés locales Sentinel dVPN.
-- `spiderfoot-data/` : base SQLite (`spiderfoot.db`), logs et cache SpiderFoot.
-- `searxng-data/` : configuration `settings.yml` (format JSON activé).
-- `.secrets/searxng.env` : secret local requis par Compose, généré par `osint-stack.sh`, non suivi par Git.
-- `portainer-data/` : configuration Portainer CE.
+Pour une sauvegarde cohérente, arrêtez la stack avant de copier les volumes persistants ci-dessus. En mode `WAL`, conservez la base SQLite avec ses sidecars (`-wal`, `-shm`, et éventuellement `-journal`) ou arrêtez proprement tous les clients avant de ne copier que la base; ne supprimez pas les sidecars à la main. Le fichier secret utilisé pour ouvrir un futur volume chiffré, s’il est configuré, doit être sauvegardé séparément et protégé. Une sauvegarde perdue ou une clé perdue peut rendre la récupération impossible.
 
 ```bash
 # Mode standard (avec Internet à l'import)
