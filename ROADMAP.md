@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T09:49:18+01:00_
+_Dernière mise à jour : 2026-12-13T10:19:21+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T09:49:18+01:00)
-  - Mode limité et sélection stricte des moteurs intégrés. Avec sélection explicite, le Hub omet categories afin que SearXNG n’élargisse pas implicitement les moteurs; sélection API/MCP limitée à 0–5 moteurs allowlistés. Requêtes DOB-bound en variantes raw/ISO, numériques jour/mois et mois FR/EN, sans format mois/jour ambigu ni repli sans DOB. Validation après fusion sur f48128b: tests ciblés 17/17, CI 146/146, compileall, diff-check et build Hub rootless sans réseau réussis; worktrees propres. Premier essai live: 0 résultat avec moteurs dégradés; conteneurs et volume temporaires supprimés. Reste à refaire un essai API isolé avec moteurs alternatifs et valider strictement la source avant toute attribution de contact.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T10:19:21+01:00)
+  - Diagnostic live: SearXNG ignorait la sélection `[mojeek,startpage]` car les deux moteurs étaient `inactive:true`; l’upstream retombait sur general et renvoyait des moteurs non demandés. Aucun résultat n’a simultanément prouvé nom complet + DOB, donc aucun contact attribué. Correctif backend/docs intégré: préflight `/config` avant cache/recherche, 503/API/MCP fail-closed si un moteur demandé est absent/inactif, filtres source sur résultats cache/live; defaults SearXNG active Mojeek/Startpage. Fusions backend+docs sur main; tests synthétiques du préflight/filtre à intégrer et valider avant nouvel essai API limité.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
