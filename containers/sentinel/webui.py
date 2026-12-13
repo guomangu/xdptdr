@@ -200,6 +200,7 @@ NODE_PAGE_ERROR_KINDS = frozenset({
     "json_missing",
     "json_invalid",
     "schema_invalid",
+    "upstream_error",
     "internal_error",
 })
 NODE_PAGE_FAILURE = {
@@ -217,7 +218,40 @@ NODE_PAGE_ERROR_MESSAGES = {
     "json_missing": "Sentinel n’a pas émis de JSON exploitable.",
     "json_invalid": "Sentinel a émis un JSON invalide.",
     "schema_invalid": "Le JSON de Sentinel ne contient pas la liste de nœuds attendue.",
+    "upstream_error": "Le fournisseur a renvoyé une réponse de passerelle.",
 }
+
+
+def _is_safe_gateway_marker_string(value, maximum=256):
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and len(value) <= maximum
+        and not any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+    )
+
+
+def _is_known_cloudflare_error_envelope(payload):
+    if not isinstance(payload, dict) or payload.get("cloudflare_error") is not True:
+        return False
+    error_code = payload.get("error_code")
+    if isinstance(error_code, bool) or not (
+        (isinstance(error_code, int) and error_code > 0)
+        or _is_safe_gateway_marker_string(error_code, maximum=64)
+    ):
+        return False
+
+    string_markers = ("error_category", "error_name", "ray_id", "what_you_should_do")
+    bool_markers = ("retryable", "owner_action_required")
+    corroborators = sum(
+        1 for key in string_markers
+        if _is_safe_gateway_marker_string(payload.get(key))
+    )
+    corroborators += sum(
+        1 for key in bool_markers
+        if isinstance(payload.get(key), bool)
+    )
+    return corroborators >= 2
 
 
 def _format_node_price(value):
@@ -518,6 +552,7 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
 
     last_error_kind = "command_failed"
     last_schema_error = None
+    saw_upstream_error = False
     for base_url in candidate_endpoints:
         request_url = f"{base_url}{SENTINEL_NODE_LIST_PATH}?{urlencode(query)}"
         request = urllib.request.Request(
@@ -564,6 +599,11 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
         except (json.JSONDecodeError, UnicodeDecodeError, TypeError, RecursionError):
             last_error_kind = "json_invalid"
             last_schema_error = last_error_kind
+            continue
+
+        if _is_known_cloudflare_error_envelope(payload):
+            saw_upstream_error = True
+            last_error_kind = "upstream_error"
             continue
 
         nodes = payload.get("nodes") if isinstance(payload, dict) else None
@@ -614,7 +654,8 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
             continue
         return nodes, next_key or None, total, None, response_endpoint
 
-    return None, None, None, last_schema_error or last_error_kind, None
+    error_kind = "upstream_error" if saw_upstream_error else (last_schema_error or last_error_kind)
+    return None, None, None, error_kind, None
 
 
 def _node_table(rows):
