@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T21:27:29+01:00_
+_Dernière mise à jour : 2026-12-13T21:27:55+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -60,3 +60,5 @@ _Dernière mise à jour : 2026-12-13T21:27:29+01:00_
   - Cause: le parcours one-shot isolé s’est arrêté avant la sélection d’une candidate VPN Gate (`connected=false`, `attempts=0`, `error_kind=attempt_timeout`); aucun processus OpenVPN ni tunnel n’a été lancé, donc TUN/route/egress restent non vérifiés. Le conteneur temporaire a été supprimé par cleanup; `qa-sentinel-inspect2` est resté intact. Aucune requête d’identité n’a été effectuée. Reprise: diagnostiquer hors ligne le délai du catalogue/préflight et corriger ou borner son comportement avec validation synthétique; un nouvel essai live ne pourra être planifié qu’après ce correctif dans un jalon distinct.
 - [x] **Phase 2v — Diagnostiquer hors ligne le délai VPN Gate** (`DONE` — 2026-12-13T21:27:29+01:00)
   - Intégré dans main: fetch VPN Gate en sous-processus tuable avec deadline 12 s, corps compressé plafonné à 8 MiB, lecture en blocs et décompression plafonnée strictement à 32 MiB; toutes les redirections refusées, proxies désactivés, erreurs masquées, cache écrit seulement après parsing valide. Le second fetch de secours a été retiré pour garantir l’absence de retry. Tests synthétiques ciblés: 56/56; py_compile et git diff --check passent. Aucun appel réseau, conteneur, tunnel ou donnée d’identité. Limite: le timeout Phase2u n’est pas attribué avec certitude; le nouveau helper supprime un blocage pré-réponse et borne maintenant le chemin.
+- [ ] **Phase 2w — Revalider le tunnel VPN Gate après durcissement** (`IN_PROGRESS` — 2026-12-13T21:27:55+01:00)
+  - Après le correctif hors ligne du catalogue (deadline tuable, limites de corps/gzip, refus des redirects, cache validé), reconstruire l’image courante sans pull puis exécuter au plus un parcours VPN Gate gratuit dans un conteneur éphémère avec pasta, TUN/NET_ADMIN et killswitch. Pas de Sentinel dVPN/gas, port/volume utilisateur, Hub/SearXNG ni identité. Masquer toutes les sorties/IP/configs; rapporter uniquement booléens connected/TUN/route/egress, compteur et catégorie d’erreur. Déconnecter et supprimer toutes ressources. Si échec, aucune seconde tentative dans ce jalon.
