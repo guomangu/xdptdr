@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T09:09:10+01:00_
+_Dernière mise à jour : 2026-12-13T09:20:47+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T09:09:10+01:00)
-  - Garde API/MCP `run_external_enrichments` intégré et rétrocompatible; SearXNG reste sélectionnable, enrichissements/sondes/rotation Sentinel désactivés dans le mode limité. Les requêtes et replis DOB-bound gardent les variantes source et ISO. Tests synthétiques 10/10, CI 139/139, compileall, diff-check et build Hub rootless réussis. Aucun service ni recherche réelle lancés; l’appel API isolé et l’évaluation de sources confirmant l’identité restent à faire.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T09:20:47+01:00)
+  - Mode limité intégré. Deux appels Hub API temporaires, surname-first et given-name-first, ont exécuté 6 requêtes chacun; chaque requête incluait la DOB brute et ISO et aucun enrichissement ne s’est déclenché. Aucun résultat. SearXNG est dégradé: DuckDuckGo et Google CSE signalent `HTTP connection error`; aucune coordonnée n’a été validée. Limite actuelle: stratégie d’expressions DOB/engine coverage à améliorer avant une nouvelle tentative isolée. Pas de donnée runtime réutilisée; les conteneurs et volume temporaires sont supprimés.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
