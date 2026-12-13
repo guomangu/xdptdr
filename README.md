@@ -65,7 +65,27 @@ Le script installe les dépendances système manquantes (`podman`, un fournisseu
 
 Pour lancer les 12 services, utilisez `./osint-stack.sh up full`. `./osint-stack.sh update` vérifie les sources locales, provisionne les images requises et recrée les services concernés. Ces commandes sont des opérations de déploiement : elles peuvent télécharger des images et démarrer les services.
 
-> **Mise à jour après un `git pull`** : relancez `./osint-stack.sh`. Le script compare l’empreinte SHA-256 du contexte (chemins, types, contenus et modes) avec le label de l’image locale; une empreinte différente déclenche sa reconstruction et le renouvellement du conteneur concerné. Les assets du front (`containers/hub/index.html` et `static/`) sont aussi montés en lecture seule et servis à la demande. Les images amont restent référencées par tags Compose, dont `latest` pour SearXNG, ArchiveBox et Portainer; aucun digest ne garantit que ces téléchargements futurs contiendront les mêmes octets.
+> **Mise à jour après un `git pull`** : relancez `./osint-stack.sh`. Le script compare l’empreinte SHA-256 du contexte (chemins, types, contenus et modes) avec le label de l’image locale; une empreinte différente déclenche sa reconstruction et le renouvellement du conteneur concerné. Les assets du front (`containers/hub/index.html` et `static/`) sont aussi montés en lecture seule et servis à la demande. Les images amont et les bases OCI sont référencées avec un tag de version et un digest SHA-256; le fingerprint local ne remplace pas ces verrous.
+
+## Entrées de build verrouillées
+
+Les références amont sont vérifiables et immuables par digest OCI :
+
+| Image | Référence vérifiée |
+| :--- | :--- |
+| SearXNG | `docker.io/searxng/searxng:2026.12.12-24d2ed53d@sha256:2c7656ab9a5f6d50783c9345174d126c070de859ac784045b603b90db7effcd0` |
+| ArchiveBox | `docker.io/archivebox/archivebox:0.9.77@sha256:f63170551ec48d7aa087c71e2d093156dbf4b4ed8680e2f97f22483e3bc71e55` |
+| Portainer CE | `docker.io/portainer/portainer-ce:2.45.5@sha256:5511b5ce4f5d40edc4cacb639e1e901cb13483caebbe921fd8b2818bfe556d6a` |
+| Python 3.11 Bookworm | `docker.io/library/python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1` |
+| Python 3.11 Alpine | `docker.io/library/python:3.11.18-alpine3.25@sha256:da9a76d02c65b0c36a747267b4fb1947b7809e36fb777451979671f624980db2` |
+| Python 3.12 Bookworm | `docker.io/library/python:3.12.13-slim-bookworm@sha256:4766d8b510c428e595d74b9cc5bbb2fae8e26316fffb4adc89908d79aacd58a2` |
+| Debian Bookworm slim | `docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
+| Go 1.27.5 Bookworm | `docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f` |
+| Sentinel dVPN | `ghcr.io/sentinel-official/sentinel-dvpncli:v5.0.0@sha256:53c46ff4f99924307eb5618b5b56a74b7e6f69d3796ddea8ff66d5ae5ff99c6b` |
+
+Les digests des bases OCI sont des références d’index multi-architecture. Les paquets Debian viennent du snapshot officiel `20261212T000000Z` et restent vérifiés par la signature APT. Les dépendances Python des services sont versionnées et verrouillées par hashes dans leurs `requirements.lock`. SpiderFoot est fixé au commit `0f815a203afebf05c98b605dba5cf0475a0ee5fd`; ses outils de build `setuptools` et `wheel` sont eux aussi verrouillés et l’installation de son lock désactive le build isolation PEP 517. NetRecon conserve `go.mod`/`go.sum`, exécute `go mod verify` et installe en mode lecture seule. Sentinel utilise `containers/sentinel/apk.lock` avec version et SHA-256 par paquet et architecture; `apk` vérifie également les signatures des paquets.
+
+Pour vérifier les tests synthétiques sans démarrer la stack : `python3 tests/run_ci.py`. Les builds locaux générés par `osint-stack.sh` utilisent le format Docker et `--timestamp 0`. La vérification de reproductibilité compare deux builds `--no-cache` de chaque image et leurs digests/couches; cette matrice de builds ciblés est en cours de validation, donc un build réussi seul ne prouve pas l’identité bit à bit.
 
 ---
 
