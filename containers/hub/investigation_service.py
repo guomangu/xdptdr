@@ -6,8 +6,46 @@ Service d'orchestration des requêtes OSINT et d'extraction d'entités d'investi
 
 import re
 import urllib.parse
+from datetime import date
 
 import taxonomy
+
+SEARXNG_ENGINE_ALLOWLIST = (
+    "google cse",
+    "duckduckgo",
+    "braveapi",
+    "mojeek",
+    "startpage",
+)
+SEARXNG_ENGINE_MAX_COUNT = 5
+
+_ENGLISH_MONTHS = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+_FRENCH_MONTHS = (
+    "janvier", "février", "mars", "avril", "mai", "juin",
+    "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+)
+
+
+def validate_searxng_engines(value) -> list:
+    """Valide une sélection MCP/REST bornée de moteurs SearXNG."""
+    if not isinstance(value, list):
+        raise ValueError("searxng_engines doit être un tableau de chaînes.")
+    if len(value) > SEARXNG_ENGINE_MAX_COUNT:
+        raise ValueError(f"searxng_engines accepte au plus {SEARXNG_ENGINE_MAX_COUNT} moteurs.")
+    if any(not isinstance(engine, str) or engine not in SEARXNG_ENGINE_ALLOWLIST for engine in value):
+        allowed = ", ".join(SEARXNG_ENGINE_ALLOWLIST)
+        raise ValueError(f"searxng_engines contient un moteur inconnu (allowlist: {allowed}).")
+    if len(set(value)) != len(value):
+        raise ValueError("searxng_engines ne doit pas contenir de doublons.")
+    return list(value)
+
+
+def format_searxng_engines(value) -> str:
+    """Sérialise les noms exacts validés attendus par le paramètre SearXNG `engines`."""
+    return ",".join(value or [])
 
 
 def format_qualifier_clause(qualifiers, max_items: int = 4) -> str:
@@ -24,15 +62,43 @@ def format_qualifier_clause(qualifiers, max_items: int = 4) -> str:
 
 
 def birth_date_query_values(target_spec) -> list:
-    """Retourne les formes ISO et source de chaque date de naissance valide."""
+    """Retourne les formes ISO, source, numériques et textuelles d'un DOB valide."""
     spec = target_spec or {}
     birth_dates = spec.get("birth_dates") or ([spec.get("birth_date")] if spec.get("birth_date") else [])
     raw_birth_dates = spec.get("birth_date_raws") or []
-    return list(dict.fromkeys(
-        str(date).strip()
-        for date in [*birth_dates, *raw_birth_dates]
-        if str(date or "").strip()
-    ))[:8]
+    if isinstance(raw_birth_dates, str):
+        raw_birth_dates = [raw_birth_dates]
+
+    values = []
+    seen = set()
+
+    def add(value):
+        text = str(value or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            values.append(text)
+
+    for raw_iso in birth_dates:
+        try:
+            parsed = date.fromisoformat(str(raw_iso or "").strip())
+        except (TypeError, ValueError):
+            continue
+
+        add(parsed.isoformat())
+        year, month, day = parsed.year, parsed.month, parsed.day
+        for separator in ("/", "-", "."):
+            add(f"{day:02d}{separator}{month:02d}{separator}{year}")
+            add(f"{day}{separator}{month}{separator}{year}")
+
+        english_month = _ENGLISH_MONTHS[month - 1]
+        french_month = _FRENCH_MONTHS[month - 1]
+        add(f"{day} {english_month} {year}")
+        add(f"{english_month} {day}, {year}")
+        add(f"{day} {french_month} {year}")
+
+    for raw in raw_birth_dates:
+        add(raw)
+    return values
 
 
 def format_birth_date_clause(target_spec) -> str:
