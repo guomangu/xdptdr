@@ -866,8 +866,25 @@ def _resolve_ipv4_hosts(hosts, port):
     return sorted(ips)
 
 
+def _killswitch_failure_response(status=None):
+    """Return a safe failure result, including policy state only when queryable."""
+    try:
+        if status is None:
+            status = get_killswitch_status()
+        state_known = bool(status.get("ok", True))
+        active = bool(status.get("active")) if state_known else False
+    except Exception:
+        active = False
+        state_known = False
+    return {
+        "ok": False,
+        "active": active,
+        "state_known": state_known,
+        "error": "Impossible d'appliquer le kill switch.",
+    }
+
+
 def set_killswitch(enable=True):
-    failure = {"ok": False, "active": False, "error": "Impossible d'appliquer le kill switch."}
     try:
         if enable:
             # Resolve all static destinations before closing outbound traffic.
@@ -902,14 +919,14 @@ def set_killswitch(enable=True):
         for c in cmds:
             result = run_cmd(c, timeout=5)
             if not isinstance(result, dict) or not result.get("ok"):
-                return failure.copy()
+                return _killswitch_failure_response()
         status = get_killswitch_status()
         if not status.get("ok", True) or (enable and not status.get("active")):
-            return failure.copy()
+            return _killswitch_failure_response(status)
         status["ok"] = True
         return status
     except Exception:
-        return failure.copy()
+        return _killswitch_failure_response()
 
 
 HTML_PAGE = """<!DOCTYPE html>
