@@ -6,7 +6,7 @@ import gzip
 import io
 import json
 from email.message import Message
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import os
 from pathlib import Path
 import re
@@ -1411,7 +1411,7 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
         with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
              mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
              mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
-             mock.patch.object(webui, "fetch_ranked_free_tunnels", fetch), \
+             mock.patch.object(webui, "_fetch_ranked_free_tunnels", fetch), \
              mock.patch.object(webui, "_try_ovpn_candidate", ovpn_attempt), \
              redirect_stdout(output):
             webui._run_autoconnect_worker(max_attempts=1)
@@ -1817,7 +1817,7 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertNotIn(marker, error)
             self.assertFalse(target.exists())
-            remove_rule.assert_called()
+            remove_rule.assert_not_called()
             popen.assert_not_called()
 
     def test_malformed_egress_result_stops_process_and_cleans_profile_and_rule(self):
@@ -1901,7 +1901,7 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
         with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
              mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
              mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
-             mock.patch.object(webui, "fetch_ranked_free_tunnels", return_value=[candidate]), \
+             mock.patch.object(webui, "_fetch_ranked_free_tunnels", return_value=[candidate]), \
              mock.patch.object(webui.subprocess, "Popen", popen), \
              redirect_stdout(output):
             webui._run_autoconnect_worker(max_attempts=1)
@@ -1915,6 +1915,295 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
         self.assertNotIn(raw_profile, output.getvalue())
         self.assertNotIn(raw_profile, serialized)
         popen.assert_not_called()
+
+
+class AutoConnectFailureClassificationTests(unittest.TestCase):
+    CANDIDATE_IP = "8.8.8.8"
+    CANDIDATE_HOST = "candidate.synthetic.invalid"
+    PRIVATE_MARKER = "synthetic-private-exception-detail"
+    ERROR_KINDS = {
+        "none",
+        "catalogue_unavailable",
+        "catalogue_empty",
+        "profile_rejected",
+        "profile_cleanup_failed",
+        "profile_write_failed",
+        "firewall_rule_failed",
+        "openvpn_start_failed",
+        "openvpn_exited_early",
+        "tun_state_check_failed",
+        "tun_timeout",
+        "egress_verification_failed",
+        "cleanup_failed",
+        "internal_error",
+    }
+
+    @classmethod
+    def candidate(cls, *, profile=None):
+        if profile is None:
+            profile = VPNGateProfileSanitizerTests.base_profile()
+        return {
+            "ip": cls.CANDIDATE_IP,
+            "hostname": cls.CANDIDATE_HOST,
+            "country": "Synthetic",
+            "country_code": "ZZ",
+            "speed_mbps": 1.0,
+            "ping_ms": 10,
+            "perf_score": 1.0,
+            "ovpn_b64": base64.b64encode(profile.encode("utf-8")).decode("ascii"),
+        }
+
+    def run_failure_case(self, case):
+        raw_profile = VPNGateProfileSanitizerTests.base_profile()
+        if case == "profile_rejected":
+            raw_profile = raw_profile.replace(
+                "nobind\n", f"nobind\nup /tmp/{self.PRIVATE_MARKER}\n"
+            )
+        candidate = self.candidate(profile=raw_profile)
+
+        state = {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 7,
+            "connected": False,
+            "active_tunnel": None,
+            "log": [],
+            "error_kind": "none",
+        }
+        process = mock.Mock()
+        process.poll.side_effect = lambda: 1 if process.terminate.called else None
+        popen = mock.Mock(return_value=process)
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        with tempfile.TemporaryDirectory(prefix="sentinel-autoconnect-classify-") as temp_dir:
+            config_path = Path(temp_dir) / "profile.ovpn"
+            with ExitStack() as stack:
+                stack.enter_context(mock.patch.object(webui, "AUTOCONNECT_STATE", state))
+                stack.enter_context(mock.patch.object(webui, "ACTIVE_TUNNEL", None))
+                stack.enter_context(mock.patch.object(webui, "ACTIVE_OVPN_RULE", None))
+                stack.enter_context(mock.patch.object(webui, "VPN_PROC", None))
+                stack.enter_context(mock.patch.object(webui, "VPNGATE_OVPN_CONFIG_PATH", str(config_path)))
+                stack.enter_context(mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}))
+                stack.enter_context(mock.patch.object(
+                    webui, "_fetch_ranked_free_tunnels", return_value=[candidate]
+                ))
+                stack.enter_context(mock.patch.object(webui.subprocess, "Popen", popen))
+                stack.enter_context(mock.patch.object(webui.time, "sleep"))
+                stack.enter_context(redirect_stdout(output))
+                stack.enter_context(redirect_stderr(errors))
+
+                if case == "profile_cleanup_failed":
+                    stack.enter_context(mock.patch.object(
+                        webui, "_remove_vpngate_profile_file", return_value=False
+                    ))
+                elif case == "profile_write_failed":
+                    stack.enter_context(mock.patch.object(
+                        webui, "_write_vpngate_profile_file", return_value=False
+                    ))
+                elif case == "firewall_rule_failed":
+                    stack.enter_context(mock.patch.object(
+                        webui,
+                        "run_cmd",
+                        return_value={"ok": False, "code": 1, "stdout": "", "stderr": self.PRIVATE_MARKER},
+                    ))
+                elif case == "openvpn_start_failed":
+                    popen.side_effect = RuntimeError(self.PRIVATE_MARKER)
+                    stack.enter_context(mock.patch.object(
+                        webui, "run_cmd", return_value={"ok": True, "code": 0, "stdout": "", "stderr": ""}
+                    ))
+                elif case == "openvpn_exited_early":
+                    process.poll.side_effect = None
+                    process.poll.return_value = 1
+                    stack.enter_context(mock.patch.object(
+                        webui, "run_cmd", return_value={"ok": True, "code": 0, "stdout": "", "stderr": ""}
+                    ))
+                elif case == "tun_state_check_failed":
+                    stack.enter_context(mock.patch.object(
+                        webui,
+                        "get_vpn_interfaces",
+                        side_effect=RuntimeError(self.PRIVATE_MARKER),
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        webui, "run_cmd", return_value={"ok": True, "code": 0, "stdout": "", "stderr": ""}
+                    ))
+                elif case == "tun_timeout":
+                    stack.enter_context(mock.patch.object(webui, "get_vpn_interfaces", return_value=[]))
+                    stack.enter_context(mock.patch.object(
+                        webui, "run_cmd", return_value={"ok": True, "code": 0, "stdout": "", "stderr": ""}
+                    ))
+                elif case == "profile_cleanup_after_tun":
+                    stack.enter_context(mock.patch.object(
+                        webui, "_write_vpngate_profile_file", return_value=True
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        webui, "_remove_vpngate_profile_file", side_effect=[True, False, True]
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        webui,
+                        "get_vpn_interfaces",
+                        return_value=[{"name": "tun0", "state": "UP"}],
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        webui, "run_cmd", return_value={"ok": True, "code": 0, "stdout": "", "stderr": ""}
+                    ))
+                elif case == "egress_verification_failed":
+                    stack.enter_context(mock.patch.object(
+                        webui,
+                        "get_vpn_interfaces",
+                        return_value=[{"name": "tun0", "state": "UP"}],
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        webui,
+                        "get_public_ip",
+                        side_effect=RuntimeError(self.PRIVATE_MARKER),
+                    ))
+                    stack.enter_context(mock.patch.object(
+                        webui, "run_cmd", return_value={"ok": True, "code": 0, "stdout": "", "stderr": ""}
+                    ))
+                elif case == "cleanup_failed":
+                    stack.enter_context(mock.patch.object(webui, "get_vpn_interfaces", return_value=[]))
+
+                    def fail_rule_removal(command, timeout=15):
+                        if len(command) > 1 and command[1] == "-D":
+                            return {"ok": False, "code": 1, "stdout": "", "stderr": self.PRIVATE_MARKER}
+                        return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
+
+                    stack.enter_context(mock.patch.object(webui, "run_cmd", side_effect=fail_rule_removal))
+
+                webui._run_autoconnect_worker(max_attempts=1)
+                if case == "firewall_rule_failed":
+                    self.assertIsNone(webui.ACTIVE_OVPN_RULE)
+                if case == "cleanup_failed":
+                    self.assertEqual(
+                        webui.ACTIVE_OVPN_RULE,
+                        (self.CANDIDATE_IP, "udp", "1194"),
+                    )
+
+        rendered = "\n".join((output.getvalue(), errors.getvalue(), json.dumps(state)))
+        self.assertNotIn(self.CANDIDATE_IP, rendered)
+        self.assertNotIn(self.CANDIDATE_HOST, rendered)
+        self.assertNotIn(self.PRIVATE_MARKER, rendered)
+        self.assertNotIn(raw_profile, rendered)
+        self.assertNotIn(candidate["ovpn_b64"], rendered)
+        self.assertFalse(state["connected"])
+        self.assertFalse(state["running"])
+        self.assertEqual(state["attempt"], 1)
+        self.assertIn(state["error_kind"], self.ERROR_KINDS)
+        return state, output.getvalue(), popen, process
+
+    def test_catalogue_failures_are_classified_without_details(self):
+        for error_kind, fetch_result in (
+            ("catalogue_unavailable", RuntimeError(self.PRIVATE_MARKER)),
+            ("catalogue_empty", []),
+        ):
+            with self.subTest(error_kind=error_kind):
+                state = {
+                    "running": False,
+                    "attempt": 0,
+                    "max_attempts": 7,
+                    "connected": False,
+                    "active_tunnel": None,
+                    "log": [],
+                    "error_kind": "none",
+                }
+                output = io.StringIO()
+                fetch = mock.Mock(side_effect=fetch_result) if isinstance(fetch_result, BaseException) else mock.Mock(return_value=fetch_result)
+                with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+                     mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
+                     mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
+                     mock.patch.object(webui, "_fetch_ranked_free_tunnels", fetch), \
+                     redirect_stdout(output):
+                    webui._run_autoconnect_worker(max_attempts=1)
+
+                self.assertEqual(state["error_kind"], error_kind)
+                self.assertFalse(state["running"])
+                self.assertEqual(state["attempt"], 0)
+                serialized = json.dumps(state) + output.getvalue()
+                self.assertNotIn(self.PRIVATE_MARKER, serialized)
+                self.assertNotIn(self.CANDIDATE_IP, serialized)
+                self.assertNotIn(self.CANDIDATE_HOST, serialized)
+
+    def test_candidate_failure_stages_have_stable_generic_classification(self):
+        cases = {
+            "profile_rejected": "profile_rejected",
+            "profile_cleanup_failed": "profile_cleanup_failed",
+            "profile_write_failed": "profile_write_failed",
+            "firewall_rule_failed": "firewall_rule_failed",
+            "openvpn_start_failed": "openvpn_start_failed",
+            "openvpn_exited_early": "openvpn_exited_early",
+            "tun_state_check_failed": "tun_state_check_failed",
+            "tun_timeout": "tun_timeout",
+            "profile_cleanup_after_tun": "profile_cleanup_failed",
+            "egress_verification_failed": "egress_verification_failed",
+            "cleanup_failed": "cleanup_failed",
+        }
+        for case, expected_kind in cases.items():
+            with self.subTest(case=case):
+                state, _output, popen, _process = self.run_failure_case(case)
+                self.assertEqual(state["error_kind"], expected_kind)
+                if case == "firewall_rule_failed":
+                    popen.assert_not_called()
+                if case == "openvpn_start_failed":
+                    popen.assert_called_once()
+
+    def test_firewall_rule_add_failure_never_starts_openvpn(self):
+        state, _output, popen, _process = self.run_failure_case("firewall_rule_failed")
+        self.assertEqual(state["error_kind"], "firewall_rule_failed")
+        popen.assert_not_called()
+
+    def test_failed_firewall_rule_removal_retains_active_rule_and_is_classified(self):
+        rule = (self.CANDIDATE_IP, "udp", "1194")
+        state = {"error_kind": "none"}
+        failed = {"ok": False, "code": 1, "stdout": "", "stderr": self.PRIVATE_MARKER}
+        output = io.StringIO()
+        errors = io.StringIO()
+        with mock.patch.object(webui, "ACTIVE_OVPN_RULE", rule), \
+             mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             mock.patch.object(webui, "run_cmd", return_value=failed), \
+             redirect_stdout(output), redirect_stderr(errors):
+            removed = webui._remove_ovpn_rule()
+
+            self.assertFalse(removed)
+            self.assertEqual(webui.ACTIVE_OVPN_RULE, rule)
+            self.assertEqual(state["error_kind"], "cleanup_failed")
+            self.assertNotIn(self.PRIVATE_MARKER, json.dumps(state))
+            self.assertNotIn(self.PRIVATE_MARKER, output.getvalue())
+            self.assertNotIn(self.PRIVATE_MARKER, errors.getvalue())
+
+    def test_error_kind_ui_mapping_is_whitelisted_and_accessible(self):
+        source = (Path(webui.__file__).resolve().parent / "webui.py").read_text(encoding="utf-8")
+        start = source.index("const AUTOCONNECT_ERROR_MESSAGES = Object.freeze({")
+        end = source.index("});", start)
+        mapping_source = source[start:end]
+        mapped_kinds = set(re.findall(r"(?m)^\s*([a-z_]+):\s*['\"]", mapping_source))
+        expected = self.ERROR_KINDS
+        self.assertEqual(mapped_kinds, expected)
+        self.assertEqual(set(webui.AUTOCONNECT_ERROR_KINDS), expected)
+        for kind in expected:
+            self.assertIn(f"{kind}:", mapping_source)
+        self.assertRegex(
+            source,
+            r'<p id="autoconnect-error" role="status" aria-live="polite"(?: hidden)?>',
+        )
+        self.assertRegex(
+            source,
+            r"Object\.prototype\.hasOwnProperty\.call\(AUTOCONNECT_ERROR_MESSAGES,\s*kind\)",
+        )
+        self.assertIn(": AUTOCONNECT_ERROR_MESSAGES.internal_error;", source)
+        self.assertIn("status.textContent = message;", source)
+
+    def test_unknown_error_kind_is_replaced_by_generic_internal_error(self):
+        state = {"error_kind": "none"}
+        unknown = f"{self.CANDIDATE_IP} {self.CANDIDATE_HOST} {self.PRIVATE_MARKER}"
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state):
+            webui._set_autoconnect_error_kind(unknown)
+
+        self.assertEqual(state["error_kind"], "internal_error")
+        serialized = json.dumps(state)
+        self.assertNotIn(self.CANDIDATE_IP, serialized)
+        self.assertNotIn(self.CANDIDATE_HOST, serialized)
+        self.assertNotIn(self.PRIVATE_MARKER, serialized)
 
 
 class BoundedDNSResolutionTests(unittest.TestCase):
