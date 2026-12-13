@@ -83,9 +83,12 @@ Les références amont sont vérifiables et immuables par digest OCI :
 | Go 1.27.5 Bookworm | `docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f` |
 | Sentinel dVPN | `ghcr.io/sentinel-official/sentinel-dvpncli:v5.0.0@sha256:53c46ff4f99924307eb5618b5b56a74b7e6f69d3796ddea8ff66d5ae5ff99c6b` |
 
-Les digests des bases OCI sont des références d’index multi-architecture. Les paquets Debian viennent du snapshot officiel `20261212T000000Z` et restent vérifiés par la signature APT. Les dépendances Python des services sont versionnées et verrouillées par hashes dans leurs `requirements.lock`. SpiderFoot est fixé au commit `0f815a203afebf05c98b605dba5cf0475a0ee5fd`; ses outils de build `setuptools` et `wheel` sont eux aussi verrouillés et l’installation de son lock désactive le build isolation PEP 517. NetRecon conserve `go.mod`/`go.sum`, exécute `go mod verify` et installe en mode lecture seule. Sentinel utilise `containers/sentinel/apk.lock` avec version et SHA-256 par paquet et architecture; `apk` vérifie également les signatures des paquets.
+Les digests des bases OCI sont des références d’index multi-architecture. Les paquets Debian viennent du snapshot officiel `20261212T000000Z` et restent vérifiés par la signature APT. Les dépendances Python des services sont versionnées et verrouillées par hashes dans leurs `requirements.lock`.
+SpiderFoot est fixé au commit `0f815a203afebf05c98b605dba5cf0475a0ee5fd`; ses outils de build `setuptools` et `wheel` sont eux aussi verrouillés et l’installation de son lock désactive le build isolation PEP 517. NetRecon conserve `go.mod`/`go.sum`, exécute `go mod verify` et installe en mode lecture seule. Sentinel utilise `containers/sentinel/apk.lock` avec version et SHA-256 par paquet et architecture; `apk` vérifie également les signatures des paquets.
 
-Pour vérifier les tests synthétiques sans démarrer la stack : `python3 tests/run_ci.py`. Les builds locaux générés par `osint-stack.sh` utilisent le format Docker et `--timestamp 0`. La vérification de reproductibilité compare deux builds `--no-cache` de chaque image et leurs digests/couches; cette matrice de builds ciblés est en cours de validation, donc un build réussi seul ne prouve pas l’identité bit à bit.
+Pour vérifier les tests synthétiques sans démarrer la stack : `python3 tests/run_ci.py`. Les neuf images locales ont été construites deux fois avec les mêmes entrées verrouillées et leurs manifests/couches concordent.
+Les huit services autres que Sentinel ont été testés sur amd64; Sentinel a aussi été vérifié en arm64. La commande et les digests de ces builds sont consignés dans [`docs/03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md`](docs/03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md).
+Ces digests sont ceux des manifests Docker produits par le build QA, pas des artefacts de release.
 
 ---
 

@@ -29,7 +29,7 @@ osint/
 │
 ├── containers/                                # Sources des 9 images construites localement
 │   ├── hub/                                   # [SERVICE #5] OSINT Command Center (:8090) — Python 3.11 stdlib pur
-│   │   ├── Containerfile                      # Image python:3.11-alpine (zéro dépendance pip, mem_limit: 128m)
+│   │   ├── Containerfile                      # python:3.11.18-alpine3.25 épinglé par digest OCI (stdlib, mem_limit: 128m)
 │   │   ├── app.py                             # Serveur HTTP ThreadingHTTPServer, dispatcher async (/api/actions/dispatch), orchestrateur OSINT & API REST
 │   │   ├── http_router.py                     # Routage HTTP/REST modulaire, flux SSE (/api/stream) & livraison /static/
 │   │   ├── investigation_service.py           # Construction des requêtes OSINT multi-termes & extraction d'entités d'investigation
@@ -74,14 +74,17 @@ osint/
 │   │       └── js/                            # 00-templates.js, 01-core.js, 02-health-sentinel.js, 03-dossiers-tools.js, 03b-quick-tools.js, 03c-operations-tools.js, 04-vault-tree.js, 05-vault-page.js, 06-graph-timeline.js, 07-search-bar.js, 07a-investigation-outcome.js, 07b-search-runner.js, 07c-async-actions.js, 08-personal-tree.js, 09-native-tree.js, 10-native-feed.js, 11-events-init.js
 │   │
 │   ├── sentinel/                              # [SERVICE #1] Passerelle réseau dVPN + Auto-VPN (:3845)
-│   │   ├── Containerfile                      # Base sentinel-dvpncli + OpenVPN 2.7 + iptables + Python stdlib
+│   │   ├── Containerfile                      # sentinel-dvpncli v5.0.0 épinglé par digest; installe les APK verrouillés sans index
+│   │   ├── apk.lock                            # 22 APK x86_64 et 22 aarch64 : versions + SHA-256, signatures vérifiées par apk
 │   │   └── webui.py                           # Web UI & API contrôle VPN, Auto-VPN 7 essais, Kill Switch, gestion SIGTERM
 │   │
-│   ├── spiderfoot/                            # [SERVICE #2] Moteur OSINT SpiderFoot 4.0 (:5001)
-│   │   └── Containerfile                      # Image python:3.11-slim-bookworm + SpiderFoot 4.0
+│   ├── spiderfoot/                            # [SERVICE #2] Moteur OSINT SpiderFoot (:5001)
+│   │   ├── Containerfile                      # Python 3.11.18 Bookworm épinglé; checkout Git au commit fixe, paquets Debian snapshot signés
+│   │   └── requirements.lock                  # Dépendances Python versionnées/hachées, inclut les outils de build verrouillés
 │   │
 │   ├── socmint/                               # [SERVICE #6] Micro-service SOCMINT (:8091 interne)
-│   │   ├── Containerfile                      # Maigret (pseudos) + Holehe (e-mails), mem_limit: 192m
+│   │   ├── Containerfile                      # Python 3.11.18 Bookworm épinglé, Maigret + Holehe verrouillés par hashes
+│   │   ├── requirements.lock                  # Versions Python exactes et SHA-256 des distributions PyPI
 │   │   └── worker.py                          # API interne /health, /lookup/username, /lookup/email
 │   │       # LOT 4 : + /enum/username, /enum/email (signatures_lite.json, semaphore 10, use_tor optionnel)
 │   ├── signatures.py                      # LOT 4 : moteur de signatures déclaratives (asyncio, stdlib pur)
@@ -89,19 +92,21 @@ osint/
 │   └── signatures_lite.json               # LOT 4 : base déclarative <= 300 plateformes (url_template, exist/missing regex)
 │   │
 │   ├── renderer/                              # [SERVICE #7] Micro-service Rendu SPA (:8092 interne)
-│   │   ├── Containerfile                      # Chromium headless à la demande, mem_limit: 384m, shm_size: 256m
+│   │   ├── Containerfile                      # Python 3.11.18 Bookworm épinglé; Chromium depuis snapshot Debian signé
 │   │   └── renderer.py                        # API interne /health, /render (DOM + screenshot PNG base64)
 │   │       # LOT 6 : + /snapshot (SingleFile gzip + SHA-256 dans hub-data/snapshots/)
 │   └── singlefile.py                      # LOT 6 : HTML autonome (data: URI bornés) + flags proxy Tor .onion (stdlib pur)
 │   │
 │   ├── forensics/                             # [SERVICE #8] Micro-service Document Forensics (:8093 interne)
-│   │   ├── Containerfile                      # Alpine 3.20 + ExifTool + Poppler + Tesseract OCR (fra/eng), mem_limit: 128m
+│   │   ├── Containerfile                      # Debian Bookworm épinglé; ExifTool, Poppler et Tesseract depuis snapshot signé
 │   │   └── forensics.py                       # API interne /health, /inspect (EXIF/GPS + texte PDF/OCR + entités)
 │       # LOT 6 : + /inspect-local (snapshot .html.gz : SHA-256 vs nom de fichier, métadonnées, horodatage)
 │   │
-│   └── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
+│   ├── tor/                                   # [SERVICE #9] Micro-service Tor-over-VPN (:9050 SOCKS5 interne)
+│   │   └── Containerfile                      # Debian Bookworm épinglé; Tor et netcat depuis snapshot signé
 │   ├── darkweb/                              # [SERVICE #10] Micro-service Dark Web zero-key (:8094 interne, 128m)
-│   │   ├── Containerfile                      # python:3.12-alpine + aiohttp/aiohttp-socks/bs4/lxml
+│   │   ├── Containerfile                      # Python 3.12.13 Bookworm épinglé; installation binaire par lock hashé
+│   │   ├── requirements.lock                  # Versions Python exactes et SHA-256 des distributions PyPI
 │   │   ├── worker.py                          # /health, /search, /crawl (aiohttp)
 │   │   ├── engines.py                         # adaptateurs Ahmia/Torch/Haystak/Tor66 (SOCKS5h)
 │   │   ├── crawler.py                         # mini-crawler .onion v3 (15 s, 1 Mo, dédup URL+SHA-256)
@@ -109,17 +114,20 @@ osint/
 │   │   ├── engine_runner.py                   # gather(return_exceptions=True) + sémaphores
 │   │   └── schemas.py                         # contrat ConnectorResult
 │   └── netrecon/                             # [SERVICE #11] Micro-service NetRecon (:8095 interne, 96m)
-│       ├── Containerfile                      # multi-stage golang:1.27-alpine (subfinder/httpx épinglés via ARG, CGO_ENABLED=0) -> alpine:3.20
+│       ├── Containerfile                      # Go 1.27.5 et Python 3.11.18 Bookworm épinglés; build Go en lecture seule
+│       ├── go.mod                              # Versions explicites des modules Go
+│       ├── go.sum                              # Sommes Go vérifiées par `go mod verify`
 │       ├── worker.py                          # /health, /recon/domain (asyncio.create_subprocess_exec)
 │       ├── jsonl.py                           # parsing JSONL httpx -> ConnectorResult (stdlib pur)
 │       └── provider-config.yaml               # sources subfinder 100 % passives sans clé
-│       └── Containerfile                      # Alpine 3.20 + tor (SocksPort 127.0.0.1:9050, read_only: true, mem_limit: 96m)
 │
 ├── .github/workflows/synthetic-tests.yml      # CI sur l'allowlist de tests synthétiques
 ├── tests/                                     # Tests unittest; commande CI sûre: `python3 tests/run_ci.py`
 │   ├── run_ci.py                              # Allowlist revue + garde réseau loopback et SQLite temporaire
 │   ├── ci_network_guard.py                    # Refuse DNS/connexions externes et SQLite hors tempdir
 │   ├── test_ci_network_guard.py               # Régressions du runner CI
+│   ├── test_build_context_fingerprint.py      # Fingerprint stable sur sources, permissions, répertoires et liens symboliques
+│   ├── test_build_input_pins.py               # Empêche le retour aux tags flottants et dépendances de build non verrouillées
 │   └── test_*.py                              # Modules unitaires et d’intégration; liste exacte via `rg --files tests -g 'test*.py'`
 ├── docs/                                      # Index et 5 documents de référence
 │   ├── README.md                              # Index des documents 01 à 05
@@ -148,8 +156,8 @@ osint/
 | :-: | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
 | 1 | `sentinel-dvpn` | `sentinel-dvpn` | `localhost/osint-sentinel-dvpn:local` | Passerelle Pod | `127.0.0.1:3845` (+ publie `8090, 5001, 8080, 8000`) | — | `./sentinel-data` |
 | 2 | `spiderfoot` | `spiderfoot-osint` | `localhost/osint-spiderfoot:local` | `service:sentinel-dvpn` | `5001` (via #1) | — | `./spiderfoot-data` |
-| 3 | `searxng` | `searxng-osint` | `docker.io/searxng/searxng:latest` | `service:sentinel-dvpn` | `8080` (via #1) | — | `./searxng-data` |
-| 4 | `archivebox` | `archivebox-osint` | `docker.io/archivebox/archivebox:latest` | `service:sentinel-dvpn` | `8000` (via #1) | — | `./archivebox-data` |
+| 3 | `searxng` | `searxng-osint` | `docker.io/searxng/searxng:2026.12.12-24d2ed53d@sha256:2c7656ab9a5f6d50783c9345174d126c070de859ac784045b603b90db7effcd0` | `service:sentinel-dvpn` | `8080` (via #1) | — | `./searxng-data` |
+| 4 | `archivebox` | `archivebox-osint` | `docker.io/archivebox/archivebox:0.9.77@sha256:f63170551ec48d7aa087c71e2d093156dbf4b4ed8680e2f97f22483e3bc71e55` | `service:sentinel-dvpn` | `8000` (via #1) | — | `./archivebox-data` |
 | 5 | `osint-hub` | `osint-hub` | `localhost/osint-hub:local` | `service:sentinel-dvpn` | `8090` (via #1) | `128m` | `./hub-data` |
 | 6 | `socmint-worker` | `osint-socmint` | `localhost/osint-socmint:local` | `service:sentinel-dvpn` | `8091` (interne uniquement) | `192m` | `tmpfs:/tmp` |
 | 7 | `headless-renderer` | `osint-renderer` | `localhost/osint-renderer:local` | `service:sentinel-dvpn` | `8092` (interne uniquement) | `384m` (`shm: 256m`) | `tmpfs:/tmp` |
@@ -157,7 +165,7 @@ osint/
 | 9 | `osint-tor` | `osint-tor` | `localhost/osint-tor:local` | `service:sentinel-dvpn` | `9050` (SOCKS5 interne uniquement) | `96m` (`read_only`) | `tmpfs:/var/lib/tor` |
 | 10 | `darkweb` | `osint-darkweb` | `localhost/osint-darkweb:local` | `service:sentinel-dvpn` | `8094` (interne uniquement) | `128m` | `tmpfs:/tmp` |
 | 11 | `netrecon` | `osint-netrecon` | `localhost/osint-netrecon:local` | `service:sentinel-dvpn` | `8095` (interne uniquement) | `96m` | `tmpfs:/tmp` |
-| 12 | `portainer` | `osint-portainer` | `docker.io/portainer/portainer-ce:latest` | Bridge local | `127.0.0.1:9000` | — | `./portainer-data` |
+| 12 | `portainer` | `osint-portainer` | `docker.io/portainer/portainer-ce:2.45.5@sha256:5511b5ce4f5d40edc4cacb639e1e901cb13483caebbe921fd8b2818bfe556d6a` | Bridge local | `127.0.0.1:9000` | — | `./portainer-data` |
 
 > **Profils Compose (LOT 6)** : `spiderfoot`, `archivebox` et `portainer` portent `profiles: ["full"]` — le démarrage standard (`./osint-stack.sh`) ne lance que le cœur léger (hub, sentinel, searxng, darkweb, socmint, renderer, forensics, tor, netrecon) ; `./osint-stack.sh up full` (ou `STACK_PROFILE=full`) ajoute les services lourds.
 
