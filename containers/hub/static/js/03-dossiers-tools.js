@@ -170,8 +170,16 @@ async function deleteDossier(id) {
   } else {
     toast('Dossier supprimé.');
   }
+  focusDossierDeleteResult();
   loadDossiers();
   return res;
+}
+
+function focusDossierDeleteResult() {
+  const heading = document.getElementById('dossiers-title');
+  const headingIsVisible = heading && (!heading.getClientRects || heading.getClientRects().length > 0);
+  const target = headingIsVisible ? heading : document.getElementById('toast');
+  if (target && typeof target.focus === 'function') target.focus({preventScroll: true});
 }
 
 function partialDossierDeleteNotice(res) {

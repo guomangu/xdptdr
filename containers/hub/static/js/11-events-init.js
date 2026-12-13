@@ -5,6 +5,7 @@ function showAccessibleDialog(containerOrId, initialFocusSelector) {
   if (!container) return null;
   const alreadyOpen = container.classList.contains('open');
   if (!alreadyOpen) _dialogReturnFocus.set(container, document.activeElement);
+  container.removeAttribute('inert');
   container.classList.add('open');
   container.setAttribute('aria-hidden', 'false');
   const dialog = container.matches('[role="dialog"]') ? container : container.querySelector('[role="dialog"]');
@@ -18,6 +19,7 @@ function hideAccessibleDialog(containerOrId) {
   if (!container || !container.classList.contains('open')) return;
   container.classList.remove('open');
   container.setAttribute('aria-hidden', 'true');
+  container.setAttribute('inert', '');
   const returnFocus = _dialogReturnFocus.get(container);
   _dialogReturnFocus.delete(container);
   if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') returnFocus.focus();

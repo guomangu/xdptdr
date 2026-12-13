@@ -177,7 +177,7 @@
     <div class="card">
       <div class="row" style="justify-content:space-between; margin-bottom:12px; gap:10px;">
         <div>
-          <h2 style="margin:0;">Dossiers d'investigation sauvegardés</h2>
+          <h2 id="dossiers-title" tabindex="-1" style="margin:0;">Dossiers d'investigation sauvegardés</h2>
           <div class="muted" style="font-size:0.78rem; margin-top:2px;">Portables dans <code>./hub-data/</code> · Cliquez sur un dossier pour l'ouvrir dans Investigation.</div>
         </div>
         <div class="row" style="gap:6px;">

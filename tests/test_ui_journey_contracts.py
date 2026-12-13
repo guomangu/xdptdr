@@ -125,6 +125,15 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("retained_shared_snapshots", delete_script)
         self.assertIn("Dossier supprimé.", delete_script)
 
+    def test_closed_drawer_is_inert_and_delete_focuses_visible_heading(self):
+        drawer = self.elements["drawer"][1]
+        self.assertIn("inert", drawer)
+        self.assertIn("removeAttribute('inert')", self.js)
+        self.assertIn("setAttribute('inert', '')", self.js)
+        self.assertIn('id="dossiers-title" tabindex="-1"', self.js)
+        self.assertIn("focusDossierDeleteResult()", self.js)
+        self.assertIn("document.getElementById('toast')", self.js)
+
     def test_save_resume_and_stop_controls_have_existing_actions(self):
         self.assertIn("btn-save-dossier", self.elements)
         self.assertIn("btn-stop-live-scan", self.elements)
