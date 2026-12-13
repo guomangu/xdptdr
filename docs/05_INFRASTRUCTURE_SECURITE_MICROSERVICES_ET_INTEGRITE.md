@@ -20,6 +20,12 @@ Référence technique dédiée aux couches **infrastructure, confinement réseau
   - Options critiques conservées : `--data-ciphers AES-256-GCM:AES-128-GCM:AES-128-CBC:AES-256-CBC:CHACHA20-POLY1305 --data-ciphers-fallback AES-128-CBC --tls-cipher DEFAULT:@SECLEVEL=0`, et nettoyage automatique des directives obsolètes `comp-lzo`/`compress`.
   - Flags réels `dvpncli` : `--keyring.backend file`, `--page.limit`, `--status active`, `--rpc.addrs`, `--output-format json`.
 
+### Consultation des tarifs Sentinel
+- `GET /api/nodes?free=1` parcourt au plus **100 nœuds actifs**, par pages de 10 avec `--page.offset`; un tarif de 100 entrées sur une seule page n'est pas utilisé. Le statut de réponse distingue un gratuit vérifié (`free_found`), l'absence de prix nul vérifiable (`no_verified_free_nodes`) et une erreur de page (`page_error`).
+- Un nœud n'est affiché comme gratuit que si au moins un tarif est fourni et que **tous** les tarifs lisibles de `gigabyte_prices` et `hourly_prices` valent explicitement zéro. Une tarification absente, mal formée ou illisible reste inconnue; elle n'est jamais assimilée à zéro. Les nœuds payants ou inconnus ne remplacent jamais une liste gratuite vide. En cas d'erreur de page, le résultat est fermé sans liste de nœuds.
+- `GET /api/nodes?free=0` est le parcours distinct de consultation des nœuds sans filtre gratuit et affiche les tarifs au Go et à l'heure lorsqu'ils sont fournis, ou indique un tarif inconnu.
+- Cette lecture ne connecte aucun nœud et ne prouve ni qu'un tunnel est établi ni que l'egress fonctionne. Toute connexion est une action séparée; vérifier l'interface et la route tunnel ainsi que le kill switch avant d'utiliser un chemin réseau.
+
 ---
 
 ## 2. Contrats des six services internes (`127.0.0.1:8091–8095` & `127.0.0.1:9050`)
