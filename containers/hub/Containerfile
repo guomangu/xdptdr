@@ -1,6 +1,6 @@
 # Interface centrale OSINT Hub (port 8090) — Pont entre Sentinel, SpiderFoot, SearXNG & Portainer
 # Image ultra-légère sans dépendance pip (Python 3 stdlib uniquement)
-FROM docker.io/library/python:3.11-alpine
+FROM docker.io/library/python:3.11.18-alpine3.25@sha256:da9a76d02c65b0c36a747267b4fb1947b7809e36fb777451979671f624980db2
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
