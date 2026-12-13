@@ -66,7 +66,11 @@ CREATE TABLE IF NOT EXISTS archives (
     size_bytes INTEGER,
     archivebox_sent INTEGER DEFAULT 0,
     hmac_seal TEXT DEFAULT '',
-    screenshot_path TEXT DEFAULT ''
+    screenshot_path TEXT DEFAULT '',
+    seal_version INTEGER NOT NULL DEFAULT 1,
+    text_sha256 TEXT DEFAULT '',
+    screenshot_sha256 TEXT DEFAULT '',
+    source_snapshot_path TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_archives_url ON archives(url);
 CREATE INDEX IF NOT EXISTS idx_archives_target ON archives(target);
@@ -108,19 +112,21 @@ CREATE TABLE IF NOT EXISTS autopivot_history (
 CREATE INDEX IF NOT EXISTS idx_autopivot_inv ON autopivot_history(inv_id);
 
 CREATE TABLE IF NOT EXISTS external_call_cache (
-    call_key TEXT PRIMARY KEY,
+    call_key TEXT NOT NULL,
+    inv_id TEXT NOT NULL DEFAULT '',
     engine TEXT NOT NULL,
     query_norm TEXT NOT NULL,
     response_json TEXT NOT NULL,
     result_count INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
     hit_count INTEGER DEFAULT 0,
-    last_hit_at TEXT NOT NULL
+    last_hit_at TEXT NOT NULL,
+    PRIMARY KEY (inv_id, call_key)
 );
 CREATE INDEX IF NOT EXISTS idx_call_cache_engine ON external_call_cache(engine, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS term_index (
-    term_norm TEXT PRIMARY KEY,
+    term_norm TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT '',
     label TEXT NOT NULL DEFAULT '',
     expansions TEXT NOT NULL DEFAULT '[]',
@@ -128,7 +134,8 @@ CREATE TABLE IF NOT EXISTS term_index (
     sources TEXT NOT NULL DEFAULT '',
     inv_id TEXT NOT NULL DEFAULT '',
     first_seen TEXT NOT NULL,
-    last_seen TEXT NOT NULL
+    last_seen TEXT NOT NULL,
+    PRIMARY KEY (inv_id, term_norm)
 );
 CREATE INDEX IF NOT EXISTS idx_term_index_kind ON term_index(kind, evidence DESC, last_seen DESC);
 
@@ -248,9 +255,16 @@ MIGRATION_COLUMNS = (
     ("relations", "triage_status", "TEXT DEFAULT 'pending'"),
     ("archives", "hmac_seal", "TEXT DEFAULT ''"),
     ("archives", "screenshot_path", "TEXT DEFAULT ''"),
+    ("archives", "seal_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("archives", "text_sha256", "TEXT DEFAULT ''"),
+    ("archives", "screenshot_sha256", "TEXT DEFAULT ''"),
+    ("archives", "source_snapshot_path", "TEXT DEFAULT ''"),
 )
 
 SECONDARY_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_call_cache_engine ON external_call_cache(engine, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_call_cache_scope_engine ON external_call_cache(inv_id, engine, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_term_index_kind ON term_index(kind, evidence DESC, last_seen DESC)",
     "CREATE INDEX IF NOT EXISTS idx_findings_inv_family ON findings(inv_id, family, confidence DESC)",
     "CREATE INDEX IF NOT EXISTS idx_findings_inv_cluster ON findings(inv_id, cluster_id)",
     "CREATE INDEX IF NOT EXISTS idx_findings_inv_art ON findings(inv_id, art_domain, confidence DESC)",
@@ -270,10 +284,101 @@ def ensure_column(conn, table_name: str, column_name: str, column_def: str) -> N
             pass
 
 
+def migrate_term_index_scope(conn) -> None:
+    """Change the legacy global term key into an explicit per-investigation key."""
+    info = conn.execute("PRAGMA table_info(term_index)").fetchall()
+    if not info:
+        return
+    primary_key = [row["name"] for row in sorted(info, key=lambda row: int(row["pk"] or 0)) if int(row["pk"] or 0)]
+    if primary_key == ["inv_id", "term_norm"]:
+        return
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("DROP INDEX IF EXISTS idx_term_index_kind")
+        conn.execute("ALTER TABLE term_index RENAME TO term_index_legacy_scope")
+        conn.execute(
+            """
+            CREATE TABLE term_index (
+                term_norm TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT '',
+                label TEXT NOT NULL DEFAULT '',
+                expansions TEXT NOT NULL DEFAULT '[]',
+                evidence INTEGER NOT NULL DEFAULT 1,
+                sources TEXT NOT NULL DEFAULT '',
+                inv_id TEXT NOT NULL DEFAULT '',
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                PRIMARY KEY (inv_id, term_norm)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO term_index
+            (term_norm, kind, label, expansions, evidence, sources, inv_id, first_seen, last_seen)
+            SELECT term_norm, kind, label, expansions, evidence, sources, COALESCE(inv_id, ''), first_seen, last_seen
+            FROM term_index_legacy_scope
+            """
+        )
+        conn.execute("DROP TABLE term_index_legacy_scope")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def migrate_external_call_cache_scope(conn) -> None:
+    """Drop legacy unscoped query/result cache rows and establish an inv_id key.
+
+    The old schema retained query text and response bodies without an investigation
+    identifier. Those rows cannot be safely assigned to a case, so migration
+    intentionally discards them instead of making them globally reusable.
+    """
+    info = conn.execute("PRAGMA table_info(external_call_cache)").fetchall()
+    if not info:
+        return
+    columns = {row["name"] for row in info}
+    primary_key = [row["name"] for row in sorted(info, key=lambda row: int(row["pk"] or 0)) if int(row["pk"] or 0)]
+    if "inv_id" in columns and primary_key == ["inv_id", "call_key"]:
+        return
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("DROP INDEX IF EXISTS idx_call_cache_engine")
+        conn.execute("DROP INDEX IF EXISTS idx_call_cache_scope_engine")
+        conn.execute("ALTER TABLE external_call_cache RENAME TO external_call_cache_legacy_unscoped")
+        conn.execute(
+            """
+            CREATE TABLE external_call_cache (
+                call_key TEXT NOT NULL,
+                inv_id TEXT NOT NULL DEFAULT '',
+                engine TEXT NOT NULL,
+                query_norm TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                result_count INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                hit_count INTEGER DEFAULT 0,
+                last_hit_at TEXT NOT NULL,
+                PRIMARY KEY (inv_id, call_key)
+            )
+            """
+        )
+        # No copying: the legacy rows contain queries/results but no trustworthy
+        # owner. They must not be shared or assigned to an investigation.
+        conn.execute("DROP TABLE external_call_cache_legacy_unscoped")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def apply_schema_and_migrations(conn) -> None:
     conn.executescript(SCHEMA_SQL)
     for table_name, col_name, col_def in MIGRATION_COLUMNS:
         ensure_column(conn, table_name, col_name, col_def)
+    migrate_term_index_scope(conn)
+    migrate_external_call_cache_scope(conn)
     for idx_sql in SECONDARY_INDEXES:
         conn.execute(idx_sql)
     conn.commit()

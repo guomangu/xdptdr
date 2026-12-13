@@ -352,7 +352,10 @@ def _attach_display_chips(findings):
     """Spec 06 (cahier UX §6.1) — ajoute `display_chips` à chaque finding retourné (léger, déterministe)."""
     for f in findings or []:
         if isinstance(f, dict) and "display_chips" not in f:
-            f["display_chips"] = taxonomy.build_display_chips(f, term_lookup=A.term_lookup)
+            scope = str(f.get("inv_id") or "")
+            f["display_chips"] = taxonomy.build_display_chips(
+                f, term_lookup=lambda term, _scope=scope: A.term_lookup(term, inv_id=_scope)
+            )
         if isinstance(f, dict):
             f["tags_count"] = len(f.get("display_chips") or [])
     return findings
@@ -576,7 +579,9 @@ def get_vault_tree(inv_id="", query="", tags=None, family="", min_split=6, max_d
         for nd in node_list or []:
             for lf in nd.get("leaves") or []:
                 if isinstance(lf, dict):
-                    lf["display_chips"] = taxonomy.build_display_chips(lf, term_lookup=A.term_lookup)
+                    lf["display_chips"] = taxonomy.build_display_chips(
+                        lf, term_lookup=lambda term, _scope=inv_id: A.term_lookup(term, inv_id=_scope)
+                    )
             _enrich_leaves(nd.get("children"))
 
     _enrich_leaves(built.get("tree"))

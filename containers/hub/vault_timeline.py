@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Plan d'amélioration §2.2.2 — sous-module du Coffre (extrait de vault.py, façade de ré-exportation). 100 % stdlib."""
 import base64
+import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -109,61 +111,100 @@ def archive_url(
     arch_id = uuid.uuid4().hex[:12]
     target_val = target or urllib.parse.urlparse(url).hostname or "general"
     target_slug = A.slugify(target_val)
-    folder = A.ARCHIVES_DIR / target_slug
-    folder.mkdir(parents=True, exist_ok=True)
-
-    hmac_seal = A.compute_hmac_seal(sha256_hex, captured_at, vpn_ip, target_val)
-    integrity_block = A.format_integrity_block(sha256_hex, captured_at, vpn_ip, hmac_seal)
+    archive_root = vault_storage.resolve_storage_root(A.DATA_DIR, A.ARCHIVES_DIR)
+    folder = vault_storage.resolve_under_root(archive_root, target_slug)
+    vault_storage.ensure_private_dir(folder)
 
     html_rel = f"{target_slug}/{arch_id}.html"
     txt_rel = f"{target_slug}/{arch_id}.txt"
     png_rel = ""
-    html_file = A.ARCHIVES_DIR / html_rel
-    txt_file = A.ARCHIVES_DIR / txt_rel
-
-    html_file.write_bytes(raw_bytes)
+    html_file = vault_storage.resolve_under_root(archive_root, html_rel)
+    txt_file = vault_storage.resolve_under_root(archive_root, txt_rel)
+    screenshot_sha256 = ""
     if screenshot_bytes:
         png_rel = f"{target_slug}/{arch_id}.png"
-        (A.ARCHIVES_DIR / png_rel).write_bytes(screenshot_bytes)
-
-    txt_file.write_text(
+        screenshot_sha256 = hashlib.sha256(screenshot_bytes).hexdigest()
+    text_body = (
         f"# {final_title}\nURL: {url}\nDate UTC: {captured_at}\n"
-        f"IP VPN: {vpn_ip}\nSHA-256: {sha256_hex}\n\n{integrity_block}\n\n{'=' * 72}\n\n{clean_text}\n",
-        encoding="utf-8",
+        f"IP VPN: {vpn_ip}\nInvestigation: {inv_id}\nArchive: {arch_id}\nSHA-256: {sha256_hex}\n\n"
+        f"{'=' * 72}\n\n{clean_text}\n"
     )
+    text_sha256 = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
+    hmac_seal = vault_crypto.compute_archive_hmac_seal(
+        sha256_content=sha256_hex, text_sha256=text_sha256, screenshot_sha256=screenshot_sha256,
+        utc_timestamp=captured_at, vpn_ip=vpn_ip, target=target_val, url=url,
+        title=final_title, inv_id=inv_id, archive_id=arch_id,
+        html_path=html_rel, text_path=txt_rel, screenshot_path=png_rel,
+        key=A.get_or_create_secret_key(),
+    )
+    integrity_block = vault_crypto.format_integrity_block(sha256_hex, captured_at, vpn_ip, hmac_seal, seal_version=2)
+    txt_content = text_body + "\n" + integrity_block + "\n"
+
+    written_paths = []
+    try:
+        vault_storage.atomic_write_private(html_file, raw_bytes, root=archive_root)
+        written_paths.append(html_rel)
+        if screenshot_bytes:
+            screenshot_file = vault_storage.resolve_under_root(archive_root, png_rel)
+            vault_storage.atomic_write_private(screenshot_file, screenshot_bytes, root=archive_root)
+            written_paths.append(png_rel)
+        vault_storage.atomic_write_private(txt_file, txt_content, root=archive_root)
+        written_paths.append(txt_rel)
+    except Exception:
+        for relative in written_paths:
+            try:
+                safe_path = vault_storage.resolve_under_root(archive_root, relative)
+                vault_storage._delete_owned_entries(
+                    [safe_path], A.ARCHIVES_DIR, A.DATA_DIR, archive_root
+                )
+            except (OSError, ValueError):
+                pass
+        raise
 
     ab_sent = 1 if (send_archivebox and _send_to_archivebox(url, tags=target_slug)) else 0
     excerpt = clean_text[:320].replace("\n", " ")
 
-    with A._DB_LOCK:
-        conn = A._connect()
-        try:
-            conn.execute(
-                """
-                INSERT INTO archives
-                (id, inv_id, target, url, title, sha256, vpn_ip, captured_at, html_path, text_path, text_excerpt, size_bytes, archivebox_sent, hmac_seal, screenshot_path)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    arch_id, inv_id, target_val, url, final_title, sha256_hex, vpn_ip,
-                    captured_at, html_rel, txt_rel, excerpt, len(raw_bytes), ab_sent, hmac_seal, png_rel,
-                ),
-            )
-            conn.execute("UPDATE findings SET archive_id = ? WHERE url = ?", (arch_id, url))
-            # Ajouter qual:archived_offline aux findings liés à cette URL
-            linked_rows = conn.execute("SELECT id, tags FROM findings WHERE url = ?", (url,)).fetchall()
-            for lr in linked_rows:
-                tlist = taxonomy.parse_tags_field(lr["tags"])
-                if "qual:archived_offline" not in tlist:
-                    tlist.append("qual:archived_offline")
-                    conn.execute("UPDATE findings SET tags = ? WHERE id = ?", (taxonomy.serialize_tags(tlist), lr["id"]))
-            conn.execute(
-                "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
-                ("archive", arch_id, target_val, "archive", final_title, f"{url} {clean_text[:50000]}"),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    try:
+        with A._DB_LOCK:
+            conn = A._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO archives
+                    (id, inv_id, target, url, title, sha256, vpn_ip, captured_at, html_path, text_path, text_excerpt, size_bytes, archivebox_sent, hmac_seal, screenshot_path, seal_version, text_sha256, screenshot_sha256)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, ?, ?)
+                    """,
+                    (
+                        arch_id, inv_id, target_val, url, final_title, sha256_hex, vpn_ip,
+                        captured_at, html_rel, txt_rel, excerpt, len(raw_bytes), ab_sent, hmac_seal, png_rel,
+                        text_sha256, screenshot_sha256,
+                    ),
+                )
+                conn.execute("UPDATE findings SET archive_id = ? WHERE url = ? AND inv_id = ?", (arch_id, url, inv_id))
+                # Ajouter qual:archived_offline aux findings liés à cette URL
+                linked_rows = conn.execute("SELECT id, tags FROM findings WHERE url = ? AND inv_id = ?", (url, inv_id)).fetchall()
+                for lr in linked_rows:
+                    tlist = taxonomy.parse_tags_field(lr["tags"])
+                    if "qual:archived_offline" not in tlist:
+                        tlist.append("qual:archived_offline")
+                        conn.execute("UPDATE findings SET tags = ? WHERE id = ?", (taxonomy.serialize_tags(tlist), lr["id"]))
+                conn.execute(
+                    "INSERT INTO vault_fts (ref_type, ref_id, target, category, title, content) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("archive", arch_id, target_val, "archive", final_title, f"{url} {clean_text[:50000]}"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        for relative in written_paths:
+            try:
+                safe_path = vault_storage.resolve_under_root(archive_root, relative)
+                vault_storage._delete_owned_entries(
+                    [safe_path], A.ARCHIVES_DIR, A.DATA_DIR, archive_root
+                )
+            except (OSError, ValueError):
+                pass
+        raise
     tree_engine.invalidate_tree_cache()
 
     if run_webcheck_audit:
@@ -280,7 +321,7 @@ def _run_webcheck_async(url, inv_id, target):
 
 
 def verify_archive(arch_id):
-    """Revérifie l'authenticité et la non-altération d'une archive sur disque (SHA-256 + HMAC-SHA256)."""
+    """Vérifie le contenu et, pour les sceaux v2, les métadonnées et chaque fichier."""
     A.init_db()
     with A._DB_LOCK:
         conn = A._connect()
@@ -292,39 +333,108 @@ def verify_archive(arch_id):
         finally:
             conn.close()
 
-    html_file = A.ARCHIVES_DIR / info["html_path"]
-    txt_file = A.ARCHIVES_DIR / info["text_path"]
-    if not html_file.exists():
+    seal_version = int(info.get("seal_version") or 1)
+    try:
+        archive_root = vault_storage.resolve_storage_root(A.DATA_DIR, A.ARCHIVES_DIR)
+        html_file = vault_storage.resolve_under_root(archive_root, info.get("html_path") or "")
+        text_file = vault_storage.resolve_under_root(archive_root, info.get("text_path") or "")
+        screenshot_path = str(info.get("screenshot_path") or "")
+        screenshot_file = vault_storage.resolve_under_root(archive_root, screenshot_path) if screenshot_path else None
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "valid": False, "error": f"Chemin d’archive refusé: {exc}"}
+    if not html_file.is_file():
         return {"ok": False, "valid": False, "error": "Fichier HTML manquant sur disque."}
 
-    actual_sha256 = hashlib.sha256(html_file.read_bytes()).hexdigest()
-    sha256_match = hmac.compare_digest(actual_sha256, info.get("sha256", ""))
-
-    stored_seal = info.get("hmac_seal") or ""
-    expected_seal = A.compute_hmac_seal(
-        actual_sha256,
-        info.get("captured_at", ""),
-        info.get("vpn_ip", "Inconnue"),
-        info.get("target", ""),
-    )
-    if stored_seal:
-        hmac_match = hmac.compare_digest(expected_seal, stored_seal)
-    else:
-        # Archives créées avant la mise à niveau HMAC
-        hmac_match = False
-
+    html_bytes = html_file.read_bytes()
+    actual_sha256 = hashlib.sha256(html_bytes).hexdigest()
+    sha256_match = hmac.compare_digest(actual_sha256, str(info.get("sha256") or ""))
+    stored_seal = str(info.get("hmac_seal") or "")
     text_seal_present = False
-    if txt_file.exists():
-        txt_content = txt_file.read_text(encoding="utf-8", errors="replace")
-        text_seal_present = bool(stored_seal and f"HMAC-SEAL      : {stored_seal}" in txt_content)
+    text_sha256_match = None
+    screenshot_sha256_match = None
+    screenshot_sha256 = ""
+    text_sha256 = ""
 
-    valid = sha256_match and (hmac_match if stored_seal else True)
+    if seal_version == 1:
+        expected_seal = A.compute_hmac_seal(
+            actual_sha256,
+            info.get("captured_at", ""),
+            info.get("vpn_ip", "Inconnue"),
+            info.get("target", ""),
+        )
+        hmac_match = bool(stored_seal and hmac.compare_digest(expected_seal, stored_seal))
+        if text_file.is_file():
+            txt_content = text_file.read_text(encoding="utf-8", errors="replace")
+            text_seal_present = bool(stored_seal and f"HMAC-SEAL      : {stored_seal}" in txt_content)
+        # Legacy archive seals never covered title, URL, investigation, paths or
+        # sidecar files; keep them verifiable with the original v1 contract.
+        valid = sha256_match and (hmac_match if stored_seal else True)
+    elif seal_version == 2:
+        if text_file.is_file():
+            txt_bytes = text_file.read_bytes()
+            marker = b"\n=== PREUVE D'INT\xc3\x89GRIT\xc3\x89 OSINT HUB ===\n"
+            marker_index = txt_bytes.find(marker)
+            if marker_index >= 0 and txt_bytes.count(marker) == 1:
+                text_payload = txt_bytes[:marker_index]
+                text_sha256 = hashlib.sha256(text_payload).hexdigest()
+                text_sha256_match = hmac.compare_digest(text_sha256, str(info.get("text_sha256") or ""))
+                block_text = txt_bytes[marker_index + 1:].decode("utf-8", errors="replace")
+                expected_block = vault_crypto.format_integrity_block(
+                    actual_sha256,
+                    info.get("captured_at", ""),
+                    info.get("vpn_ip", ""),
+                    stored_seal,
+                    seal_version=2,
+                ) + "\n"
+                text_seal_present = bool(
+                    stored_seal
+                    and block_text == expected_block
+                )
+        if screenshot_path:
+            if screenshot_file and screenshot_file.is_file():
+                screenshot_sha256 = hashlib.sha256(screenshot_file.read_bytes()).hexdigest()
+                screenshot_sha256_match = hmac.compare_digest(
+                    screenshot_sha256, str(info.get("screenshot_sha256") or "")
+                )
+            else:
+                screenshot_sha256_match = False
+        else:
+            screenshot_sha256_match = not bool(info.get("screenshot_sha256"))
+        expected_seal = vault_crypto.compute_archive_hmac_seal(
+            sha256_content=actual_sha256,
+            text_sha256=text_sha256,
+            screenshot_sha256=screenshot_sha256,
+            utc_timestamp=info.get("captured_at", ""),
+            vpn_ip=info.get("vpn_ip", ""),
+            target=info.get("target", ""),
+            url=info.get("url", ""),
+            title=info.get("title", ""),
+            inv_id=info.get("inv_id", ""),
+            archive_id=info.get("id", ""),
+            html_path=info.get("html_path", ""),
+            text_path=info.get("text_path", ""),
+            screenshot_path=screenshot_path,
+            key=A.get_or_create_secret_key(),
+            source_snapshot_path=info.get("source_snapshot_path", ""),
+        )
+        hmac_match = bool(stored_seal and hmac.compare_digest(expected_seal, stored_seal))
+        valid = bool(
+            sha256_match and text_sha256_match and screenshot_sha256_match
+            and text_seal_present and hmac_match
+        )
+    else:
+        hmac_match = False
+        valid = False
     return {
         "ok": True,
         "valid": valid,
         "archive_id": arch_id,
+        "seal_version": seal_version,
         "sha256_match": sha256_match,
+        "text_sha256_match": text_sha256_match,
+        "screenshot_sha256_match": screenshot_sha256_match,
         "hmac_sealed": bool(stored_seal),
+        "metadata_sealed": seal_version == 2,
         "hmac_match": hmac_match,
         "text_seal_present": text_seal_present,
         "sha256": actual_sha256,
@@ -385,88 +495,172 @@ def get_archive_content(arch_id, mode="text"):
         finally:
             conn.close()
 
-    if mode == "png":
-        rel = info.get("screenshot_path") or ""
-        if not rel:
-            return None
-        fp = A.ARCHIVES_DIR / rel
-        if not fp.exists():
-            return None
-        return {"meta": info, "content": fp.read_bytes(), "content_type": "image/png"}
-
-    rel = info["html_path"] if mode == "html" else info["text_path"]
-    fp = A.ARCHIVES_DIR / rel
-    if not fp.exists():
+    try:
+        root = vault_storage.resolve_storage_root(A.DATA_DIR, A.ARCHIVES_DIR)
+        if mode == "png":
+            rel = info.get("screenshot_path") or ""
+            if not rel:
+                return None
+            fp = vault_storage.resolve_under_root(root, rel)
+            content_type = "image/png"
+        else:
+            rel = info.get("html_path") if mode == "html" else info.get("text_path")
+            fp = vault_storage.resolve_under_root(root, rel or "")
+            content_type = "text/html; charset=utf-8" if mode == "html" else "text/plain; charset=utf-8"
+    except (OSError, ValueError):
+        return None
+    if not fp.is_file():
         return None
     return {
         "meta": info,
         "content": fp.read_bytes(),
-        "content_type": "text/html; charset=utf-8" if mode == "html" else "text/plain; charset=utf-8",
+        "content_type": content_type,
     }
 
 
 def store_snapshot_archive(inv_id, target, url, sha256, html_gz_path, title="", vpn_ip="", size_bytes=0):
     """
-    Enregistre une preuve SingleFile (HTML autonome gzip) dans la table `archives`
-    (SHA-256 du fichier .gz + scellement HMAC-SHA256 + sidecar .txt scellé, chemins
-    relatifs à archives/) et crée le finding correspondant.
-    `sha256` = empreinte SHA-256 du HTML généré (fournie par le renderer) ; elle est
-    conservée dans l'extrait du finding comme preuve de contenu.
+    Enregistre une preuve SingleFile (HTML autonome gzip) dans la table `archives`.
+    La source doit se trouver sous DATA_DIR/snapshots et son SHA-256 décompressé
+    doit correspondre à celui du renderer. Le fichier est copié dans un chemin
+    privé appartenant à l'archive; la source reste indexée pour purge sûre.
     """
     A.init_db()
     now = A._utc_now_iso()
     content_sha = str(sha256 or "")
-    gz_path = Path(html_gz_path) if html_gz_path else None
     try:
-        raw = gz_path.read_bytes() if (gz_path and gz_path.is_file()) else b""
-    except OSError:
-        raw = b""
-    file_sha = hashlib.sha256(raw).hexdigest() if raw else content_sha
-    arch_id = f"snap-{file_sha[:16]}"
-    seal = A.seal_export_content(raw, vpn_ip=vpn_ip or "snapshot", target=target or url)
+        data_root = Path(A.DATA_DIR)
+        snapshot_root = vault_storage.resolve_storage_root(data_root, data_root / "snapshots")
+        gz_path = vault_storage.resolve_under_root(snapshot_root, html_gz_path, allow_absolute=True)
+        if not gz_path.is_file():
+            raise ValueError("snapshot file is missing")
+        raw = gz_path.read_bytes()
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", content_sha):
+            raise ValueError("invalid renderer content hash")
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
+            html_raw = stream.read(5 * 1024 * 1024 + 1)
+        if len(html_raw) > 5 * 1024 * 1024:
+            raise ValueError("snapshot exceeds decompressed size limit")
+        if not hmac.compare_digest(hashlib.sha256(html_raw).hexdigest(), content_sha.lower()):
+            raise ValueError("renderer content hash does not match gzip payload")
+        root = vault_storage.resolve_storage_root(data_root, A.ARCHIVES_DIR)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"Snapshot refusé: {exc}"}
+    file_sha = hashlib.sha256(raw).hexdigest()
+    arch_id = f"snap-{file_sha[:8]}-{uuid.uuid4().hex[:8]}"
+    target_value = target or url
+    title_value = str(title or url)[:200]
+    target_slug = A.slugify(target_value)
+    archive_dir = vault_storage.resolve_under_root(root, target_slug)
+    vault_storage.ensure_private_dir(archive_dir)
+    html_rel = f"{target_slug}/{arch_id}.html.gz"
+    text_rel = f"{target_slug}/{arch_id}.txt"
+    archive_path = vault_storage.resolve_under_root(root, html_rel)
+    txt_path = vault_storage.resolve_under_root(root, text_rel)
+    source_path = gz_path.relative_to(data_root.resolve()).as_posix()
+    text_body = (
+        f"# {title_value}\nURL: {url}\nDate UTC: {now}\nIP VPN: {vpn_ip or 'snapshot'}\n"
+        f"Investigation: {inv_id}\nArchive: {arch_id}\nSHA-256 fichier: {file_sha}\n"
+        f"SHA-256 HTML: {content_sha}\n"
+    )
+    text_sha = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
+    seal = vault_crypto.compute_archive_hmac_seal(
+        sha256_content=file_sha, text_sha256=text_sha, screenshot_sha256="",
+        utc_timestamp=now, vpn_ip=vpn_ip or "snapshot", target=target_value,
+        url=url, title=title_value, inv_id=inv_id, archive_id=arch_id,
+        html_path=html_rel, text_path=text_rel, screenshot_path="",
+        key=A.get_or_create_secret_key(), source_snapshot_path=source_path,
+    )
+    txt_content = text_body + "\n" + vault_crypto.format_integrity_block(
+        file_sha, now, vpn_ip or "snapshot", seal, seal_version=2
+    ) + "\n"
+    written = []
+    try:
+        vault_storage.atomic_write_private(archive_path, raw, root=root)
+        written.append(html_rel)
+        vault_storage.atomic_write_private(txt_path, txt_content, root=root)
+        written.append(text_rel)
+    except (OSError, ValueError) as exc:
+        for relative in written:
+            try:
+                safe = vault_storage.resolve_under_root(root, relative)
+                vault_storage._delete_owned_entries([safe], A.ARCHIVES_DIR, A.DATA_DIR, root)
+            except (OSError, ValueError):
+                pass
+        return {"ok": False, "error": f"Sidecar refusé: {exc}"}
 
-    # Chemins relatifs à ARCHIVES_DIR (compatibles verify_archive) + sidecar .txt scellé
-    html_rel = ""
-    text_rel = ""
-    if gz_path and gz_path.is_file():
-        try:
-            html_rel = os.path.relpath(str(gz_path), str(A.ARCHIVES_DIR))
-            txt_path = gz_path.with_suffix(".txt")
-            txt_path.write_text(
-                A.format_integrity_block(file_sha, now, vpn_ip or "snapshot", seal["hmac_seal"]),
-                encoding="utf-8",
-            )
-            text_rel = os.path.relpath(str(txt_path), str(A.ARCHIVES_DIR))
-        except OSError:
-            html_rel = ""
-            text_rel = ""
+    try:
+        with A._DB_LOCK:
+            conn = A._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO archives
+                    (id, inv_id, target, url, title, sha256, vpn_ip, captured_at, html_path, text_path,
+                     text_excerpt, size_bytes, archivebox_sent, hmac_seal, screenshot_path, seal_version,
+                     text_sha256, screenshot_sha256, source_snapshot_path)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', 2, ?, '', ?)
+                    """,
+                    (
+                        arch_id, inv_id, target_value, url, title_value, file_sha,
+                        vpn_ip or "snapshot", now, html_rel, text_rel,
+                        f"Snapshot SingleFile — sha256 HTML={content_sha[:16]}… fichier={file_sha[:16]}…",
+                        int(size_bytes or len(raw)), seal,
+                        text_sha, source_path,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        for relative in written:
+            try:
+                safe = vault_storage.resolve_under_root(root, relative)
+                vault_storage._delete_owned_entries([safe], A.ARCHIVES_DIR, A.DATA_DIR, root)
+            except (OSError, ValueError):
+                pass
+        return {"ok": False, "error": "Échec d'enregistrement de l'archive; snapshot source conservé."}
 
-    with A._DB_LOCK:
-        conn = A._connect()
-        try:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO archives
-                (id, inv_id, target, url, title, sha256, vpn_ip, captured_at, html_path, text_path,
-                 text_excerpt, size_bytes, archivebox_sent, hmac_seal, screenshot_path)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '')
-                """,
-                (
-                    arch_id, inv_id, target or url, url, str(title or url)[:200], file_sha,
-                    vpn_ip or "snapshot", now, html_rel, text_rel,
-                    f"Snapshot SingleFile — sha256 HTML={content_sha[:16]}… fichier={file_sha[:16]}…",
-                    int(size_bytes or len(raw)), seal["hmac_seal"],
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+    source_retained = True
+    source_retention_reason = "renderer_snapshot_shared_retained"
+    try:
+        source_ref = vault_storage.resolve_under_root(snapshot_root, source_path.removeprefix("snapshots/"))
+        with A._DB_LOCK:
+            conn = A._connect()
+            try:
+                refs = conn.execute(
+                    "SELECT inv_id, source_snapshot_path FROM archives WHERE source_snapshot_path != '' AND id != ?",
+                    (arch_id,),
+                ).fetchall()
+                shared = any(
+                    str(item["source_snapshot_path"] or "") == source_path
+                    and str(item["inv_id"] or "") != str(inv_id or "")
+                    for item in refs
+                )
+            finally:
+                conn.close()
+        own_refs, other_refs, unknown_refs, unknown_own_refs = vault_storage._custody_snapshot_refs(
+            data_root / "dossiers", snapshot_root, inv_id
+        )
+        shared = shared or source_ref in own_refs or source_ref in other_refs or unknown_refs or unknown_own_refs
+        if not shared:
+            current = vault_storage.resolve_under_root(snapshot_root, source_ref, allow_absolute=True)
+            current_bytes = current.read_bytes()
+            if hmac.compare_digest(hashlib.sha256(current_bytes).hexdigest(), file_sha):
+                vault_storage._delete_owned_entries([current], snapshot_root, data_root, snapshot_root)
+                source_retained = False
+                source_retention_reason = ""
+            else:
+                source_retention_reason = "renderer_snapshot_changed_retained"
+    except (OSError, ValueError):
+        # The private copy is committed; uncertain source state remains intact.
+        source_retained = True
     items = [{
         "source": "renderer-singlefile",
         "title": f"[Snapshot SingleFile] {title or url}"[:220],
         "value": url,
         "url": url,
-        "snippet": f"sha256 HTML={content_sha[:16]}… sha256 fichier={file_sha[:16]}… hmac={seal['hmac_seal'][:16]}… fichier={html_gz_path}",
+        "snippet": f"sha256 HTML={content_sha[:16]}… sha256 fichier={file_sha[:16]}… hmac={seal[:16]}… archive={html_rel}",
         "engine": "singlefile-gzip",
         "category": "web",
         "tags": ["snapshot", "singlefile", "type:web_page", "domain:web_presence", "src:renderer", "qual:sealed_hmac"],
@@ -480,7 +674,11 @@ def store_snapshot_archive(inv_id, target, url, sha256, html_gz_path, title="", 
         "archive_id": arch_id,
         "sha256": file_sha,
         "content_sha256": content_sha,
-        "hmac_seal": seal["hmac_seal"],
+        "hmac_seal": seal,
+        "archive_path": html_rel,
+        "source_snapshot_path": source_path,
+        "source_snapshot_retained": source_retained,
+        "source_snapshot_retention_reason": source_retention_reason,
         "findings_added": added,
     }
 
