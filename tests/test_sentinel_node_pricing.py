@@ -1233,6 +1233,52 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
         self.assertEqual(decoder.decompress_limits, [33, 1])
         self.assertFalse(decoder.flush_called)
 
+    def test_gzip_overflow_is_detected_before_extending_decoded_buffer(self):
+        class OneByteOverDecoder:
+            eof = True
+            unused_data = b""
+            unconsumed_tail = b""
+
+            def __init__(self):
+                self.output_length = 0
+                self.flush_called = False
+
+            def decompress(self, _pending, max_length):
+                self.output_length = max_length
+                return b"x" * max_length
+
+            def flush(self, *_args, **_kwargs):
+                self.flush_called = True
+                return b""
+
+        class TrackingBuffer:
+            instances = []
+
+            def __init__(self):
+                self.size = 0
+                self.extend_calls = 0
+                self.__class__.instances.append(self)
+
+            def __len__(self):
+                return self.size
+
+            def extend(self, value):
+                self.extend_calls += 1
+                self.size += len(value)
+
+        decoder = OneByteOverDecoder()
+        TrackingBuffer.instances.clear()
+        with self.feed_limits(decompressed=32, chunk=64), \
+             mock.patch.object(webui.zlib, "decompressobj", return_value=decoder), \
+             mock.patch.object(webui, "bytearray", TrackingBuffer, create=True):
+            with self.assertRaises(webui.VPNGateFeedError):
+                webui._decode_vpngate_body(b"\\x1f\\x8bsynthetic", "gzip", 1e100)
+
+        self.assertEqual(decoder.output_length, 33)
+        self.assertEqual(len(TrackingBuffer.instances), 1)
+        self.assertEqual(TrackingBuffer.instances[0].extend_calls, 0)
+        self.assertFalse(decoder.flush_called)
+
     def test_oversized_existing_cache_is_not_read(self):
         self.process.return_value = self.completed_process(b"", returncode=1)
 
