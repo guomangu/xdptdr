@@ -9,7 +9,6 @@ import base64
 import csv
 from decimal import Decimal, InvalidOperation
 import hashlib
-import gzip
 import html
 import io
 import ipaddress
@@ -25,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
@@ -61,6 +61,18 @@ SENTINEL_LCD_ALLOWED_HOSTS = frozenset(SENTINEL_LCD_HOSTS)
 SENTINEL_NODE_LIST_PATH = "/sentinel/node/v3/nodes"
 SENTINEL_LCD_TIMEOUT_SECONDS = 5
 MAX_SENTINEL_PAGE_BYTES = 1_000_000
+VPNGATE_FETCH_TIMEOUT_SECONDS = 12
+VPNGATE_MAX_COMPRESSED_BYTES = 8 * 1024 * 1024
+VPNGATE_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+VPNGATE_READ_CHUNK_BYTES = 64 * 1024
+VPNGATE_CACHE_PATH = "/tmp/vpngate_cache.csv"
+
+
+class VPNGateFeedError(RuntimeError):
+    """Generic, non-sensitive failure while fetching the VPN Gate feed."""
+
+    def __init__(self):
+        super().__init__("VPN Gate feed unavailable")
 
 
 class _SentinelLCDRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -894,44 +906,171 @@ def disconnect_vpn():
     return {"ok": True, "output": "Tunnel VPN déconnecté proprement (SIGTERM)."}
 
 
+def _vpngate_remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise VPNGateFeedError()
+    return remaining
+
+
+_VPNGATE_FETCH_DRIVER = r'''import sys
+import urllib.request
+
+url, max_bytes, chunk_size, timeout = sys.argv[1:5]
+max_bytes = int(max_bytes)
+chunk_size = int(chunk_size)
+try:
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "OSINT-Sentinel/1.0", "Accept-Encoding": "gzip"},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=float(timeout)) as response:
+        encoding = response.headers.get("Content-Encoding", "").strip().lower()
+        sys.stdout.buffer.write(b"\x01" if encoding == "gzip" else b"\x00")
+        total = 0
+        while True:
+            chunk = response.read1(min(chunk_size, max_bytes - total + 1))
+            if not chunk:
+                break
+            if total + len(chunk) > max_bytes:
+                sys.exit(2)
+            sys.stdout.buffer.write(chunk)
+            total += len(chunk)
+        sys.stdout.buffer.flush()
+except Exception:
+    sys.exit(1)
+'''
+
+
+def _fetch_vpngate_payload(deadline):
+    remaining = _vpngate_remaining(deadline)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _VPNGATE_FETCH_DRIVER,
+                VPNGATE_API,
+                str(VPNGATE_MAX_COMPRESSED_BYTES),
+                str(VPNGATE_READ_CHUNK_BYTES),
+                str(remaining),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=remaining,
+            check=False,
+        )
+    except Exception:
+        raise VPNGateFeedError() from None
+
+    if (
+        time.monotonic() >= deadline
+        or result.returncode != 0
+        or not isinstance(result.stdout, bytes)
+        or len(result.stdout) < 1
+        or len(result.stdout) > VPNGATE_MAX_COMPRESSED_BYTES + 1
+    ):
+        raise VPNGateFeedError()
+    encoding_flag, body = result.stdout[:1], result.stdout[1:]
+    if len(body) > VPNGATE_MAX_COMPRESSED_BYTES or encoding_flag not in (b"\x00", b"\x01"):
+        raise VPNGateFeedError()
+    return body, "gzip" if encoding_flag == b"\x01" else ""
+
+
+def _decode_vpngate_body(body, content_encoding, deadline):
+    is_gzip = content_encoding == "gzip" or body.startswith(b"\x1f\x8b")
+    if not is_gzip:
+        if (
+            len(body) > VPNGATE_MAX_DECOMPRESSED_BYTES
+            or time.monotonic() >= deadline
+        ):
+            raise VPNGateFeedError()
+        return body.decode("utf-8", errors="replace")
+
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    decoded = bytearray()
+    try:
+        for offset in range(0, len(body), VPNGATE_READ_CHUNK_BYTES):
+            if time.monotonic() >= deadline:
+                raise VPNGateFeedError()
+            pending = body[offset:offset + VPNGATE_READ_CHUNK_BYTES]
+            while pending:
+                output = decoder.decompress(
+                    pending,
+                    VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded) + 1,
+                )
+                decoded.extend(output)
+                if len(decoded) > VPNGATE_MAX_DECOMPRESSED_BYTES:
+                    raise VPNGateFeedError()
+                next_pending = decoder.unconsumed_tail
+                if next_pending and len(next_pending) == len(pending) and not output:
+                    raise VPNGateFeedError()
+                pending = next_pending
+        output = decoder.flush(VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded) + 1)
+    except VPNGateFeedError:
+        raise
+    except Exception:
+        raise VPNGateFeedError() from None
+
+    decoded.extend(output)
+    if (
+        len(decoded) > VPNGATE_MAX_DECOMPRESSED_BYTES
+        or not decoder.eof
+        or decoder.unused_data
+        or time.monotonic() >= deadline
+    ):
+        raise VPNGateFeedError()
+    return decoded.decode("utf-8", errors="replace")
+
+
 def fetch_ranked_free_tunnels(country="", exclude_ips=None):
+    try:
+        return _fetch_ranked_free_tunnels(country, exclude_ips)
+    except Exception:
+        # Upstream content and transport errors must not leak into UI/API logs.
+        return []
+
+
+def _fetch_ranked_free_tunnels(country="", exclude_ips=None):
     """Récupère les tunnels gratuits (VPN Gate) avec cache local 10 min et les classe du plus performant au moins performant."""
     exclude_ips = set(exclude_ips or [])
-    cache_path = "/tmp/vpngate_cache.csv"
+    cache_path = VPNGATE_CACHE_PATH
     text = None
+    fetched = False
 
     if os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path)) < 600:
         try:
-            with open(cache_path, "r", encoding="utf-8", errors="replace") as f:
-                cached = f.read()
-            if len(cached) > 500:
-                text = cached
+            if os.path.getsize(cache_path) <= VPNGATE_MAX_DECOMPRESSED_BYTES:
+                with open(cache_path, "rb") as f:
+                    cached = f.read(VPNGATE_MAX_DECOMPRESSED_BYTES + 1)
+                if len(cached) <= VPNGATE_MAX_DECOMPRESSED_BYTES and len(cached) > 500:
+                    text = cached.decode("utf-8", errors="replace")
         except Exception:
             text = None
 
     if text is None:
-        req = urllib.request.Request(
-            VPNGATE_API,
-            headers={"User-Agent": "OSINT-Sentinel/1.0", "Accept-Encoding": "gzip"},
-        )
-        with DIRECT_OPENER.open(req, timeout=45) as resp:
-            raw = resp.read()
-            if resp.headers.get("Content-Encoding", "").lower() == "gzip" or raw[:2] == b"\x1f\x8b":
-                raw = gzip.decompress(raw)
-            text = raw.decode("utf-8", errors="replace")
+        deadline = time.monotonic() + VPNGATE_FETCH_TIMEOUT_SECONDS
         try:
-            with open(cache_path, "w", encoding="utf-8") as f:
-                f.write(text)
+            raw, encoding = _fetch_vpngate_payload(deadline)
+            text = _decode_vpngate_body(raw, encoding, deadline)
+            fetched = True
         except Exception:
-            pass
+            raise VPNGateFeedError() from None
 
     lines = [l for l in text.splitlines() if l and not l.startswith("*")]
     if not lines:
+        if fetched:
+            raise VPNGateFeedError()
         return []
     if lines[0].startswith("#"):
         lines[0] = lines[0][1:]
 
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    required_fields = {"IP", "OpenVPN_ConfigData_Base64"}
+    if not reader.fieldnames or not required_fields.issubset(reader.fieldnames):
+        raise VPNGateFeedError()
+
     seen_ips = set()
     candidates = []
     country_filter = country.strip().upper()
@@ -982,6 +1121,12 @@ def fetch_ranked_free_tunnels(country="", exclude_ips=None):
         })
 
     candidates.sort(key=lambda c: c["perf_score"], reverse=True)
+    if fetched:
+        try:
+            with open(cache_path, "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception:
+            pass
     return candidates
 
 
@@ -1097,8 +1242,6 @@ def _run_autoconnect_worker(country="", max_attempts=7):
             disconnect_vpn()
             _autoconnect_log("Recherche des tunnels gratuits les plus performants (classement débit/latence)...")
             candidates = fetch_ranked_free_tunnels(country=country, exclude_ips=[prev_ip] if prev_ip else [])
-            if not candidates and prev_ip:
-                candidates = fetch_ranked_free_tunnels(country=country)
             if not candidates:
                 _autoconnect_log("Aucun tunnel gratuit disponible pour ce filtre.")
                 return
