@@ -102,7 +102,7 @@ function renderDossiersList() {
           <button class="sec sm" onclick="relaunchDossier('${esc(inv.id)}')" title="Ouvrir ce dossier et relancer en respectant ses refus">Relancer</button>
           <button class="sec sm" onclick="openVaultForInv('${esc(inv.id)}')">Arbre</button>
           <button class="sec sm" onclick="openGraphForInv('${esc(inv.id)}')">Graphe</button>
-          <button class="sec sm" onclick="triggerAutoPivot('${esc(inv.id)}')">Auto-Pivot</button>
+          <button class="sec sm" onclick="triggerAutoPivot('${esc(inv.id)}')" title="Chercher des informations complémentaires à partir des pistes du dossier">Recherches complémentaires</button>
           <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=md"><button class="sec sm" type="button">MD</button></a>
           <a href="/api/investigations/${encodeURIComponent(inv.id)}/export?format=json"><button class="sec sm" type="button">JSON</button></a>
           <button class="danger sm" onclick="deleteDossier('${esc(inv.id)}')">Supprimer</button>
@@ -286,7 +286,7 @@ async function triggerAutoPivot(invId, customDepth = null) {
     body: JSON.stringify({inv_id: id, max_depth: maxDepth, max_pivots: 5, min_confidence: 0.55})
   });
   if (res.ok) {
-    toast(`Auto-Pivot récursif lancé (${maxDepth} niveau(x), sans refaire les pivots déjà effectués)...`);
+    toast(`Recherches complémentaires lancées (${maxDepth} niveau(x), sans répéter les recherches déjà faites)...`);
     _lastApFindingsCount[id] = 0;
     pollAutoPivot(id);
   } else {
@@ -301,7 +301,7 @@ async function stopAutoPivot(invId) {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({inv_id: invId})
   });
-  if (res.ok) toast('Arrêt gracieux de l\'Auto-Pivot demandé.');
+  if (res.ok) toast('Arrêt des recherches complémentaires demandé.');
 }
 
 async function pauseAutoPivot(invId) {
@@ -312,8 +312,8 @@ async function pauseAutoPivot(invId) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({inv_id: invId})
     });
-    if (res.ok && res.paused) toast('⏸️ Auto-Pivot mis en pause — aucune requête externe pendant la pause.');
-    else if (res.ok) toast('Aucun auto-pivot en cours à mettre en pause.');
+    if (res.ok && res.paused) toast('⏸️ Recherches complémentaires mises en pause.');
+    else if (res.ok) toast('Aucune recherche complémentaire en cours.');
   } catch (e) { toast('Erreur réseau (pause) : ' + (e.message || e)); }
   pollAutoPivot(invId);
 }
@@ -326,7 +326,7 @@ async function resumeAutoPivot(invId) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({inv_id: invId})
     });
-    if (res.ok) toast('▶️ Auto-Pivot repris (les pivots déjà faits ne sont pas refaits).');
+    if (res.ok) toast('▶️ Recherches complémentaires reprises (sans répétition des précédentes).');
     else toast((res && res.error) || 'Reprise impossible.');
   } catch (e) { toast('Erreur réseau (reprise) : ' + (e.message || e)); }
   pollAutoPivot(invId);
@@ -345,15 +345,15 @@ async function pollAutoPivot(invId) {
       bar.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div>
-            <span class="badge ${st.paused ? 'b-warn' : 'b-info'}">${st.paused ? '⏸️ AUTO-PIVOT EN PAUSE' : '🔄 AUTO-PIVOT RÉCURSIF'} · NIVEAU ${st.current_level || 1}/${st.max_depth || 2}</span>
-            <strong style="margin-left:8px;">${esc(st.current_entity || 'Analyse des entités prioritaires...')}</strong>
-            <span class="muted" style="margin-left:8px;">${pivotsCount} pivot(s) · +${added} découverte(s)</span>
+            <span class="badge ${st.paused ? 'b-warn' : 'b-info'}">${st.paused ? '⏸️ EN PAUSE' : '🔄 RECHERCHES COMPLÉMENTAIRES'} · ÉTAPE ${st.current_level || 1}/${st.max_depth || 2}</span>
+            <strong style="margin-left:8px;">${esc(st.current_entity || 'Recherche en cours…')}</strong>
+            <span class="muted" style="margin-left:8px;">${pivotsCount} recherche(s) lancée(s) · +${added} découverte(s)</span>
           </div>
           <div class="row" style="gap:6px;">
             ${st.paused
               ? `<button class="sec sm" onclick="resumeAutoPivot('${esc(invId)}')">▶️ Reprendre</button>`
               : `<button class="sec sm" onclick="pauseAutoPivot('${esc(invId)}')" title="Met en pause sans arrêter : aucune requête externe pendant la pause">⏸️ Pause</button>`}
-            <button class="danger sm" onclick="stopAutoPivot('${esc(invId)}')">⏹️ Stopper Auto-Pivot</button>
+            <button class="danger sm" aria-label="Arrêter les recherches complémentaires" onclick="stopAutoPivot('${esc(invId)}')">⏹️ Arrêter</button>
           </div>
         </div>
       `;
@@ -363,8 +363,8 @@ async function pollAutoPivot(invId) {
       bar.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <div>
-            <span class="badge ${pivotsCount > 0 ? 'b-ok' : 'b-warn'}">${pivotsCount > 0 ? '✅' : 'ℹ️'} AUTO-PIVOT TERMINÉ (${st.current_level || 0}/${st.max_depth || 2} niveaux)</span>
-            <span style="margin-left:8px;"><strong>${pivotsCount}</strong> pivot(s) exécuté(s) · <strong>+${added}</strong> découverte(s) croisée(s) · <strong>${st.correlations_count || 0}</strong> corrélation(s)</span>
+            <span class="badge ${pivotsCount > 0 ? 'b-ok' : 'b-warn'}">${pivotsCount > 0 ? '✅' : 'ℹ️'} RECHERCHES COMPLÉMENTAIRES TERMINÉES (${st.current_level || 0}/${st.max_depth || 2} étapes)</span>
+            <span style="margin-left:8px;"><strong>${pivotsCount}</strong> recherche(s) lancée(s) · <strong>+${added}</strong> découverte(s) · <strong>${st.correlations_count || 0}</strong> rapprochement(s)</span>
             ${reasonHtml}
           </div>
           <button class="sec sm" onclick="document.getElementById('autopivot-live-bar').style.display='none'">Masquer</button>
@@ -385,13 +385,14 @@ async function pollAutoPivot(invId) {
     const lastLog = (Array.isArray(st.log) && st.log.length) ? st.log[st.log.length - 1] : '';
     const suffix = (pivotsCount === 0 && lastLog) ? ` — ${lastLog}` : '';
     pushCmdLog(`autopivot-done --inv ${invId} -> +${added} découvertes (${pivotsCount} pivots sur ${st.current_level || 0} niveau(x))${suffix}`);
-    toast(`Auto-Pivot récursif terminé : +${added} découverte(s) ajoutée(s) (${pivotsCount} pivots).`);
+    toast(`Recherches complémentaires terminées : +${added} découverte(s) (${pivotsCount} recherches lancées).`);
     refreshActiveViews();
   }
 }
 
 async function openApiKeysModal() {
-  document.getElementById('apikeys-modal').classList.add('open');
+  if (typeof showAccessibleDialog === 'function') showAccessibleDialog('apikeys-modal', '#ak-github');
+  else document.getElementById('apikeys-modal').classList.add('open');
   document.getElementById('ak-status').textContent = 'Chargement...';
   const data = await api('/api/settings/apikeys');
   const keys = data.keys || {};
@@ -403,7 +404,8 @@ async function openApiKeysModal() {
 }
 
 function closeApiKeysModal() {
-  document.getElementById('apikeys-modal').classList.remove('open');
+  if (typeof hideAccessibleDialog === 'function') hideAccessibleDialog('apikeys-modal');
+  else document.getElementById('apikeys-modal').classList.remove('open');
 }
 
 async function saveApiKeys() {
@@ -429,11 +431,13 @@ async function saveApiKeys() {
 function openInspectModal(title, html) {
   document.getElementById('inspect-modal-title').textContent = title;
   document.getElementById('inspect-modal-body').innerHTML = html;
-  document.getElementById('inspect-modal').classList.add('open');
+  if (typeof showAccessibleDialog === 'function') showAccessibleDialog('inspect-modal');
+  else document.getElementById('inspect-modal').classList.add('open');
 }
 
 function closeInspectModal() {
-  document.getElementById('inspect-modal').classList.remove('open');
+  if (typeof hideAccessibleDialog === 'function') hideAccessibleDialog('inspect-modal');
+  else document.getElementById('inspect-modal').classList.remove('open');
 }
 
 function runWebCheckPrompt(defaultTarget = '') {

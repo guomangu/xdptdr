@@ -2,7 +2,11 @@ function toggleSearchMetaFields() {
   const box = document.getElementById('inv-search-meta-fields');
   if (!box) return;
   box.classList.toggle('open');
-  if (box.classList.contains('open')) {
+  const isOpen = box.classList.contains('open');
+  box.hidden = !isOpen;
+  const button = document.getElementById('btn-toggle-meta-fields');
+  if (button) button.setAttribute('aria-expanded', String(isOpen));
+  if (isOpen) {
     const s = document.getElementById('flux-input-source');
     if (s) s.focus();
   }
@@ -12,8 +16,13 @@ function toggleEngineDrawer() {
   const box = document.getElementById('engine-drawer');
   if (!box) return;
   box.classList.toggle('open');
+  const isOpen = box.classList.contains('open');
+  box.hidden = !isOpen;
   const btn = document.getElementById('btn-toggle-engines');
-  if (btn) btn.textContent = box.classList.contains('open') ? 'Moteurs & Sources ▴' : 'Moteurs & Sources ▾';
+  if (btn) {
+    btn.setAttribute('aria-expanded', String(isOpen));
+    btn.textContent = isOpen ? 'Sources ▴' : 'Sources ▾';
+  }
 }
 
 function _normTier(tier) {
@@ -235,21 +244,24 @@ async function fluxAutocomplete() {
   const box = document.getElementById('flux-autocomplete');
   if (!inp || !box) return;
   const raw = inp.value.trim();
-  if (raw.length < 2) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  if (raw.length < 2) { box.style.display = 'none'; box.innerHTML = ''; inp.setAttribute('aria-expanded', 'false'); inp.removeAttribute('aria-activedescendant'); return; }
   const last = raw.split(/\s+/).pop();
   try {
     const res = await api('/api/terms?q=' + encodeURIComponent(last));
     const rejSet = new Set(HubState.tokens.filter(t => t.mode === 'exclude').map(t => normMatchKey(t.token)));
     const terms = (res.terms || []).filter(t => !rejSet.has(normMatchKey(t.term)));
-    if (!terms.length || inp.value.trim().split(/\s+/).pop() !== last) { box.style.display = 'none'; return; }
+    if (!terms.length || inp.value.trim().split(/\s+/).pop() !== last) { box.style.display = 'none'; inp.setAttribute('aria-expanded', 'false'); inp.removeAttribute('aria-activedescendant'); return; }
     const infoByNorm = new Map((typeof _lastAggregatedInfos !== 'undefined' ? _lastAggregatedInfos : []).map(c => [normMatchKey(c.token), c]));
     box.style.display = 'block';
+    inp.setAttribute('aria-expanded', 'true');
+    inp.removeAttribute('aria-activedescendant');
     _acIndex = -1;
     box.innerHTML = terms.slice(0, 8).map(t => {
       const info = infoByNorm.get(normMatchKey(t.term));
       const lc = info && info.linkedCitations && info.linkedCitations[0];
       const citeHint = lc ? `<div class="muted" style="font-size:0.7rem; margin-top:2px; font-style:italic;">🔗 ${esc(lc.host || 'source')} : « ${esc(String(lc.snippet || lc.title || '').slice(0, 90))} »</div>` : '';
-      return `<button type="button" class="ac-item" data-term="${esc(t.term)}" onclick="fluxPickSuggestion('${esc(t.term)}')"><span class="chip-kind">${esc(fluxKindLabel(fluxQualKind(t.kind || '')))}</span>${esc(t.label)} <span style="color:var(--muted); font-size:0.72rem; font-weight:500;">${esc((t.expansions || []).map(e => '→ ' + e).join(' '))}</span>${t.evidence ? ` <span style="color:var(--ok); font-size:0.72rem;">★${t.evidence}</span>` : ''}${citeHint}</button>`;
+      const optionId = `flux-ac-option-${terms.indexOf(t)}`;
+      return `<button type="button" role="option" aria-selected="false" id="${optionId}" class="ac-item" data-term="${esc(t.term)}" onclick="fluxPickSuggestion('${esc(t.term)}')"><span class="chip-kind">${esc(fluxKindLabel(fluxQualKind(t.kind || '')))}</span>${esc(t.label)} <span style="color:var(--muted); font-size:0.72rem; font-weight:500;">${esc((t.expansions || []).map(e => '→ ' + e).join(' '))}</span>${t.evidence ? ` <span style="color:var(--ok); font-size:0.72rem;">★${t.evidence}</span>` : ''}${citeHint}</button>`;
     }).join('');
   } catch (e) {}
 }
@@ -258,6 +270,7 @@ function fluxPickSuggestion(term) {
   const inp = document.getElementById('flux-input');
   const box = document.getElementById('flux-autocomplete');
   if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+  if (inp) { inp.setAttribute('aria-expanded', 'false'); inp.removeAttribute('aria-activedescendant'); }
   fluxAddToken(term, 'rare', null, null, true);
   if (inp) { inp.value = ''; inp.focus(); }
 }
@@ -272,7 +285,7 @@ async function fluxParsePreview() {
     if (!data.ok || !data.parsed) return;
     const p = data.parsed;
     const resv = p.resolvability || {score: 0.5, mode: 'cible'};
-    const modeMap = {chirurgical: ['b-ok', '🎯 Chirurgical'], cible: ['b-info', '🔎 Ciblé'], exploration: ['b-warn', '🧭 Exploration']};
+    const modeMap = {chirurgical: ['b-ok', '🎯 Très ciblée'], cible: ['b-info', '🔎 Ciblée'], exploration: ['b-warn', '🧭 Large']};
     const mm = modeMap[resv.mode] || ['b-info', resv.mode];
     const tt = p.tiered_tokens || {unique: [], rare: [], common: [], characteristics: []};
     const pills = [
@@ -287,10 +300,10 @@ async function fluxParsePreview() {
       `<button type="button" class="hint-pill" title="Expansion apprise par la boucle de termes — cliquer pour ajouter" onclick="fluxAddToken('${esc(e)}','rare',null,null,true)">➕ ${esc(e)}</button>`
     ).join('');
     box.style.display = 'flex';
-    box.innerHTML = `<span class="badge ${mm[0]}">${mm[1]} · R_Q ${Math.round((resv.score || 0) * 100)}%</span>
+    box.innerHTML = `<span class="badge ${mm[0]}" aria-label="Précision estimée de la recherche : ${Math.round((resv.score || 0) * 100)} pour cent">${mm[1]} · Précision estimée ${Math.round((resv.score || 0) * 100)}%</span>
       ${pills}
-      ${expPills ? `<span class="muted" style="font-size:0.72rem;">boucle :</span>${expPills}` : ''}
-      <span class="muted" style="font-size:0.72rem;">connecteurs : ${esc(conns || 'searxng')}</span>`;
+      ${expPills ? `<span class="muted" style="font-size:0.72rem;">Suggestions :</span>${expPills}` : ''}
+      <span class="muted" style="font-size:0.72rem;">Sources prévues : ${esc(conns || 'searxng')}</span>`;
     _lastFluxPlan = p.execution_plan || {};
     renderEngineToggles(_lastFluxPlan);
   } catch (e) { /* silencieux */ }
@@ -314,8 +327,8 @@ function renderEngineToggles(plan) {
     const on = HubState.engines[key] ? ' on' : '';
     const reco = recommended.indexOf(conn) >= 0 ? ' ★' : '';
     return `<label class="${on}"><input type="checkbox" ${HubState.engines[key] ? 'checked' : ''} onchange="HubState.engines['${key}']=this.checked;renderEngineToggles(${planArg});">${label}${reco}</label>`;
-  }).join('') + `<label class="${HubState.autopivotDepth > 0 ? 'on' : ''}">🔀 Auto-Pivot
-    <select onchange="HubState.autopivotDepth=parseInt(this.value,10)||0;const _s=document.getElementById('autopivot-depth');if(_s)_s.value=String(HubState.autopivotDepth);renderEngineToggles(${planArg});">
+  }).join('') + `<label class="${HubState.autopivotDepth > 0 ? 'on' : ''}">Recherches complémentaires
+    <select aria-label="Nombre de recherches complémentaires" onchange="HubState.autopivotDepth=parseInt(this.value,10)||0;const _s=document.getElementById('autopivot-depth');if(_s)_s.value=String(HubState.autopivotDepth);renderEngineToggles(${planArg});">
       ${[0,1,2,3,4,5].map(d => `<option value="${d}" ${HubState.autopivotDepth === d ? 'selected' : ''}>${d} niv.</option>`).join('')}
     </select></label>`;
 }

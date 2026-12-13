@@ -199,7 +199,7 @@ async function loadActivityFeed() {
     const evs = res.events || [];
     el.textContent = evs.length
       ? evs.slice(-20).map(e => `[${e.time}] (${e.component}) ${e.message}`).join('\n')
-      : '$ osint-hub --ready (les événements Web-Check, SOCMINT, Forensics, Auto-Pivot et Intégrité apparaîtront ici)';
+      : 'Les actions effectuées dans les outils apparaîtront ici.';
   } catch (e) {}
 }
 

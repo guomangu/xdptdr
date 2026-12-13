@@ -11,6 +11,8 @@
 </head>
 <body>
 
+<a class="skip-link" href="#main-col">Aller à la recherche</a>
+
 <div class="topbar" id="topbar">
   <div class="brand">
     <span class="brand-ic"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18M3 12h18"/></svg></span>
@@ -19,7 +21,7 @@
   </div>
   <div class="row" style="gap:8px; flex-wrap:nowrap; min-width:0;">
     <div id="topbar-running-banner" class="topbar-running-banner" style="display:none;"></div>
-    <div class="status-bar" id="status-bar">
+    <div class="status-bar" id="status-bar" role="status" aria-live="polite" aria-atomic="false">
       <span class="pill"><span class="dot warn"></span> Chargement...</span>
     </div>
     <button class="sec sm" onclick="openApiKeysModal()" style="white-space:nowrap;">Clés API</button>
@@ -33,8 +35,8 @@
 
 <div class="app-shell">
   <aside class="rail-left" id="rail-left">
-    <nav class="rail-nav">
-      <button class="rail-btn active" data-tab="flux" onclick="switchTab('flux', this)"><span class="ric"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span><span class="lbl">Investigation</span></button>
+      <nav class="rail-nav" aria-label="Navigation principale">
+      <button class="rail-btn active" data-tab="flux" aria-current="page" onclick="switchTab('flux', this)"><span class="ric" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></span><span class="lbl">Recherche</span></button>
       <button class="rail-btn" data-tab="vault" onclick="switchTab('vault', this)"><span class="ric"><svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></span><span class="lbl">Coffre &amp; Archives</span></button>
       <button class="rail-btn" data-tab="graph" onclick="switchTab('graph', this)"><span class="ric"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="12" cy="18" r="3"/><path d="M8.5 7.5 11 15M15.5 7.5 13 15M9 6h6"/></svg></span><span class="lbl">Graphe &amp; Timeline</span></button>
       <button class="rail-btn" data-tab="spiderfoot" title="Scans SpiderFoot" onclick="switchTab('spiderfoot', this)"><span class="ric"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v4M12 18v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M2 12h4M18 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/></svg></span><span class="lbl">Scans SpiderFoot</span></button>
@@ -52,7 +54,7 @@
     </div>
   </aside>
 
-  <main class="main-col" id="main-col">
+  <main class="main-col" id="main-col" tabindex="-1">
 
   <!-- ============ PAGE INVESTIGATION : TEMPLATE STRICT EN 3 BLOCS ============
        1) div recherche  2) div résultat arbre personnel (Triage + Validé + Refusé)  3) div résultat arbre natif (ordonné par rareté) -->
@@ -62,56 +64,63 @@
     <section id="inv-block-search" class="inv-section inv-search-panel">
       <div class="inv-section-hdr" style="margin-bottom:10px; padding-bottom:8px;">
         <h2 class="inv-section-title">
-          <span class="inv-step-num">1</span>
-          <span>Recherche &amp; Informations initiales du Profil</span>
+          <span class="inv-step-num" aria-hidden="true">1</span>
+          <span id="tab-flux-label">Démarrer une recherche</span>
         </h2>
         <div class="row" style="gap:6px;">
-          <button type="button" class="btn-ghost" id="btn-toggle-meta-fields" onclick="toggleSearchMetaFields()" title="Associer un lien source externe et une citation à l'information saisie">+ Source / Citation</button>
-          <button type="button" class="btn-ghost" id="btn-toggle-engines" onclick="toggleEngineDrawer()" title="Choisir les moteurs & connecteurs OSINT">Moteurs &amp; Sources ▾</button>
+          <button type="button" class="btn-ghost" id="btn-toggle-meta-fields" aria-controls="inv-search-meta-fields" aria-expanded="false" onclick="toggleSearchMetaFields()" title="Ajouter une source et un extrait pour cette information">+ Source / extrait</button>
+          <button type="button" class="btn-ghost" id="btn-toggle-engines" aria-controls="engine-drawer" aria-expanded="false" onclick="toggleEngineDrawer()" title="Choisir les sources de recherche">Sources ▾</button>
           <button type="button" class="sec sm" onclick="fluxNew()">Nouveau dossier</button>
         </div>
       </div>
 
-      <!-- Barre d'ajout au profil (parent ultime) -->
+      <p class="search-intro" id="search-help">Saisissez un nom ou une information déjà connue. Les résultats restent des pistes à vérifier à partir de leur source.</p>
+      <!-- Recherche de départ et précisions facultatives -->
       <div class="inv-search-bar" id="zone-input">
         <span class="tokenbar-icon">#</span>
-        <input type="text" id="flux-input" autocomplete="off" placeholder="Ajouter une information au profil : nom complet, e-mail, @pseudo, lieu, CP, date, SIREN… ( / )" oninput="scheduleFluxParse()" onkeydown="if(event.key==='Enter'){event.preventDefault();fluxInputEnter();} if(event.key==='ArrowDown'){event.preventDefault();fluxAcNav(1);} if(event.key==='ArrowUp'){event.preventDefault();fluxAcNav(-1);}">
-        <button type="button" class="sec sm" onclick="fluxAddInputToken()" title="Ajouter cette information à l'Arbre Personnel Validé">+ Ajouter</button>
-        <button type="button" id="btn-flux-complete" onclick="fluxComplete()" title="Lancer la recherche et pivoter sur toutes les N informations initiales (1 recherche max à la fois)">Rechercher</button>
-        <button type="button" class="sec sm" id="btn-save-dossier" onclick="saveDossierNow()" title="Sauvegarder un dossier à la volée maintenant (reprise plus tard, même si la recherche plante)">💾 Dossier</button>
-        <div id="flux-autocomplete" class="flux-autocomplete" style="display:none;"></div>
+        <input type="search" id="flux-input" autocomplete="off" aria-label="Nom ou information connue" aria-describedby="search-help" role="combobox" aria-autocomplete="list" aria-controls="flux-autocomplete" aria-expanded="false" placeholder="Ex. nom complet, e-mail ou téléphone" oninput="scheduleFluxParse()" onkeydown="if(event.key==='Enter'){event.preventDefault();fluxInputEnter();} if(event.key==='ArrowDown'){event.preventDefault();fluxAcNav(1);} if(event.key==='ArrowUp'){event.preventDefault();fluxAcNav(-1);}">
+        <button type="button" class="sec sm" onclick="fluxAddInputToken()" title="Ajouter cette information aux critères de recherche">Ajouter une précision</button>
+        <button type="button" id="btn-flux-complete" onclick="fluxComplete()" title="Chercher des sources pour les informations saisies">Rechercher</button>
+        <button type="button" class="sec sm" id="btn-save-dossier" onclick="saveDossierNow()" title="Enregistrer ce dossier pour le reprendre plus tard">💾 Sauvegarder</button>
+        <div id="flux-autocomplete" class="flux-autocomplete" role="listbox" aria-label="Suggestions de recherche" style="display:none;"></div>
       </div>
 
       <!-- Champs optionnels (source externe + citation) pour chaque information initiale -->
-      <div id="inv-search-meta-fields" class="inv-search-meta-fields">
-        <input type="text" id="flux-input-source" placeholder="Lien source externe (optionnel, ex. https://...)">
-        <input type="text" id="flux-input-citation" placeholder="Citation / extrait de la source (optionnel)">
+      <div id="inv-search-meta-fields" class="inv-search-meta-fields" aria-label="Source de l'information saisie" hidden>
+        <label for="flux-input-source">Lien de la source (facultatif)
+          <input type="url" id="flux-input-source" placeholder="https://…">
+        </label>
+        <label for="flux-input-citation">Extrait utile (facultatif)
+          <input type="text" id="flux-input-citation" placeholder="Copiez une courte citation">
+        </label>
       </div>
 
       <div id="flux-parse-preview" class="flux-parse-preview" style="display:none;"></div>
 
-      <!-- Contrôles Auto-Pivot & options rapides -->
-      <div class="inv-controls-row">
+      <details class="advanced-search-options">
+        <summary>Options de recherche</summary>
+        <div class="inv-controls-row">
         <div class="row" style="gap:8px; flex-wrap:wrap;">
-          <label class="chk" style="font-size:0.78rem; background:var(--deep); border:1px solid var(--border); padding:4px 10px; border-radius:999px;" title="Nombre de passes récursives : si niveau = 4, chaque information associée découverte sert de pivot 4 fois">
-            <span>Auto-Pivot :</span>
+          <label class="chk" style="font-size:0.78rem; background:var(--deep); border:1px solid var(--border); padding:4px 10px; border-radius:999px;" title="Nombre de recherches complémentaires à partir des informations découvertes">
+            <span>Recherches complémentaires :</span>
             <select id="autopivot-depth" style="padding:2px 6px; font-size:0.76rem; border:none; background:transparent;" onchange="HubState.autopivotDepth=parseInt(this.value,10)||0;renderEngineToggles(_lastFluxPlan);">
-              <option value="0">0 (désactivé)</option>
-              <option value="1">1 passe</option>
-              <option value="2" selected>2 passes</option>
-              <option value="3">3 passes</option>
-              <option value="4">4 passes</option>
-              <option value="5">5 passes</option>
+              <option value="0">Aucune</option>
+              <option value="1">1 niveau</option>
+              <option value="2" selected>2 niveaux</option>
+              <option value="3">3 niveaux</option>
+              <option value="4">4 niveaux</option>
+              <option value="5">5 niveaux</option>
             </select>
           </label>
-          <button type="button" class="sec sm" id="btn-autopivot-run" onclick="triggerAutoPivot(HubState.invId || '')" title="Lancer l'Auto-Pivot récursif sur les informations découvertes">Lancer Auto-Pivot</button>
-          <label class="chk" style="font-size:0.75rem; color:var(--muted);"><input type="checkbox" id="chk-autocomplete" onchange="HubState.autoCompleteOnTagClick=this.checked"> Auto-recherche au clic</label>
+          <button type="button" class="sec sm" id="btn-autopivot-run" onclick="triggerAutoPivot(HubState.invId || '')" title="Rechercher à partir des informations déjà trouvées">Chercher à partir des résultats</button>
+          <label class="chk" style="font-size:0.75rem; color:var(--muted);"><input type="checkbox" id="chk-autocomplete" onchange="HubState.autoCompleteOnTagClick=this.checked"> Rechercher quand j'ajoute une information</label>
         </div>
         <span class="muted" id="search-vpn-hint" style="font-size:0.76rem;">Vérification VPN...</span>
       </div>
+      </details>
 
       <!-- Connecteurs repliables -->
-      <div id="engine-drawer" class="engine-drawer">
+      <div id="engine-drawer" class="engine-drawer" hidden>
         <div class="engine-toggles" id="engine-toggles" style="margin-top:0;"></div>
       </div>
 
@@ -122,22 +131,30 @@
       </div>
 
       <!-- Bannière d'état recherche en cours (1 max à la fois) -->
-      <div id="search-status-banner" class="search-status-banner" style="display:none;"></div>
+      <div id="search-status-banner" class="search-status-banner" role="status" aria-live="polite" aria-atomic="true" style="display:none;"></div>
+      <div id="search-outcome-summary" class="search-outcome-summary" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+      <section id="search-contact-results" class="search-contact-results" aria-labelledby="search-contact-heading" hidden>
+        <h3 id="search-contact-heading">Coordonnées trouvées dans les extraits</h3>
+        <p class="muted">Vérifiez chaque source avant de retenir une adresse ou un numéro. Un nom visible ne confirme pas à lui seul l'identité.</p>
+        <div id="search-contact-list"></div>
+      </section>
 
       <!-- Journal en direct : replié par défaut en 1 ligne, s'ouvre automatiquement pendant un scan -->
       <div class="live-console-bar" id="live-scan-console">
-        <div class="live-console-hdr" onclick="this.parentElement.classList.toggle('open')">
-          <div class="row" style="gap:8px;">
+        <div class="live-console-hdr">
+          <button type="button" class="live-console-toggle" aria-expanded="false" aria-controls="live-scan-body" onclick="this.parentElement.parentElement.classList.toggle('open'); this.setAttribute('aria-expanded', this.parentElement.parentElement.classList.contains('open') ? 'true' : 'false')">
+          <span class="row" style="gap:8px;">
             <strong style="color:var(--accent);">Journal en direct</strong>
             <span id="live-scan-badge" class="badge b-info">PRÊT</span>
             <span id="live-scan-meta" class="muted">En attente d'une recherche…</span>
-          </div>
+          </span>
+          <span class="muted live-console-chevron" aria-hidden="true">▾</span>
+          </button>
           <div class="row" style="gap:6px;">
             <button type="button" id="btn-stop-live-scan" class="danger sm" onclick="event.stopPropagation();stopLiveScan()" disabled>Arrêter</button>
-            <span class="muted" style="font-size:0.72rem;">▾</span>
           </div>
         </div>
-        <div class="live-console-body">
+        <div class="live-console-body" id="live-scan-body">
           <pre id="live-scan-lines">$ osint-hub --ready (les actions de recherche &amp; de scan s'affichent ici en temps réel)</pre>
         </div>
       </div>
@@ -156,14 +173,14 @@
         <div>
           <h2 class="inv-section-title">
             <span class="inv-step-num" style="background:rgba(0,186,124,0.18); color:var(--ok); border-color:rgba(0,186,124,0.4);">2</span>
-            <span>Arbre Personnel — Validé &amp; Refusé</span>
+            <span>Vérifier les informations</span>
           </h2>
-          <div class="muted" style="font-size:0.75rem; margin-top:2px;">Validez ou refusez le 1ᵉʳ résultat non trié de chaque niveau de rareté pour bâtir votre profil sans subir les milliers de faux positifs.</div>
+          <div class="muted" style="font-size:0.75rem; margin-top:2px;">Ouvrez la source, puis gardez ou refusez chaque information. Les propositions restent à vérifier.</div>
         </div>
         <div class="row" style="gap:6px;">
           <div class="pt-tabs" id="pt-view-tabs">
-            <button type="button" class="active tab-val" data-pt="validated" onclick="setPersonalTreeTab('validated')">✓ Validé (<span id="pt-cnt-val">0</span>)</button>
-            <button type="button" class="tab-rej" data-pt="rejected" onclick="setPersonalTreeTab('rejected')">✕ Refusé (<span id="pt-cnt-rej">0</span>)</button>
+            <button type="button" class="active tab-val" data-pt="validated" onclick="setPersonalTreeTab('validated')">Gardées (<span id="pt-cnt-val">0</span>)</button>
+            <button type="button" class="tab-rej" data-pt="rejected" onclick="setPersonalTreeTab('rejected')">Refusées (<span id="pt-cnt-rej">0</span>)</button>
             <button type="button" class="tab-both" data-pt="both" onclick="setPersonalTreeTab('both')">Les deux</button>
           </div>
           <button type="button" class="sm" id="btn-pt-relaunch" onclick="fluxComplete(true)" title="Relancer la recherche avec les informations validées et en respectant les refus">Relancer la recherche</button>
@@ -171,7 +188,7 @@
         </div>
       </div>
 
-      <!-- File de triage rapide : 1er résultat non validé de CHAQUE niveau de rareté -->
+      <!-- Informations proposées à examiner -->
       <div id="personal-triage-deck"></div>
 
       <!-- Arbre Personnel Validé & Arbre Personnel Refusé (affichage riche identique aux résultats) -->
@@ -186,14 +203,14 @@
         <div>
           <h2 class="inv-section-title">
             <span class="inv-step-num">3</span>
-            <span>Arbre d'Information Natif — Ordonné par Rareté</span>
+            <span>Toutes les sources et informations</span>
           </h2>
-          <div class="muted" style="font-size:0.75rem; margin-top:2px;">Réordonné automatiquement du plus rare au plus commun à chaque nouveau résultat. Paginé pour rester fluide sur des milliers d'entrées.</div>
+          <div class="muted" style="font-size:0.75rem; margin-top:2px;">Retrouvez les pages consultées et filtrez les informations extraites.</div>
         </div>
         <div class="axis-seg" id="native-mode-bar">
-          <button type="button" class="active" data-nmode="rarity" onclick="setNativeMode('rarity')">Arbre par Rareté</button>
+          <button type="button" class="active" data-nmode="rarity" onclick="setNativeMode('rarity')">Par priorité</button>
           <button type="button" data-nmode="source" onclick="setNativeMode('source')">Par Source</button>
-          <button type="button" data-nmode="server" onclick="setNativeMode('server')">Arbre Serveur</button>
+          <button type="button" data-nmode="server" onclick="setNativeMode('server')">Groupes</button>
           <button type="button" data-nmode="terms" onclick="setNativeMode('terms')">Termes appris</button>
         </div>
       </div>
@@ -203,20 +220,20 @@
 
       <!-- Barre de filtrage anti-faux-positifs (instantanée, côté client) -->
       <div class="native-toolbar" id="native-toolbar">
-        <input type="text" id="native-filter-q" placeholder="Filtrer dans l'arbre natif (mot-clé, domaine, type, source…)" oninput="onNativeFilterInput()">
+        <input type="search" id="native-filter-q" aria-label="Filtrer les résultats" placeholder="Filtrer les résultats (mot, domaine, source…)" oninput="onNativeFilterInput()">
         <div class="native-filter-pills" id="native-status-pills">
           <button type="button" class="nf-pill active" data-nf="pending" onclick="setNativeStatusFilter('pending')">Non triés</button>
           <button type="button" class="nf-pill" data-nf="all" onclick="setNativeStatusFilter('all')">Tous</button>
           <button type="button" class="nf-pill" data-nf="validated" onclick="setNativeStatusFilter('validated')">Validés</button>
           <button type="button" class="nf-pill" data-nf="rejected" onclick="setNativeStatusFilter('rejected')">Refusés</button>
-          <button type="button" class="nf-pill" data-nf="signal" onclick="setNativeStatusFilter('signal')">Signal utile seul</button>
+          <button type="button" class="nf-pill" data-nf="signal" onclick="setNativeStatusFilter('signal')">Pistes prioritaires</button>
         </div>
       </div>
 
       <!-- Sous-barre conditionnelle (Arbre serveur 6 axes OU Termes appris) -->
       <div id="native-server-axes" style="display:none; margin-bottom:10px;">
         <div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
-          <span class="muted" style="font-size:0.76rem; font-weight:700;">Axe serveur :</span>
+          <span class="muted" style="font-size:0.76rem; font-weight:700;">Regrouper par :</span>
           <div class="axis-seg" id="flux-axis-bar">
             <button type="button" class="active" data-axis="profiles" onclick="setClusterAxis('profiles')">Profils</button>
             <button type="button" data-axis="identity" onclick="setClusterAxis('identity')">Identité</button>
@@ -340,16 +357,24 @@
   </aside>
 </div>
 
-<nav class="bottom-bar" id="bottom-bar">
-  <button data-tab="flux" onclick="switchTab('flux', this)"><span class="ric">🔍</span>Investigation</button>
-  <button onclick="togglePortraitSheet()"><span class="ric">🧑‍🎤</span>Portrait</button>
-  <button data-tab="vault" onclick="switchTab('vault', this)"><span class="ric">📚</span>Coffre</button>
+<nav class="mobile-more-panel" id="mobile-more-panel" aria-label="Autres vues" hidden>
+  <button type="button" data-tab="graph" onclick="switchTab('graph', this)">Graphe &amp; Timeline</button>
+  <button type="button" data-tab="spiderfoot" onclick="switchTab('spiderfoot', this)">Scans SpiderFoot</button>
+  <button type="button" data-tab="sentinel" onclick="switchTab('sentinel', this)">Sentinel</button>
+  <button type="button" data-tab="tools" onclick="switchTab('tools', this)">Outils connectés</button>
+  <button type="button" aria-controls="rail-right" aria-expanded="false" onclick="togglePortraitSheet()">Informations du dossier</button>
+</nav>
+<nav class="bottom-bar" id="bottom-bar" aria-label="Navigation mobile">
+  <button data-tab="flux" aria-label="Recherche" onclick="switchTab('flux', this)"><span class="ric" aria-hidden="true">🔍</span>Recherche</button>
+  <button data-tab="dossiers" aria-label="Dossiers et reprise" onclick="switchTab('dossiers', this)"><span class="ric" aria-hidden="true">📁</span>Dossiers</button>
+  <button data-tab="vault" aria-label="Coffre et archives" onclick="switchTab('vault', this)"><span class="ric" aria-hidden="true">📚</span>Coffre</button>
+  <button id="btn-mobile-more" aria-controls="mobile-more-panel" aria-expanded="false" onclick="toggleMobileMore()"><span class="ric" aria-hidden="true">⋯</span>Plus</button>
 </nav>
 
-<div class="drawer" id="drawer">
+<div class="drawer" id="drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawer-title" tabindex="-1">
   <div class="drawer-head">
     <span id="drawer-title">🔎 Inspection</span>
-    <button class="sec sm" onclick="closeDrawer()">✕ Fermer</button>
+    <button class="sec sm" id="drawer-close" aria-label="Fermer le panneau de détails" onclick="closeDrawer()">Fermer</button>
   </div>
   <div class="drawer-body" id="drawer-body"></div>
 </div>
@@ -360,10 +385,10 @@
 <div id="kind-menu" class="kind-menu" style="display:none;"></div>
 
 <!-- Modal Clés API -->
-<div id="apikeys-modal" class="modal-backdrop" onclick="if(event.target===this) closeApiKeysModal()">
-  <div class="modal-box">
+<div id="apikeys-modal" class="modal-backdrop" aria-hidden="true" onclick="if(event.target===this) closeApiKeysModal()">
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="apikeys-title" tabindex="-1">
     <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-      <h2 style="margin:0; color:var(--accent);">🔑 Coffre de Clés API OSINT (hub-data/api_keys.json)</h2>
+      <h2 id="apikeys-title" style="margin:0; color:var(--accent);">🔑 Clés de services</h2>
       <button class="sec sm" onclick="closeApiKeysModal()">Fermer</button>
     </div>
     <p class="muted" style="margin-top:0;">
@@ -394,8 +419,8 @@
 </div>
 
 <!-- Modal Inspection (Web-Check / Forensics / Intégrité) -->
-<div id="inspect-modal" class="modal-backdrop" onclick="if(event.target===this) closeInspectModal()">
-  <div class="modal-box" style="max-width:760px;">
+<div id="inspect-modal" class="modal-backdrop" aria-hidden="true" onclick="if(event.target===this) closeInspectModal()">
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="inspect-modal-title" tabindex="-1" style="max-width:760px;">
     <div class="row" style="justify-content:space-between; margin-bottom:10px;">
       <h2 id="inspect-modal-title" style="margin:0; color:var(--accent);">🔎 Inspection</h2>
       <button class="sec sm" onclick="closeInspectModal()">Fermer</button>
@@ -413,6 +438,7 @@
 <script src="/static/js/05-vault-page.js"></script>
 <script src="/static/js/06-graph-timeline.js"></script>
 <script src="/static/js/07-search-bar.js"></script>
+<script src="/static/js/07a-investigation-outcome.js"></script>
 <script src="/static/js/07b-search-runner.js"></script>
 <script src="/static/js/07c-async-actions.js"></script>
 <script src="/static/js/08-personal-tree.js"></script>

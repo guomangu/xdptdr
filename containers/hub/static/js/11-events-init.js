@@ -1,10 +1,59 @@
+const _dialogReturnFocus = new WeakMap();
+
+function showAccessibleDialog(containerOrId, initialFocusSelector) {
+  const container = typeof containerOrId === 'string' ? document.getElementById(containerOrId) : containerOrId;
+  if (!container) return null;
+  const alreadyOpen = container.classList.contains('open');
+  if (!alreadyOpen) _dialogReturnFocus.set(container, document.activeElement);
+  container.classList.add('open');
+  container.setAttribute('aria-hidden', 'false');
+  const dialog = container.matches('[role="dialog"]') ? container : container.querySelector('[role="dialog"]');
+  const target = (initialFocusSelector && container.querySelector(initialFocusSelector)) || dialog;
+  if (target && typeof target.focus === 'function') target.focus();
+  return dialog;
+}
+
+function hideAccessibleDialog(containerOrId) {
+  const container = typeof containerOrId === 'string' ? document.getElementById(containerOrId) : containerOrId;
+  if (!container || !container.classList.contains('open')) return;
+  container.classList.remove('open');
+  container.setAttribute('aria-hidden', 'true');
+  const returnFocus = _dialogReturnFocus.get(container);
+  _dialogReturnFocus.delete(container);
+  if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') returnFocus.focus();
+}
+
 function togglePortraitSheet() {
   document.body.classList.toggle('sheet-open');
+  const btn = document.querySelector('.mobile-more-panel [aria-controls="rail-right"]');
+  if (btn) btn.setAttribute('aria-expanded', String(document.body.classList.contains('sheet-open')));
+}
+
+function closeMobileMore(restoreFocus = false) {
+  const panel = document.getElementById('mobile-more-panel');
+  const button = document.getElementById('btn-mobile-more');
+  if (!panel || !button) return;
+  panel.hidden = true;
+  button.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && panel.contains(document.activeElement)) button.focus();
+}
+
+function toggleMobileMore() {
+  const panel = document.getElementById('mobile-more-panel');
+  const button = document.getElementById('btn-mobile-more');
+  if (!panel || !button) return;
+  const opening = panel.hidden;
+  panel.hidden = !opening;
+  button.setAttribute('aria-expanded', String(opening));
+  if (opening) {
+    const first = panel.querySelector('button');
+    if (first) first.focus();
+  }
 }
 
 function closeDrawer() {
   const d = document.getElementById('drawer');
-  if (d) d.classList.remove('open');
+  if (d) hideAccessibleDialog(d);
   HubState.selectedCardId = null;
   document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
 }
@@ -19,7 +68,9 @@ function openFluxDrawer(findingId) {
   document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
   const card = document.querySelector(`.src-card[data-card-id="${CSS.escape(findingId)}"]`);
   if (card) card.classList.add('kbd-focus');
-  d.classList.add('open');
+  if (card && !card.hasAttribute('tabindex')) card.setAttribute('tabindex', '-1');
+  if (card && document.activeElement === document.body) card.focus();
+  showAccessibleDialog(d, '#drawer-close');
   if (titleEl) titleEl.textContent = '🔎 ' + (lf.title || lf.url || lf.value || findingId).slice(0, 60);
   const {pct, cls} = _fluxConfBadge(lf);
   const tagsStr = Array.isArray(lf.tags) ? lf.tags.join(' ') : (lf.tags || '');
@@ -67,6 +118,8 @@ function fluxDelegatedClick(e) {
     if (ac && ac.style.display === 'block' && e.target && !(e.target.closest && e.target.closest('.flux-autocomplete')) && e.target.id !== 'flux-input') {
       ac.style.display = 'none';
       _acIndex = -1;
+      const input = document.getElementById('flux-input');
+      if (input) { input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); }
     }
     const km = document.getElementById('kind-menu');
     if (km && km.style.display === 'block' && e.target && !(e.target.closest && e.target.closest('#kind-menu'))) closeKindMenu();
@@ -142,11 +195,31 @@ function fluxDelegatedClick(e) {
 function fluxKeyHandler(e) {
   const tag = (e.target && e.target.tagName || '').toLowerCase();
   const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
+  if (e.key === 'Tab') {
+    const container = document.querySelector('.drawer.open, .modal-backdrop.open');
+    const dialog = container && (container.matches('[role="dialog"]') ? container : container.querySelector('[role="dialog"]'));
+    if (dialog) {
+      const focusable = Array.from(dialog.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+        .filter(el => el.getClientRects().length > 0);
+      if (!focusable.length) { e.preventDefault(); dialog.focus(); return; }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault(); first.focus();
+      }
+    }
+    return;
+  }
   if (e.key === 'Escape') {
+    closeMobileMore(true);
     closeDrawer();
     closeInspectModal();
     closeApiKeysModal();
     document.body.classList.remove('sheet-open');
+    const sheetButton = document.querySelector('.mobile-more-panel [aria-controls="rail-right"]');
+    if (sheetButton) sheetButton.setAttribute('aria-expanded', 'false');
     return;
   }
   if (typing) return;

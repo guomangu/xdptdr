@@ -118,7 +118,13 @@
   @media (max-width: 767px) {
     .app-shell, body:not(.view-flux) .app-shell { grid-template-columns: minmax(0, 1fr); }
     .rail-left { display: none; }
-    .bottom-bar { display: grid; }
+    .bottom-bar { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-bottom: env(safe-area-inset-bottom); height: calc(56px + env(safe-area-inset-bottom)); }
+    .mobile-more-panel:not([hidden]) {
+      position: fixed; z-index: 41; right: 8px; bottom: calc(64px + env(safe-area-inset-bottom));
+      display: grid; grid-template-columns: 1fr; gap: 4px; width: min(280px, calc(100vw - 16px));
+      padding: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: 0 8px 30px rgba(0,0,0,0.35);
+    }
+    .mobile-more-panel button { min-height: 44px; text-align: left; }
     .main-col { padding-bottom: 76px; }
     .main-col .tab-panel, body.view-flux .main-col .tab-panel { padding: 10px 10px 40px; }
     .topbar { padding: 8px 12px; flex-wrap: wrap; }

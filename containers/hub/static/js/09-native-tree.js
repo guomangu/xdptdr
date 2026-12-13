@@ -76,11 +76,11 @@ function renderFluxEmpty() {
   if (!el) return;
   el.innerHTML = `<div class="feed-empty">
     <span class="big">🔍</span>
-    <strong>Investigation</strong><br>
+    <strong>Votre première recherche</strong><br>
     <div style="max-width:600px; margin:10px auto 14px; text-align:left; font-size:0.88rem;" class="muted">
-      <div style="margin-bottom:6px;"><strong style="color:var(--text);">①</strong> <strong>Barre de recherche</strong> : tapez qui ou quoi chercher — nom, e-mail, pseudo, lieu, année… <span style="opacity:0.8;">(ex. <code>guillaume anguenot colmar 68000</code>)</span>. L'autocomplétion propose les informations connues (↑/↓ puis Entrée).</div>
-      <div style="margin-bottom:6px;"><strong style="color:var(--text);">②</strong> Cliquez sur <em>🔍 Rechercher</em> (1 recherche max à la fois, toujours affichée en bannière) : chaque saisie devient une <strong>information recherchée</strong>, décomposée, croisée et classée par <strong>rareté</strong>.</div>
-      <div><strong style="color:var(--text);">③</strong> Résultats = <strong>cartes par source</strong> (Facebook, GitHub…), ordonnées par combinaisons d'informations validées. Chaque résultat porte son <strong>lien</strong>, les <strong>termes corrélés</strong> (✓) et les <strong>termes restants</strong> à valider (clic) ou rejeter (−). 🔀 pivote sur UNE information ; le <strong>type</strong> de chaque info se change au clic ; « 🔀 Auto-Pivot » pivote automatiquement sur tous les termes.</div>
+      <div style="margin-bottom:6px;"><strong style="color:var(--text);">①</strong> Saisissez un nom ou un indice connu, par exemple <code>Aster Example</code> ou <code>contact@example.invalid</code>. Les propositions de saisie se parcourent avec ↑/↓ puis Entrée.</div>
+      <div style="margin-bottom:6px;"><strong style="color:var(--text);">②</strong> Cliquez sur <em>Rechercher</em>. Le résumé indique l’état des sources et précise si des enrichissements sont encore en cours ou incomplets.</div>
+      <div><strong style="color:var(--text);">③</strong> Ouvrez la source d’une piste avant de la garder ou de la refuser. Un nom visible dans une page ne prouve pas qu’elle concerne la personne recherchée. Sauvegardez le dossier pour le reprendre plus tard.</div>
     </div>
     <button onclick="document.getElementById('flux-input').focus()">✏️ Commencer à taper</button>
   </div>`;
@@ -118,11 +118,16 @@ function fluxAcNav(dir) {
   const items = Array.from(box.querySelectorAll('.ac-item'));
   if (!items.length) return;
   _acIndex = Math.min(items.length - 1, Math.max(0, _acIndex + dir));
-  items.forEach((it, i) => it.classList.toggle('ac-active', i === _acIndex));
+  items.forEach((it, i) => {
+    const active = i === _acIndex;
+    it.classList.toggle('ac-active', active);
+    it.setAttribute('aria-selected', String(active));
+  });
   const t = items[_acIndex] && items[_acIndex].getAttribute('data-term');
   if (t) {
     const inp = document.getElementById('flux-input');
     if (inp) {
+      inp.setAttribute('aria-activedescendant', items[_acIndex].id);
       const parts = inp.value.trim().split(/\s+/);
       parts[parts.length - 1] = t;
       inp.value = parts.join(' ') + ' ';
