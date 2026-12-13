@@ -67,6 +67,31 @@ class TestSyntheticIdentityParsingAndPlan(unittest.TestCase):
         )
 
 
+class TestSyntheticBirthDateScoring(unittest.TestCase):
+    def _classify(self, source_snippet):
+        return taxonomy.classify_and_tag(
+            title="Aster Example — Nova Atelier (fictional)",
+            url=SYNTHETIC_URL,
+            snippet=source_snippet,
+            source="searxng",
+            target=SYNTHETIC_TARGET,
+        )
+
+    def test_exact_name_without_birth_date_stays_below_direct_threshold(self):
+        result = self._classify("Ingénieure à Nantes. Équipe fictive Nova Atelier.")
+
+        self.assertLess(result["anchor_score"], 0.85)
+
+    def test_concordant_birth_date_can_reach_direct_threshold(self):
+        for source_date in ("23/04/1991", "23.04.1991", "23-04-1991", "1991-04-23"):
+            with self.subTest(source_date=source_date):
+                result = self._classify(
+                    f"Née le {source_date}. Ingénieure à Nantes. Équipe fictive Nova Atelier."
+                )
+
+                self.assertGreaterEqual(result["anchor_score"], 0.85)
+
+
 class TestSyntheticIdentityExtraction(unittest.TestCase):
     def test_contacts_are_normalized_and_retain_result_provenance(self):
         result = {
