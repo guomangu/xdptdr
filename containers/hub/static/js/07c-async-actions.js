@@ -414,14 +414,16 @@ function renderLinkedCitationsHtml(linkedCitations, maxItems) {
   if (!all.length) return '';
   const limit = maxItems || 3;
   const renderOne = lc => {
+    const citationUrl = safeHttpUrl(lc.url);
+    const socialUrl = safeHttpUrl(lc.socialPivot && lc.socialPivot.profileUrl);
     const tokensBadge = (lc.matchedTokens && lc.matchedTokens.length)
       ? `<span class="lc-match">🔗 ${lc.matchedTokens.map(esc).join(' · ')}</span>`
       : '';
-    const linkHtml = lc.url
-      ? `<a href="${esc(lc.url)}" target="_blank" rel="noreferrer" title="${esc(lc.title || lc.url)}">${esc(lc.host || 'source')} ↗</a>`
+    const linkHtml = citationUrl
+      ? `<a href="${esc(citationUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(lc.title || lc.url)}">${esc(lc.host || 'source')} ↗</a>`
       : `<span class="muted">${esc(lc.host || 'source')}</span>`;
-    const pivHtml = (lc.socialPivot && lc.socialPivot.profileUrl)
-      ? `<a class="lc-pivot" href="${esc(lc.socialPivot.profileUrl)}" target="_blank" rel="noreferrer" title="Compte pivot identifié">👤 ${esc(lc.socialPivot.account || lc.socialPivot.platform)} ↗</a>`
+    const pivHtml = socialUrl
+      ? `<a class="lc-pivot" href="${esc(socialUrl)}" target="_blank" rel="noopener noreferrer" title="Compte pivot identifié">👤 ${esc(lc.socialPivot.account || lc.socialPivot.platform)} ↗</a>`
       : '';
     const quoteText = String(lc.snippet || lc.title || '').slice(0, 180);
     return `<div class="linked-citation-item"><div class="lc-hdr">${linkHtml} ${pivHtml} ${tokensBadge}</div>${quoteText ? `<div class="lc-quote">« ${esc(quoteText)} »</div>` : ''}</div>`;

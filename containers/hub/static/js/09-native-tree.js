@@ -15,7 +15,7 @@ function renderTermBrowserBar() {
   if (!el) return;
   el.innerHTML = `<div class="row" style="gap:8px; align-items:center; flex-wrap:wrap;">
     <span class="muted" style="font-size:0.76rem; font-weight:700;">Organiser par :</span>
-    <div class="axis-seg">${_TERM_GROUPS.map(([k, l]) => `<button type="button" class="${_termBrowserKind === k ? 'active' : ''}" onclick="setTermBrowser('${k}')">${l}</button>`).join('')}</div>
+    <div class="axis-seg">${_TERM_GROUPS.map(([k, l]) => `<button type="button" class="${_termBrowserKind === k ? 'active' : ''}" data-action="run-registered" data-reg="${regAction(() => setTermBrowser(k))}">${esc(l)}</button>`).join('')}</div>
   </div>`;
 }
 
@@ -43,18 +43,18 @@ async function setTermBrowser(kind) {
     if (!browser) return;
     if (!items.length) {
       const all = Object.entries(groups).filter(([, v]) => v.length);
-      browser.innerHTML = `<p class="muted">Aucun terme « ${_TERM_KIND_LABEL[kindSel] || kindSel} » détecté dans ce dossier pour le moment.</p>` +
-        (all.length ? `<p class="muted" style="font-size:0.78rem;">Catégories disponibles : ${all.map(([k, v]) => `<button type="button" class="hint-pill" onclick="setTermBrowser('${k}')">${_TERM_KIND_LABEL[k] || k} (${v.length})</button>`).join(' ')}</p>` : '');
+      browser.innerHTML = `<p class="muted">Aucun terme « ${esc(_TERM_KIND_LABEL[kindSel] || kindSel)} » détecté dans ce dossier pour le moment.</p>` +
+        (all.length ? `<p class="muted" style="font-size:0.78rem;">Catégories disponibles : ${all.map(([k, v]) => `<button type="button" class="hint-pill" data-action="run-registered" data-reg="${regAction(() => setTermBrowser(k))}">${esc(_TERM_KIND_LABEL[k] || k)} (${esc(v.length)})</button>`).join(' ')}</p>` : '');
       return;
     }
     browser.innerHTML = `<div class="term-group">
-      <h5>${_TERM_KIND_LABEL[kindSel] || kindSel} <span class="cnt">— ${items.length} terme(s) auto-enrichi(s), triés par fréquence puis preuve ; clic = ajouter à la recherche + confirmer</span></h5>
+      <h5>${esc(_TERM_KIND_LABEL[kindSel] || kindSel)} <span class="cnt">— ${items.length} terme(s) auto-enrichi(s), triés par fréquence puis preuve ; clic = ajouter à la recherche + confirmer</span></h5>
       <div>${items.map(t => {
         const rk = regData({term: t.term, kind: t.kind, label: t.label, expansion: (t.expansions || [])[0] || ''});
         return `<button type="button" class="term-chip" data-action="term-pick" data-reg="${rk}" title="${esc(t.label)} — cliquer : ajouter à la barre Token-Chip et confirmer (preuve +1)">
-          ${esc(t.label)} <span class="n">×${t.count}</span>
+          ${esc(t.label)} <span class="n">×${esc(t.count)}</span>
           ${(t.expansions && t.expansions.length) ? `<span class="exp">${esc(t.expansions.slice(0, 3).map(e => '→ ' + e).join(' '))}</span>` : ''}
-          ${t.evidence ? `<span class="ev">★${t.evidence}</span>` : ''}
+          ${t.evidence ? `<span class="ev">★${esc(t.evidence)}</span>` : ''}
         </button>`;
       }).join('')}</div>
     </div>`;
@@ -198,7 +198,8 @@ function _groupBySource(items) {
 function renderSourceCard(key, items, open) {
   const icon = _sourceIcon(key);
   const best = items.reduce((a, b) => (((b.validated_count || 0) - (a.validated_count || 0)) || ((b.confidence || 0) - (a.confidence || 0))) >= 0 ? b : a, items[0] || {});
-  const bestVal = best.validated_count || 0;
+  const bestValRaw = Number(best.validated_count);
+  const bestVal = Number.isFinite(bestValRaw) ? Math.max(0, bestValRaw) : 0;
   const bestConf = Math.round((best.confidence ?? best.anchor_score ?? 0) * 100);
   const confCls = bestConf >= 85 ? 'conf-high' : (bestConf >= 60 ? 'conf-mid' : 'conf-low');
   return `<details class="cluster-card source-card"${open ? ' open' : ''}>
@@ -219,17 +220,20 @@ function renderClusterCard(node) {
   const chips = _aggregateChips(leaves).sort((a, b) => _rarityScore(b, total) - _rarityScore(a, total)).slice(0, 24);
   const confPct = Math.round((node.max_confidence ?? 0) * 100);
   const confCls = confPct >= 85 ? 'conf-high' : (confPct >= 60 ? 'conf-mid' : 'conf-low');
-  const chance = (node.chance_pct !== undefined && node.chance_pct !== null)
-    ? `<span class="badge b-info" title="Chance cible estimée">🎯 ${node.chance_pct}%</span>`
+  const chanceRaw = Number(node.chance_pct);
+  const chance = (node.chance_pct !== undefined && node.chance_pct !== null && Number.isFinite(chanceRaw))
+    ? `<span class="badge b-info" title="Chance cible estimée">🎯 ${Math.min(100, Math.max(0, chanceRaw))}%</span>`
     : `<span class="conf-badge ${confCls}">🎯 ${confPct}%</span>`;
   const rel = node.reliability;
+  const reliabilityRaw = Number(rel && rel.reliability_pct);
+  const reliabilityPct = Number.isFinite(reliabilityRaw) ? Math.min(100, Math.max(0, reliabilityRaw)) : null;
   return `<div class="cluster-card">
     <div class="cluster-hdr">
       <span class="cluster-lvl">${esc(node.level_label || node.node_type || 'cluster')}</span>
       <strong class="cluster-label">${esc(node.label || 'Cluster')}</strong>
-      <span class="badge b-info">${node.total_leaves || leaves.length} source(s)</span>
+      <span class="badge b-info">${esc(node.total_leaves || leaves.length)} source(s)</span>
       ${chance}
-      ${rel && rel.reliability_pct !== undefined ? `<span class="badge b-ok" title="Fiabilité de la chaîne tags → sources → profil">🔗 ${rel.reliability_pct}%</span>` : ''}
+      ${reliabilityPct !== null ? `<span class="badge b-ok" title="Fiabilité de la chaîne tags → sources → profil">🔗 ${reliabilityPct}%</span>` : ''}
     </div>
     ${chips.length ? `<div class="micro-tags cluster-infos" title="Informations extraites et croisées de ce cluster — triées par rareté">${chips.map(renderInfoChip).join('')}</div>` : '<div class="muted" style="font-size:0.76rem;">Aucune information décomposée dans ce cluster.</div>'}
     ${leaves.length ? `<details class="cluster-sources"><summary>📄 ${leaves.length} source(s) de ce cluster</summary>${leaves.slice(0, 40).map(renderFluxCard).join('')}</details>` : ''}
@@ -270,13 +274,19 @@ function renderFluxSignal(stats) {
   renderSignalBar('flux-signal', stats);
   // Chaîne de fiabilité quantifiée : tags -> sources -> profils -> résultats
   const rel = stats.reliability;
-  if (rel && rel.sources_total) {
+  const sourcesTotal = Number(rel && rel.sources_total);
+  if (rel && Number.isFinite(sourcesTotal) && sourcesTotal > 0) {
     const el = document.getElementById('flux-signal');
     if (el) {
-      const col = rel.reliability_pct >= 75 ? 'var(--ok)' : (rel.reliability_pct >= 45 ? 'var(--warn)' : 'var(--muted)');
+      const reliabilityRaw = Number(rel.reliability_pct);
+      const reliabilityPct = Number.isFinite(reliabilityRaw) ? Math.min(100, Math.max(0, reliabilityRaw)) : 0;
+      const col = reliabilityPct >= 75 ? 'var(--ok)' : (reliabilityPct >= 45 ? 'var(--warn)' : 'var(--muted)');
+      const corroborated = Number.isFinite(Number(rel.sources_corroborated)) ? Math.max(0, Number(rel.sources_corroborated)) : 0;
+      const validatedSum = Number.isFinite(Number(rel.validated_sum)) ? Math.max(0, Number(rel.validated_sum)) : 0;
+      const tagsSum = Number.isFinite(Number(rel.tags_sum)) ? Math.max(0, Number(rel.tags_sum)) : 0;
       el.insertAdjacentHTML('beforeend', `<div class="row" style="gap:8px; margin-top:6px; font-size:0.76rem; flex-wrap:wrap;">
-        <span class="badge b-info" title="Fiabilité globale de la chaîne tags -> sources -> profils">🔗 Chaîne : <strong style="color:${col};">${rel.reliability_pct}%</strong></span>
-        <span class="muted">${rel.sources_total} sources · ${rel.sources_corroborated} corroborées · ${rel.validated_sum} tags validés · ${rel.tags_sum} tags</span>
+        <span class="badge b-info" title="Fiabilité globale de la chaîne tags -> sources -> profils">🔗 Chaîne : <strong style="color:${col};">${reliabilityPct}%</strong></span>
+        <span class="muted">${sourcesTotal} sources · ${corroborated} corroborées · ${validatedSum} tags validés · ${tagsSum} tags</span>
       </div>`);
     }
   }
@@ -288,11 +298,12 @@ function renderFluxConflicts(conflicts) {
   const active = (conflicts || []).filter(c => !c.resolved);
   if (!active.length) { el.innerHTML = ''; return; }
   el.innerHTML = active.slice(0, 3).map(c => {
-    const r1 = regData({invId: HubState.invId, src: c.src_finding_id || c.src_id, dst: c.dst_finding_id || c.dst_id, action: 'confirm_homonym'});
-    const r2 = regData({invId: HubState.invId, src: c.src_finding_id || c.src_id, dst: c.dst_finding_id || c.dst_id, action: 'force_merge'});
+    const conflict = {invId: HubState.invId, src: c.src_finding_id || c.src_id, dst: c.dst_finding_id || c.dst_id};
+    const confirmAction = regAction(() => fluxResolveConflict({...conflict, action: 'confirm_homonym'}));
+    const mergeAction = regAction(() => fluxResolveConflict({...conflict, action: 'force_merge'}));
     return `<div class="conflict-banner">⚖️ <strong>CONFLICTS_WITH</strong> <span class="muted">${esc(c.evidence || c.relation_type || '')}</span>
-      <button class="sm" onclick="fluxResolveConflict(_actionStore.get('${r1}'))">✅ Confirmer homonyme distinct</button>
-      <button class="sec sm" onclick="fluxResolveConflict(_actionStore.get('${r2}'))">🔗 Fusionner quand même</button>
+      <button type="button" class="sm" data-action="run-registered" data-reg="${confirmAction}">✅ Confirmer homonyme distinct</button>
+      <button type="button" class="sec sm" data-action="run-registered" data-reg="${mergeAction}">🔗 Fusionner quand même</button>
     </div>`;
   }).join('');
 }
@@ -358,7 +369,7 @@ function renderProfilTree(items) {
     <span class="info-caret">${isParent ? '👤' : '└─'}</span>
     <span class="tag-kind" data-action="set-kind" data-token="${esc(c.token)}" data-tier="${esc(c.tier)}" data-kind="${esc(c.kind || '')}" title="Changer le type de cette information">${esc(fluxKindLabel(c.kind))}</span>
     <strong>${esc(c.icon || '🔎')} ${esc(c.label)}</strong>
-    <span class="cnt">×${c.count}</span>${c.evidence ? ` <span class="ev">★${c.evidence}</span>` : ''}
+    <span class="cnt">×${esc(c.count)}</span>${c.evidence ? ` <span class="ev">★${esc(c.evidence)}</span>` : ''}
     ${_infoSourcesHtml(c)}
     <span class="tag-act ok" data-action="pivot-info" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Pivoter sur CETTE information seule (ajoutée aux recherchées)">🔀</span>
     <span class="tag-act" data-action="refuse-token" data-token="${esc(c.token)}" data-kind="${esc(c.kind || '')}" title="Rejeter cette information">−</span>

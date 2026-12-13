@@ -13,17 +13,46 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+// HTML escaping protects text/attribute boundaries, not URL schemes. Keep links
+// limited to navigable web URLs, allowing same-origin relative app routes.
+function safeHttpUrl(raw) {
+  const value = String(raw ?? '').trim();
+  if (!value) return '';
+  try {
+    const url = new URL(value, window.location.href);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '';
+    return url.href;
+  } catch (e) {
+    return '';
+  }
+}
+
 // Registre sûr d'arguments JS pour les boutons dynamiques (évite toute rupture sur guillemets/retours ligne)
 const _actionStore = new Map();
 let _actionSeq = 0;
 function regData(obj) {
-  const id = 'a' + (++_actionSeq);
+  let id;
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    id = 'a' + window.crypto.randomUUID().replace(/-/g, '');
+  } else if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+    const bytes = new Uint32Array(4);
+    window.crypto.getRandomValues(bytes);
+    id = 'a' + Array.from(bytes, n => n.toString(16).padStart(8, '0')).join('');
+  } else {
+    id = 'a' + Date.now().toString(36) + (++_actionSeq).toString(36) + Math.random().toString(36).slice(2);
+  }
   _actionStore.set(id, obj);
   if (_actionStore.size > 2000) {
     const firstKey = _actionStore.keys().next().value;
     _actionStore.delete(firstKey);
   }
   return id;
+}
+
+// Dynamic UI actions carry opaque IDs in markup. API data is held in closures,
+// never interpolated into executable HTML/JavaScript.
+function regAction(fn) {
+  return regData({__uiAction: true, run: fn});
 }
 
 async function api(path, opts) {
@@ -404,7 +433,7 @@ function fluxOpenKindMenu(anchorEl, payload) {
   const cur = _kindMenuFor.kind || '';
   m.innerHTML = `<div class="kind-menu-title">Type de l'information « ${esc(_kindMenuFor.token || _kindMenuFor.label || '')} »</div>` +
     _EDITABLE_KINDS.map(([k, l]) =>
-      `<button type="button" class="kind-menu-item ${cur === k ? 'active' : ''}" onclick="fluxSetKind('${k}')">${esc(l)}${cur === k ? ' ✓' : ''}</button>`
+      `<button type="button" class="kind-menu-item ${cur === k ? 'active' : ''}" data-action="run-registered" data-reg="${regAction(() => fluxSetKind(k))}">${esc(l)}${cur === k ? ' ✓' : ''}</button>`
     ).join('');
 }
 function fluxSetKind(kind) {

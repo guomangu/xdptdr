@@ -237,9 +237,11 @@ async function loadRailDossiers() {
     const data = await api('/api/investigations');
     const items = data.items || [];
     if (!items.length) { box.innerHTML = '<span class="muted" style="font-size:0.76rem;">Aucun dossier.</span>'; return; }
-    box.innerHTML = items.slice(0, 12).map(inv =>
-      `<button type="button" class="rail-dossier-btn ${inv.id === HubState.invId ? 'active' : ''}" title="${esc(inv.target || '')} — ${esc(inv.created_at || '')}" onclick="fluxLoadInv('${esc(inv.id)}')">• ${esc(inv.name || inv.target || inv.id)}</button>`
-    ).join('');
+    box.innerHTML = items.slice(0, 12).map(inv => {
+      const invId = String(inv.id ?? '');
+      const actionId = regAction(() => fluxLoadInv(invId));
+      return `<button type="button" class="rail-dossier-btn ${inv.id === HubState.invId ? 'active' : ''}" title="${esc(inv.target || '')} — ${esc(inv.created_at || '')}" data-action="run-registered" data-reg="${actionId}">• ${esc(inv.name || inv.target || inv.id)}</button>`;
+    }).join('');
   } catch (e) {
     box.innerHTML = '<span class="muted" style="font-size:0.76rem;">Indisponible.</span>';
   }

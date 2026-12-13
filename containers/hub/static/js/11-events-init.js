@@ -64,6 +64,7 @@ function openFluxDrawer(findingId) {
   const titleEl = document.getElementById('drawer-title');
   const body = document.getElementById('drawer-body');
   if (!lf || !d || !body) return;
+  const findingUrl = safeHttpUrl(lf.url);
   HubState.selectedCardId = findingId;
   document.querySelectorAll('.src-card.kbd-focus').forEach(c => c.classList.remove('kbd-focus'));
   const card = document.querySelector(`.src-card[data-card-id="${CSS.escape(findingId)}"]`);
@@ -82,12 +83,12 @@ function openFluxDrawer(findingId) {
       <span class="badge b-info">${esc(lf.family || '')}</span>
       <span class="badge b-info">${esc(lf.data_type || '')}</span>
     </div>
-    ${lf.url ? `<div class="src-sub" style="margin-bottom:8px;"><a href="${esc(lf.url)}" target="_blank" rel="noreferrer">${esc(lf.url)}</a></div>` : ''}
+    ${lf.url ? `<div class="src-sub" style="margin-bottom:8px;">${findingUrl ? `<a href="${esc(findingUrl)}" target="_blank" rel="noopener noreferrer">${esc(lf.url)}</a>` : esc(lf.url)}</div>` : ''}
     ${lf.snippet ? `<p style="font-size:0.84rem;">${esc(lf.snippet)}</p>` : ''}
     ${chips ? `<div class="micro-tags" style="margin:8px 0;">${chips}</div>` : ''}
     <div class="row" style="gap:6px; margin-bottom:10px;">
-      ${lf.url ? `<button class="sec sm" data-action="archive" data-reg="${regData({url: lf.url, title: lf.title || '', invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🗄️ Archiver</button>` : ''}
-      ${lf.url ? `<button class="sec sm" data-action="webcheck" data-reg="${regData({url: lf.url, invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🌐 Web-Check</button>` : ''}
+      ${findingUrl ? `<button class="sec sm" data-action="archive" data-reg="${regData({url: findingUrl, title: lf.title || '', invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🗄️ Archiver</button>` : ''}
+      ${findingUrl ? `<button class="sec sm" data-action="webcheck" data-reg="${regData({url: findingUrl, invId: lf.inv_id || HubState.invId, target: lf.target || HubState.invTarget})}">🌐 Web-Check</button>` : ''}
       <button class="sec sm" data-action="pivot-branch" data-reg="${regData(lf.value || lf.url || lf.title || '')}" title="Ajouter aux tags validés">➕ Tag</button>
     </div>
     <div id="drawer-archive-view"><p class="muted">Chargement de l'archive hors-ligne…</p></div>
@@ -128,7 +129,9 @@ function fluxDelegatedClick(e) {
   const action = el.getAttribute('data-action');
   const reg = el.getAttribute('data-reg');
   const data = reg ? _actionStore.get(reg) : null;
-  if (action === 'review-contact') {
+  if (action === 'run-registered') {
+    if (data && data.__uiAction === true && typeof data.run === 'function') data.run(el, e);
+  } else if (action === 'review-contact') {
     reviewContactCandidate(el.getAttribute('data-candidate-id'), el.getAttribute('data-review-decision'), el);
   } else if (action === 'cycle-token') {
     fluxCycleToken(el.getAttribute('data-id'));
@@ -197,6 +200,11 @@ function fluxDelegatedClick(e) {
 function fluxKeyHandler(e) {
   const tag = (e.target && e.target.tagName || '').toLowerCase();
   const typing = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
+  if (!typing && (e.key === 'Enter' || e.key === ' ') && e.target && e.target.matches && e.target.matches('[role="button"][data-action]')) {
+    e.preventDefault();
+    e.target.click();
+    return;
+  }
   if (e.key === 'Tab') {
     const container = document.querySelector('.drawer.open, .modal-backdrop.open');
     const dialog = container && (container.matches('[role="dialog"]') ? container : container.querySelector('[role="dialog"]'));

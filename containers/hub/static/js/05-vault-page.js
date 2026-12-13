@@ -56,18 +56,23 @@ function renderVaultFindingsPage(reset = false) {
   const slice = findings.slice(0, _vaultFindingsShown);
   const more = findings.length - slice.length;
   box.innerHTML = slice.map(f => {
-    const ak = regData({url: f.url || '', title: f.title || '', invId: f.inv_id || '', target: f.target || ''});
-    const ok = regData({id: f.archive_id || '', title: f.title || f.url || ''});
-    const pk = regData(f.value || f.target || '');
+    const sourceUrl = safeHttpUrl(f.url);
+    const offlineAction = regAction(() => openOfflineArchive(f.archive_id || '', f.title || f.url || ''));
+    const archiveAction = regAction((el) => archiveOneUrl(sourceUrl, f.title || '', f.inv_id || '', f.target || '', el, false));
+    const webcheckAction = regAction(() => runWebCheck(sourceUrl, f.inv_id || '', f.target || ''));
+    const forensicAction = regAction((el) => inspectDocumentForensics(sourceUrl, f.inv_id || '', f.target || '', el));
+    const pivotAction = regAction(() => pivotTarget(f.value || f.target || ''));
+    const validateAction = regAction((el) => setTriageV2(f.inv_id || '', f.id || '', 'validated', el));
+    const rejectAction = regAction((el) => setTriageV2(f.inv_id || '', f.id || '', 'rejected', el));
     const confPct = Math.round((f.confidence ?? 0.85) * 100);
     const confCls = confPct >= 85 ? 'b-ok' : (confPct >= 60 ? 'b-info' : 'b-warn');
     return `
       <div class="result-item">
         <div class="row" style="justify-content:space-between; gap:8px;">
-          <strong style="flex:1; min-width:0; word-break:break-word;">${f.url ? `<a href="${esc(f.url)}" target="_blank" rel="noreferrer">${esc(f.title || f.url)}</a>` : esc(f.title || f.value)}</strong>
+          <strong style="flex:1; min-width:0; word-break:break-word;">${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(f.title || f.url)}</a>` : esc(f.title || f.value)}</strong>
           <div class="row" style="gap:4px; flex-shrink:0;">
             <span class="badge ${confCls}">${confPct}%</span>
-            <span class="badge b-info">${CAT_LABELS[f.category] || f.category}</span>
+            <span class="badge b-info">${esc(CAT_LABELS[f.category] || f.category || '')}</span>
           </div>
         </div>
         ${f.url ? `<div class="url">${esc(f.url)}</div>` : `<div class="url">${esc(f.value)}</div>`}
@@ -80,13 +85,13 @@ function renderVaultFindingsPage(reset = false) {
           ${f.data_domain ? `<span class="tree-tag-mini">${esc(f.data_domain)}</span>` : ''}
           <span class="muted">${esc(String(f.observed_at || f.created_at || '').slice(0, 16))}</span>
           ${f.archive_id
-            ? `<button class="sm" onclick="(function(d){openOfflineArchive(d.id,d.title)})(_actionStore.get('${ok}'))">Lire hors-ligne</button>`
-            : (f.url ? `<button class="sec sm" onclick="(function(d,b){archiveOneUrl(d.url,d.title,d.invId,d.target,b,false)})(_actionStore.get('${ak}'),this)">Archiver</button>` : '')}
-          ${f.url ? `<button class="sec sm" onclick="(function(d){runWebCheck(d.url,d.invId,d.target)})(_actionStore.get('${ak}'))">Web-Check</button>` : ''}
-          ${(f.category === 'document' && f.url) ? `<button class="sec sm" onclick="(function(d,b){inspectDocumentForensics(d.url,d.invId,d.target,b)})(_actionStore.get('${ak}'),this)">Forensics</button>` : ''}
-          <button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivoter</button>
-          <button class="sec sm" style="color:var(--ok,#2ea043);border-color:var(--ok,#2ea043);" onclick="setTriageV2('${esc(f.inv_id || '')}','${esc(f.id || '')}','validated',this)">✓ Valider</button>
-          <button class="sec sm" style="color:var(--bad,#f85149);border-color:var(--bad,#f85149);" onclick="setTriageV2('${esc(f.inv_id || '')}','${esc(f.id || '')}','rejected',this)">✕ Refuser</button>
+            ? `<button type="button" class="sm" data-action="run-registered" data-reg="${offlineAction}">Lire hors-ligne</button>`
+            : (sourceUrl ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${archiveAction}">Archiver</button>` : '')}
+          ${sourceUrl ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${webcheckAction}">Web-Check</button>` : ''}
+          ${(f.category === 'document' && sourceUrl) ? `<button type="button" class="sec sm" data-action="run-registered" data-reg="${forensicAction}">Forensics</button>` : ''}
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${pivotAction}">Pivoter</button>
+          <button type="button" class="sec sm" style="color:var(--ok,#2ea043);border-color:var(--ok,#2ea043);" data-action="run-registered" data-reg="${validateAction}">✓ Valider</button>
+          <button type="button" class="sec sm" style="color:var(--bad,#f85149);border-color:var(--bad,#f85149);" data-action="run-registered" data-reg="${rejectAction}">✕ Refuser</button>
         </div>
       </div>
     `;
@@ -107,7 +112,6 @@ function renderVaultArchivesFiltered() {
   document.getElementById('vault-a-count').textContent = fq ? `${list.length}/${_vaultArchivesCache.length}` : _vaultArchivesCache.length;
   box.innerHTML = list.length
     ? list.map(a => {
-        const ok = regData({id: a.id, title: a.title || a.url || ''});
         const shortTarget = String(a.target || '').slice(0, 46) + (String(a.target || '').length > 46 ? '…' : '');
         return `
         <div class="result-item">
@@ -117,10 +121,10 @@ function renderVaultArchivesFiltered() {
           <div class="meta">
             <span class="badge b-info" title="${esc(a.target || '')}">${esc(shortTarget)}</span>
             <span class="muted">${esc(String(a.captured_at || '').slice(0, 16))} · ${Math.round((a.size_bytes || 0) / 1024)} Ko · <code>${esc((a.sha256 || '').slice(0, 10))}…</code>${a.hmac_seal ? ' · HMAC ✓' : ''}</span>
-            <button class="sm" onclick="(function(d){openOfflineArchive(d.id,d.title)})(_actionStore.get('${ok}'))">Lire hors-ligne</button>
+            <button type="button" class="sm" data-action="run-registered" data-reg="${regAction(() => openOfflineArchive(a.id, a.title || a.url || ''))}">Lire hors-ligne</button>
             <a href="/api/archives/${encodeURIComponent(a.id)}/view?mode=html" target="_blank"><button class="sec sm" type="button">HTML ↗</button></a>
             ${a.screenshot_path ? `<a href="/api/archives/${encodeURIComponent(a.id)}/view?mode=png" target="_blank"><button class="sec sm" type="button">PNG ↗</button></a>` : ''}
-            <button class="sec sm" onclick="verifyArchiveIntegrity('${esc(a.id)}', this)">Vérifier</button>
+            <button type="button" class="sec sm" data-action="run-registered" data-reg="${regAction((el) => verifyArchiveIntegrity(a.id, el))}">Vérifier</button>
           </div>
         </div>
       `;
@@ -170,7 +174,7 @@ async function loadVault() {
 
   document.getElementById('vault-cat-bar').innerHTML = Object.keys(CAT_LABELS).map(k => {
     const cnt = k === 'all' ? stats.findings : (byCat[k] || 0);
-    return `<button class="${k === _vaultCat ? '' : 'sec'} sm" onclick="setVaultCategory('${k}')">${CAT_LABELS[k]} (${cnt})</button>`;
+    return `<button type="button" class="${k === _vaultCat ? '' : 'sec'} sm" data-action="run-registered" data-reg="${regAction(() => setVaultCategory(k))}">${esc(CAT_LABELS[k] || k)} (${esc(cnt)})</button>`;
   }).join('');
 
   // Rendu Arbre Récursif

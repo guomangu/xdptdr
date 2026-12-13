@@ -1,3 +1,10 @@
+function spiderfootScanUrl(scanId) {
+  const rawPort = currentHealth && currentHealth.ports ? currentHealth.ports.spiderfoot : 5001;
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
+  return safeHttpUrl(`http://127.0.0.1:${port}/scaninfo?id=${encodeURIComponent(String(scanId || ''))}`);
+}
+
 async function refreshHealth() {
   try {
     const h = await api('/api/health');
@@ -12,7 +19,7 @@ async function refreshHealth() {
     const microUp = [s.socmint && s.socmint.up, s.renderer && s.renderer.up, s.forensics && s.forensics.up, s.tor && s.tor.up].filter(Boolean).length;
     // Profil-aware : en profil « light », SpiderFoot/ArchiveBox sont volontairement OFF
     // (profil « full ») — ils ne doivent PAS compter comme une erreur « Stack 1/3 ».
-    const profile = (h.stack_profile || 'light');
+    const profile = String(h.stack_profile || 'light');
     const coreKeys = profile === 'full' ? ['spiderfoot', 'searxng', 'archivebox'] : ['searxng'];
     const coreTotal = coreKeys.length;
     const coreUp = coreKeys.filter(k => s[k] && s[k].up).length;
@@ -23,9 +30,9 @@ async function refreshHealth() {
       <span class="pill" title="Sentinel / Auto-VPN"><span class="dot ${vpnUp ? 'ok' : 'err'}"></span> VPN ${vpnUp ? 'ACTIF' : 'OFF'}</span>
       <span class="pill" title="Kill Switch iptables"><span class="dot ${ksActive ? 'ok' : 'err'}"></span> KS ${ksActive ? 'ON' : 'OFF'}</span>
       <span class="pill" title="IP publique sortante">${esc(ipText)}</span>
-      <span class="pill" title="${coreTitle}"><span class="dot ${coreUp === coreTotal ? 'ok' : 'warn'}"></span> Stack ${coreUp}/${coreTotal}${profile === 'light' ? ' (light)' : ''}</span>
-      <span class="pill" title="${microTitle}"><span class="dot ${microUp === 4 ? 'ok' : (microUp > 0 ? 'warn' : 'err')}"></span> Micro ${microUp}/4</span>
-      <span class="pill" title="Coffre OSINT : ${v.findings} découvertes, ${v.relations || 0} relations, ${v.archives} archives, ${v.cached_calls || 0} appels en cache">${v.findings} infos · ${v.archives} arch.</span>
+      <span class="pill" title="${esc(coreTitle)}"><span class="dot ${coreUp === coreTotal ? 'ok' : 'warn'}"></span> Stack ${coreUp}/${coreTotal}${profile === 'light' ? ' (light)' : ''}</span>
+      <span class="pill" title="${esc(microTitle)}"><span class="dot ${microUp === 4 ? 'ok' : (microUp > 0 ? 'warn' : 'err')}"></span> Micro ${microUp}/4</span>
+      <span class="pill" title="Coffre OSINT : ${esc(v.findings)} découvertes, ${esc(v.relations || 0)} relations, ${esc(v.archives)} archives, ${esc(v.cached_calls || 0)} appels en cache">${esc(v.findings)} infos · ${esc(v.archives)} arch.</span>
     `;
     syncTopbarHeight();
 
@@ -52,9 +59,20 @@ async function refreshHealth() {
       ? '<span class="badge b-ok">ACTIF (OUTPUT DROP hors tunnel VPN)</span>'
       : '<span class="badge b-err">DÉSACTIVÉ (attention aux fuites IP)</span>';
 
-    document.getElementById('link-sf-ext').href = `http://127.0.0.1:${h.ports.spiderfoot}`;
+    const sfPort = Number(h.ports && h.ports.spiderfoot);
+    const sfExtUrl = Number.isInteger(sfPort) && sfPort > 0 && sfPort <= 65535 ? safeHttpUrl(`http://127.0.0.1:${sfPort}`) : '';
+    const sfExtLink = document.getElementById('link-sf-ext');
+    if (sfExtLink) {
+      if (sfExtUrl) sfExtLink.href = sfExtUrl;
+      else sfExtLink.removeAttribute('href');
+    }
     const abLink = document.getElementById('link-ab-ext');
-    if (abLink && h.ports.archivebox) abLink.href = `http://127.0.0.1:${h.ports.archivebox}`;
+    const archivePort = Number(h.ports && h.ports.archivebox);
+    const archiveUrl = Number.isInteger(archivePort) && archivePort > 0 && archivePort <= 65535 ? safeHttpUrl(`http://127.0.0.1:${archivePort}`) : '';
+    if (abLink) {
+      if (archiveUrl) abLink.href = archiveUrl;
+      else abLink.removeAttribute('href');
+    }
     renderFluxOpsec(h);
     renderToolsCards();
   } catch (e) {
@@ -213,15 +231,19 @@ async function reattachRunningScan() {
     const running = data.scans.find(s => ['RUNNING', 'STARTING'].includes(String(s.status || '').toUpperCase()));
     const banner = document.getElementById('bg-scan-banner');
     if (running && !currentLinkedSfId && banner) {
-      const k = regData({id: running.id, target: running.target, name: running.name});
+      const scan = {id: running.id, target: running.target, name: running.name};
+      const followAction = regAction(() => {
+        banner.style.display = 'none'; currentLinkedSfId = scan.id; startLiveScanMonitor(scan.id, scan.target);
+      });
+      const stopAction = regAction(() => { banner.style.display = 'none'; stopSfScan(scan.id); });
       banner.style.display = 'block';
       banner.innerHTML = `
         <div class="row" style="justify-content:space-between;">
           <span>⏳ Un scan SpiderFoot d'une session précédente est toujours actif : <strong>${esc(running.name)}</strong> (<code>${esc(running.target)}</code> · ${esc(running.status)})</span>
           <div class="row">
-            <button class="sec sm" onclick="(function(d){document.getElementById('bg-scan-banner').style.display='none';currentLinkedSfId=d.id;startLiveScanMonitor(d.id,d.target);})(_actionStore.get('${k}'))">👁️ Suivre</button>
-            <button class="danger sm" onclick="(function(d){document.getElementById('bg-scan-banner').style.display='none';stopSfScan(d.id);})(_actionStore.get('${k}'))">⏹️ Arrêter</button>
-            <button class="sec sm" onclick="document.getElementById('bg-scan-banner').style.display='none'">Ignorer</button>
+            <button type="button" class="sec sm" data-action="run-registered" data-reg="${followAction}">👁️ Suivre</button>
+            <button type="button" class="danger sm" data-action="run-registered" data-reg="${stopAction}">⏹️ Arrêter</button>
+            <button type="button" class="sec sm" data-action="run-registered" data-reg="${regAction(() => { banner.style.display = 'none'; })}">Ignorer</button>
           </div>
         </div>
       `;
@@ -236,14 +258,16 @@ async function refreshLinkedSf() {
   const box = document.getElementById('linked-sf-box');
   box.innerHTML = '<span class="muted">Synchronisation avec SpiderFoot...</span>';
   const sum = await api('/api/spiderfoot/summary?id=' + encodeURIComponent(currentLinkedSfId));
-  const sfPort = currentHealth ? currentHealth.ports.spiderfoot : '5001';
+  const sourceUrl = spiderfootScanUrl(currentLinkedSfId);
+  const inspectAction = regAction(() => inspectSfScan(currentLinkedSfId, 'Scan lié'));
+  const syncAction = regAction(() => syncSfToVault(currentLinkedSfId, _activeInv ? _activeInv.id : '', _activeInv ? _activeInv.target : ''));
   const rows = sum.summary || [];
   box.innerHTML = `
     <div style="margin-bottom:10px;">
       Scan ID : <code>${esc(currentLinkedSfId)}</code>
-      <button class="sec sm" style="margin-left:8px;" onclick="inspectSfScan('${esc(currentLinkedSfId)}', 'Scan lié')">Voir détails</button>
-      <button class="sec sm" style="margin-left:6px;" onclick="syncSfToVault('${esc(currentLinkedSfId)}', _activeInv ? _activeInv.id : '', _activeInv ? _activeInv.target : '')">📥 Classer dans le Coffre</button>
-      <a href="http://127.0.0.1:${sfPort}/scaninfo?id=${encodeURIComponent(currentLinkedSfId)}" target="_blank" style="margin-left:8px;">Graphe SpiderFoot ↗</a>
+      <button type="button" class="sec sm" style="margin-left:8px;" data-action="run-registered" data-reg="${inspectAction}">Voir détails</button>
+      <button type="button" class="sec sm" style="margin-left:6px;" data-action="run-registered" data-reg="${syncAction}">📥 Classer dans le Coffre</button>
+      ${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer" style="margin-left:8px;">Graphe SpiderFoot ↗</a>` : ''}
     </div>
     ${rows.length
       ? `<div class="chips">${rows.map(r => `<span class="chip">${esc(r[1] || r[0])} : <strong>${esc(r[3] ?? r[2] ?? '')}</strong></span>`).join('')}</div>`
@@ -262,10 +286,12 @@ async function loadSpiderfootScans() {
     tbody.innerHTML = '<tr><td colspan="5" class="muted">Aucun scan SpiderFoot pour le moment.</td></tr>';
     return;
   }
-  const sfPort = currentHealth ? currentHealth.ports.spiderfoot : '5001';
   tbody.innerHTML = data.scans.map(s => {
     const cls = s.status === 'FINISHED' ? 'b-ok' : (s.status === 'RUNNING' || s.status === 'STARTING' ? 'b-info' : (s.status === 'ABORTED' ? 'b-err' : 'b-warn'));
-    const ik = regData({id: s.id, name: s.name, target: s.target});
+    const inspectAction = regAction(() => inspectSfScan(s.id, s.name));
+    const syncAction = regAction(() => syncSfToVault(s.id, s.id, s.target));
+    const stopAction = regAction(() => stopSfScan(s.id));
+    const sourceUrl = spiderfootScanUrl(s.id);
     return `
       <tr>
         <td><strong>${esc(s.name)}</strong><br><span class="muted">${esc(s.created)}</span></td>
@@ -273,10 +299,10 @@ async function loadSpiderfootScans() {
         <td><span class="badge ${cls}">${esc(s.status)}</span></td>
         <td>${esc(s.events)}</td>
         <td class="row">
-          <button class="sec sm" onclick="(function(d){inspectSfScan(d.id,d.name)})(_actionStore.get('${ik}'))">Résultats</button>
-          <button class="sec sm" onclick="(function(d){syncSfToVault(d.id,d.id,d.target)})(_actionStore.get('${ik}'))">📥 Classer</button>
-          <a href="http://127.0.0.1:${sfPort}/scaninfo?id=${encodeURIComponent(s.id)}" target="_blank"><button class="sec sm" type="button">Graphe ↗</button></a>
-          ${(s.status === 'RUNNING' || s.status === 'STARTING') ? `<button class="danger sm" onclick="stopSfScan('${esc(s.id)}')">Stop</button>` : ''}
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${inspectAction}">Résultats</button>
+          <button type="button" class="sec sm" data-action="run-registered" data-reg="${syncAction}">📥 Classer</button>
+          ${sourceUrl ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer"><span class="sec sm">Graphe ↗</span></a>` : ''}
+          ${(s.status === 'RUNNING' || s.status === 'STARTING') ? `<button type="button" class="danger sm" data-action="run-registered" data-reg="${stopAction}">Stop</button>` : ''}
         </td>
       </tr>
     `;
@@ -302,11 +328,12 @@ async function inspectSfScan(id, name, eventType = '') {
     api('/api/spiderfoot/results?id=' + encodeURIComponent(id) + (eventType ? '&eventType=' + encodeURIComponent(eventType) : ''))
   ]);
 
+  const allAction = regAction(() => inspectSfScan(id, name, ''));
   document.getElementById('sf-summary-chips').innerHTML =
-    `<button class="sec sm" onclick="inspectSfScan('${esc(id)}', _actionStore.get('${regData(name)}'), '')">Tous</button>` +
+    `<button type="button" class="sec sm" data-action="run-registered" data-reg="${allAction}">Tous</button>` +
     (sum.summary || []).map(r => {
-      const k = regData({id, name, ev: r[0]});
-      return `<button class="sec sm" onclick="(function(d){inspectSfScan(d.id,d.name,d.ev)})(_actionStore.get('${k}'))">${esc(r[1] || r[0])} (${esc(r[3] ?? r[2] ?? '')})</button>`;
+      const eventAction = regAction(() => inspectSfScan(id, name, r[0]));
+      return `<button type="button" class="sec sm" data-action="run-registered" data-reg="${eventAction}">${esc(r[1] || r[0])} (${esc(r[3] ?? r[2] ?? '')})</button>`;
     }).join('');
 
   const tbody = document.getElementById('sf-results-body');
@@ -315,13 +342,13 @@ async function inspectSfScan(id, name, eventType = '') {
     return;
   }
   tbody.innerHTML = res.results.map(r => {
-    const pk = regData(String(r.data || '').slice(0, 140));
+    const pivotAction = regAction(() => pivotTarget(String(r.data || '').slice(0, 140)));
     return `
       <tr>
         <td><span class="badge b-info">${esc(r.type)}</span></td>
         <td style="word-break:break-word;font-family:monospace;font-size:0.8rem;">${esc(r.data)}</td>
         <td class="muted">${esc(r.module)}</td>
-        <td><button class="sec sm" onclick="pivotTarget(_actionStore.get('${pk}'))">Pivot</button></td>
+        <td><button type="button" class="sec sm" data-action="run-registered" data-reg="${pivotAction}">Pivot</button></td>
       </tr>
     `;
   }).join('');
