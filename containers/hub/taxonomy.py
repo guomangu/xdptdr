@@ -170,11 +170,9 @@ def _candidate_name_match(result, core_tokens):
 
 def filter_name_collisions(results, target_spec, keep_ambiguous=False):
     """
-    Anti-faux-positifs nominatifs : pour une cible personne à noyau multi-mots (ex. « anguenot guillaume »),
-    supprime tout résultat qui contient UN SEUL token du nom sans jamais la phrase complète (dans un
-    sens ou l'autre, y compris en slug d'URL) — un « Guillaume » ou un « Anguenot » seul ne peut pas être
-    la personne recherchée. En mode `keep_ambiguous`, les résultats sont conservés avec un signal
-    `identity_match` explicite au lieu d'être écartés. Retourne `(kept, dropped_count)`.
+    Filtre les collisions par tokens nominatifs entiers dans le titre, l'extrait et les slugs du chemin.
+    Ignore les hôtes, queries et adresses email; `keep_ambiguous` conserve les candidats avec un signal
+    `identity_match`. Retourne `(kept, dropped_count)`.
     """
     spec = target_spec or {}
     kind = spec.get("kind", "")
@@ -196,15 +194,11 @@ def filter_name_collisions(results, target_spec, keep_ambiguous=False):
                 candidate["identity_match_reason"] = "no_name_token_visible"
             kept.append(candidate)
         return kept, 0
-    phrases = {normalize_text(spec.get("core_norm") or "")}
-    phrases.add(" ".join(reversed(core_tokens)))
-    phrases.discard("")
-    compact_phrases = {re.sub(r"[^a-z0-9]", "", p) for p in phrases if p}
     kept = []
     dropped = 0
     for r in results or []:
+        present, phrase_hit = _candidate_name_match(r, core_tokens)
         if keep_ambiguous:
-            present, phrase_hit = _candidate_name_match(r, core_tokens)
             if not phrase_hit and present:
                 candidate = dict(r)
                 candidate["identity_match"] = "ambiguous"
@@ -221,23 +215,8 @@ def filter_name_collisions(results, target_spec, keep_ambiguous=False):
             kept.append(candidate)
             continue
 
-        blob = f"{r.get('title', '')} {r.get('content', '')} {r.get('url', '')} {r.get('value', '')}"
-        # Une adresse peut porter un nom dans son local-part sans prouver que
-        # la page concerne cette personne (ex. aster.example@domaine).
-        blob = EMAIL_RE.sub(" ", blob)
-        norm = normalize_text(blob)
-        compact = re.sub(r"[^a-z0-9]", "", norm)
-        padded = f" {norm} "
-        present = [t for t in core_tokens if f" {t} " in padded or f"-{t}" in padded or f"_{t}" in padded or f".{t}" in padded or t in compact]
-        phrase_hit = any(p in norm for p in phrases) or any(pc and pc in compact for pc in compact_phrases)
         if not phrase_hit and present:
-            if keep_ambiguous:
-                candidate = dict(r)
-                candidate["identity_match"] = "ambiguous"
-                candidate["identity_match_reason"] = "full_name_not_visible"
-                kept.append(candidate)
-            else:
-                dropped += 1
+            dropped += 1
             continue
         kept.append(r)
     return kept, dropped
