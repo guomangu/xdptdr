@@ -303,7 +303,6 @@ const _QUAL_ICONS = {
   location: '⌖', role: '◈', year: '◷', postal_code: '#', keyword: '•',
 };
 
-
 const HubState = {
   invId: null,
   invTarget: '',
