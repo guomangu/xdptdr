@@ -20,7 +20,7 @@ server:
   port: 8080
   bind_address: "0.0.0.0"
   # Remplacé automatiquement par une clé aléatoire au premier lancement via ./osint-stack.sh
-  secret_key: "__SEARXNG_SECRET_KEY__"
+  secret_key: "47c389d397f50e9b8127bc3dab3e5f5baf7c371201e855488048f04e74befc2c"
   # Désactivé pour éviter que SpiderFoot ne soit bloqué lors des scans automatisés locaux
   limiter: false
   # Proxy d'images actif : toutes les miniatures transitent aussi par le tunnel Sentinel dVPN
