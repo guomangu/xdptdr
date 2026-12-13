@@ -30,6 +30,13 @@ function renderInvestigationOutcome(response, phase = 'complete') {
     return String(value == null ? '' : value);
   };
   const rawSearchStatus = data.search_status || (phase === 'running' ? 'running' : (data.ok ? 'complete' : 'degraded'));
+  const identityStatus = String(data.identity_status || '').toLowerCase();
+  const identityMessages = {
+    candidate_match: 'Le nom correspond à une piste. Vérifiez un autre élément avant de rattacher les résultats; un nom seul ne confirme pas l’identité.',
+    ambiguous: 'Plusieurs personnes peuvent correspondre. Vérifiez des éléments indépendants avant de rattacher les résultats.',
+    unanchored: 'Aucun élément de contexte ne rattache suffisamment ces résultats à la personne recherchée.',
+  };
+  const identityMessage = identityStatus ? (identityMessages[identityStatus] || 'Le rattachement des résultats reste à vérifier.') : '';
   const enrichStatus = data.enrichment_status || 'not_run';
   const engines = data.engine_status && typeof data.engine_status === 'object' ? Object.entries(data.engine_status) : [];
   const pending = asItems(data.pending_enrichments);
@@ -48,9 +55,11 @@ function renderInvestigationOutcome(response, phase = 'complete') {
 
   summary.hidden = false;
   summary.dataset.searchStatus = String(rawSearchStatus);
+  summary.dataset.identityStatus = identityStatus;
   summary.dataset.enrichmentStatus = String(enrichStatus);
   summary.innerHTML = `
     <div class="outcome-heading"><strong>État de la recherche</strong><span class="badge ${statusClass}">${esc(statusLabel(rawSearchStatus))}</span></div>
+    ${identityMessage ? `<p class="outcome-identity-status contact-match-note" data-identity-status="${esc(identityStatus)}"><strong>Rattachement :</strong> ${esc(identityMessage)}</p>` : ''}
     <p class="outcome-enrichment">Enrichissements : <strong>${esc(statusLabel(enrichStatus))}</strong>${pending.length ? ` · ${pending.length} tâche(s) en cours` : ''}</p>
     ${engines.length ? `<ul class="engine-status-list" aria-label="État des sources utilisées">${engines.map(([name, value]) => {
       const state = value && typeof value === 'object' ? (value.status || (value.ok === false ? 'degraded' : value.ok === true ? 'complete' : value.state)) : value;
