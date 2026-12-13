@@ -195,11 +195,19 @@ NODE_CURSOR_ERROR = {
     "error": "Curseur invalide ou expiré.",
     "output": "Curseur invalide ou expiré.",
 }
+NODE_PAGE_ERROR_KINDS = frozenset({
+    "command_failed",
+    "json_missing",
+    "json_invalid",
+    "schema_invalid",
+    "internal_error",
+})
 NODE_PAGE_FAILURE = {
     "ok": False,
     "status": "page_error",
     "error": "Impossible de lire la liste des nœuds Sentinel.",
     "output": "Impossible de lire la liste des nœuds Sentinel.",
+    "error_kind": "internal_error",
 }
 _NODE_CURSOR_LOCK = threading.Lock()
 _NODE_CURSOR_STATES = {}
@@ -532,7 +540,8 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
             continue
         except Exception:
             # Provider/transport implementation details are not user-facing.
-            last_error_kind = "command_failed"
+            last_error_kind = "internal_error"
+            last_schema_error = last_error_kind
             continue
 
         if not isinstance(status, int) or status < 200 or status >= 300:
@@ -552,7 +561,7 @@ def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
             continue
         try:
             payload = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, RecursionError):
             last_error_kind = "json_invalid"
             last_schema_error = last_error_kind
             continue
@@ -622,11 +631,17 @@ def _query_nodes_cursor_error():
     return NODE_CURSOR_ERROR.copy()
 
 
-def _query_nodes_page_failure():
-    return NODE_PAGE_FAILURE.copy()
+def _query_nodes_page_failure(error_kind="internal_error"):
+    response = NODE_PAGE_FAILURE.copy()
+    response["error_kind"] = (
+        error_kind
+        if isinstance(error_kind, str) and error_kind in NODE_PAGE_ERROR_KINDS
+        else "internal_error"
+    )
+    return response
 
 
-def query_nodes(free_only=True, limit=10, cursor=None):
+def _query_nodes_impl(free_only=True, limit=10, cursor=None):
     """Query active nodes in bounded segments, continuing only with a valid cursor."""
     cursor_state = None
     if cursor == "":
@@ -637,7 +652,7 @@ def query_nodes(free_only=True, limit=10, cursor=None):
         try:
             cursor_state = _consume_node_cursor(cursor)
         except Exception:
-            return _query_nodes_cursor_error()
+            return _query_nodes_page_failure("internal_error")
         if cursor_state is None:
             return _query_nodes_cursor_error()
 
@@ -661,32 +676,47 @@ def query_nodes(free_only=True, limit=10, cursor=None):
 
     while checked < max_nodes:
         if page_requests >= MAX_NODE_PAGE_REQUESTS:
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("schema_invalid")
         page_requests += 1
         request_size = min(NODE_PAGE_SIZE, max_nodes - checked)
         try:
-            items, next_key, page_total, _error_kind, selected_endpoint = _query_nodes_page(
+            items, next_key, page_total, error_kind, selected_endpoint = _query_nodes_page(
                 request_size, offset, page_key, endpoint
             )
         except Exception:
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("internal_error")
+        if error_kind is not None:
+            return _query_nodes_page_failure(error_kind)
         if items is None:
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("schema_invalid")
+
+        if (
+            not isinstance(items, list)
+            or len(items) > request_size
+            or any(not isinstance(item, dict) for item in items)
+            or (next_key is not None and not isinstance(next_key, str))
+            or (page_total is not None and (
+                isinstance(page_total, bool)
+                or not isinstance(page_total, int)
+                or page_total < 0
+            ))
+        ):
+            return _query_nodes_page_failure("schema_invalid")
 
         normalized_endpoint = _normalize_lcd_endpoint(selected_endpoint)
         if normalized_endpoint is None or (endpoint is not None and normalized_endpoint != endpoint):
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("schema_invalid")
         endpoint = normalized_endpoint
 
         if page_total is not None:
             if expected_total is not None and page_total != expected_total:
-                return _query_nodes_page_failure()
+                return _query_nodes_page_failure("schema_invalid")
             expected_total = page_total
         next_offset = offset + len(items)
         if expected_total is not None and next_offset > expected_total:
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("schema_invalid")
         if next_key and expected_total is not None and next_offset >= expected_total:
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("schema_invalid")
 
         has_more = bool(next_key) or (
             expected_total is not None and next_offset < expected_total
@@ -695,7 +725,7 @@ def query_nodes(free_only=True, limit=10, cursor=None):
             expected_total is None and len(items) == request_size
         )
         if may_have_more and not next_key and next_offset <= offset:
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("schema_invalid")
 
         try:
             for item in items:
@@ -713,12 +743,15 @@ def query_nodes(free_only=True, limit=10, cursor=None):
                 rows.append((str(node.get("address") or "Adresse indisponible"), price_display,
                              ", ".join(str(addr) for addr in remote_addrs[:2])))
         except Exception:
-            return _query_nodes_page_failure()
+            return _query_nodes_page_failure("internal_error")
 
         if free_only and next_key:
-            key_hash = hashlib.sha256(next_key.encode("utf-8")).hexdigest()
+            try:
+                key_hash = hashlib.sha256(next_key.encode("utf-8")).hexdigest()
+            except UnicodeEncodeError:
+                return _query_nodes_page_failure("schema_invalid")
             if key_hash in seen_key_hashes:
-                return _query_nodes_page_failure()
+                return _query_nodes_page_failure("schema_invalid")
             seen_key_hashes.add(key_hash)
 
         checked += len(items)
@@ -726,21 +759,21 @@ def query_nodes(free_only=True, limit=10, cursor=None):
             break
         if checked >= max_nodes:
             if checked != max_nodes:
-                return _query_nodes_page_failure()
+                return _query_nodes_page_failure("schema_invalid")
             if has_more:
                 try:
                     next_cursor = _store_node_cursor(
                         endpoint, next_offset, next_key or None, seen_key_hashes, expected_total
                     )
                 except Exception:
-                    return _query_nodes_page_failure()
+                    return _query_nodes_page_failure("internal_error")
                 if next_cursor is None:
-                    return _query_nodes_page_failure()
+                    return _query_nodes_page_failure("internal_error")
                 truncated = True
             elif expected_total is None and len(items) == request_size:
                 # A full final page without total/next_key cannot prove that the
                 # catalogue ended or that a continuation is valid.
-                return _query_nodes_page_failure()
+                return _query_nodes_page_failure("schema_invalid")
             break
         if not may_have_more:
             break
@@ -790,6 +823,13 @@ def query_nodes(free_only=True, limit=10, cursor=None):
     if not rows:
         return {"ok": True, "status": "ok", "output": "Aucun nœud actif sur cette page.", "nodes_checked": checked}
     return {"ok": True, "status": "ok", "output": _node_table(rows), "nodes_checked": checked}
+
+
+def query_nodes(free_only=True, limit=10, cursor=None):
+    try:
+        return _query_nodes_impl(free_only=free_only, limit=limit, cursor=cursor)
+    except Exception:
+        return _query_nodes_page_failure("internal_error")
 
 
 def connect_node(node_or_session_id):
