@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T19:56:44+01:00_
+_Dernière mise à jour : 2026-12-13T20:00:13+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T19:56:44+01:00)
-  - Le diagnostic des fournisseurs trouve deux endpoints allowlistés qui répondent en 200 avec `nodes` + `pagination`, mais l’appel intégré échoue encore schema_invalid. Le champ `total` est présent alors qu’il n’a pas été demandé; isoler la validation page par page sur un seul endpoint valide pour localiser l’incohérence sans afficher de valeurs.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T20:00:13+01:00)
+  - Deux endpoints répondent au contrat documenté avec pagination.limit=1, mais le parseur intégré échoue au premier lot de 10 nœuds. Isoler la réponse de page limit=10 sur Validatus par les seuls compteurs/champs de pagination avant de modifier le code.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
@@ -42,5 +42,7 @@ _Dernière mise à jour : 2026-12-13T19:56:44+01:00_
   - Le scanner reconnaît une enveloppe Cloudflare/gateway uniquement sur signature typée corroborée; un marqueur isolé ou un simple champ error reste schema_invalid. Il poursuit le failover allowlisté et upstream_error n’est retenu que sans page valide. Relay Hub whiteliste le kind et n’expose aucun contenu amont. Tests ciblés 48/48, CI 204/204, py_compile et diff-check passent. Aucun appel live.
 - [x] **Phase 2n — Vérifier les fournisseurs LCD statiques sans données** (`DONE` — 2026-12-13T19:56:44+01:00)
   - Six origines LCD allowlistées ont été interrogées une seule fois chacune avec limit=1, sans redirection suivie/fallback/retry. Deux providers (Validatus et PublicNode) répondent HTTP 200 avec `nodes` (1 entrée) et `pagination` (`next_key` et `total` string présents); les autres réponses observées sont des redirections officielles ou HTTP 403. Valeurs, adresses, remotes, tarifs et cursors non affichés. Le champ total apparaît sans count_total, contrairement à la note de la doc; cela pourrait influencer la validation intégrée. Aucun nœud connecté, donnée d’identité, Hub/SearXNG ou changement de code.
-- [ ] **Phase 2o — Isoler la validation des pages Sentinel sur un fournisseur valide** (`IN_PROGRESS` — 2026-12-13T19:56:44+01:00)
-  - Sur l’endpoint Validatus statique et allowlisté, appeler le parseur LCD intégré pour les pages au plus 10, jusqu’à 100 entrées maximum, en épinglant le fournisseur et en gardant next_key uniquement en mémoire. Pour chaque page ne rapporter que index, status/erreur, nodes_count, total numérique (ou absent/type), next_key_present et endpoint label; jamais de nœud/address/remote/prix/key brut/JSON. Arrêter à la première erreur. Comparer les contrôles de total/next_key aux réponses réelles; proposer ensuite un correctif et tests synthétiques dans un jalon distinct. Aucun Hub/SearXNG, identité ou connexion de nœud.
+- [-] **Phase 2o — Isoler la validation des pages Sentinel sur un fournisseur valide** (`BLOCKED` — 2026-12-13T20:00:13+01:00)
+  - Cause: le parseur intégré épinglé à Validatus renvoie schema_invalid dès la page 1 avec pagination.limit=10, sans items ni total; la sonde structurelle précédente portait seulement sur limit=1. Condition de reprise: observer, sans valeur de nœud, la structure de la page limit=10 (HTTP/MIME/nodes count/total count/next_key bool) pour localiser la divergence. Aucun retry/continuation n’a été fait.
+- [ ] **Phase 2p — Comparer la page LCD limit=10 sans valeurs** (`IN_PROGRESS` — 2026-12-13T20:00:13+01:00)
+  - Faire un seul GET sur `https://api.sentinel.validatus.com/sentinel/node/v3/nodes?status=1&pagination.limit=10&pagination.offset=0`, corps ≤1 MiB. Rapporter uniquement status/MIME, top-level keys, nodes list count, pagination keys/types, total numérique s’il est un count, booléen next_key et relation `total` vs `nodes_count`; aucun node field/value, adresse, remote, prix brut, cursor ou corps complet. Pas de fallback/retry. Comparer à la réponse limit=1 et aux contrôles de validation. Zéro identité, Hub/SearXNG ou connexion de nœud.
