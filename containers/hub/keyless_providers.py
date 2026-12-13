@@ -118,13 +118,16 @@ def _handle_rate_limit_sync(status, source: str, key: str):
     return {"rate_limited": True, "delay": delay, "circuit_renewed": renewed}
 
 
-def _fetch_cached(source, key, url, headers=None, cache=None, http_get=None, force_refresh=False, ttl=None):
+def _fetch_cached(source, key, url, headers=None, cache=None, http_get=None, force_refresh=False, ttl=None, inv_id=None):
     """GET JSON avec cache keyless (TTL par source) + gestion 403/429."""
     c = cache or keyless_cache.get_cache()
     http = http_get or _http_get
     key_n = str(key or "").strip().lower()
     if not force_refresh:
-        hit = c.get(source, key_n)
+        try:
+            hit = c.get(source, key_n, inv_id=inv_id or None)
+        except Exception:
+            hit = None
         if hit is not None:
             return {"ok": True, "status": 200, "json": hit, "cached": True}
     resp = http(url, headers=headers)
@@ -138,7 +141,10 @@ def _fetch_cached(source, key, url, headers=None, cache=None, http_get=None, for
         except ValueError:
             payload = None
     if payload is not None:
-        c.set(source, key_n, payload, ttl=ttl)
+        try:
+            c.set(source, key_n, payload, ttl=ttl, inv_id=inv_id or None)
+        except Exception:
+            pass
     return {"ok": bool(resp.get("ok")) and payload is not None, "status": status, "json": payload, "cached": False, "error": resp.get("error", "")}
 
 
@@ -165,12 +171,12 @@ def _result(connector, observable_type, value, query, title, snippet, confidence
 # ------------------------------------------------------------------------------
 # 1. Shodan InternetDB
 # ------------------------------------------------------------------------------
-def query_internetdb(ip, http_get=None, cache=None, force_refresh=False):
+def query_internetdb(ip, http_get=None, cache=None, force_refresh=False, inv_id=None):
     ip = str(ip or "").strip()
     if not _IPV4_RE.match(ip):
         return []
     url = f"https://internetdb.shodan.io/{urllib.parse.quote(ip)}"
-    r = _fetch_cached("internetdb", ip, url, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    r = _fetch_cached("internetdb", ip, url, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
     if not r["ok"] or not isinstance(r["json"], dict):
         return []
     d = r["json"]
@@ -187,16 +193,16 @@ def query_internetdb(ip, http_get=None, cache=None, force_refresh=False):
 # ------------------------------------------------------------------------------
 # 2. crt.sh (Certificate Transparency)
 # ------------------------------------------------------------------------------
-def query_crtsh(domain, http_get=None, cache=None, force_refresh=False, limit=25):
+def query_crtsh(domain, http_get=None, cache=None, force_refresh=False, limit=25, inv_id=None):
     dom = _root_domain(domain)
     if not dom:
         return []
     url = f"https://crt.sh/?q=%25.{urllib.parse.quote(dom)}&output=json"
-    r = _fetch_cached("crtsh", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["crtsh"])
+    r = _fetch_cached("crtsh", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id, ttl=keyless_cache.DEFAULT_TTLS["crtsh"])
     # Spec V2 §5.1 : circuit-breaker crt.sh -> certspotter (HTTP 502/503/504 ou délai dépassé -> status 0)
     if not r["ok"] or not isinstance(r["json"], list):
         if r.get("status") in (502, 503, 504, 0):
-            return query_certspotter(dom, http_get=http_get, cache=cache, force_refresh=force_refresh, limit=limit)
+            return query_certspotter(dom, http_get=http_get, cache=cache, force_refresh=force_refresh, inv_id=inv_id, limit=limit)
         return []
     subs, seen = [], set()
     for entry in r["json"][:200]:
@@ -220,7 +226,7 @@ def query_crtsh(domain, http_get=None, cache=None, force_refresh=False, limit=25
 # ------------------------------------------------------------------------------
 # 3. Wayback Machine CDX
 # ------------------------------------------------------------------------------
-def query_wayback(domain_or_url, http_get=None, cache=None, force_refresh=False, limit=50):
+def query_wayback(domain_or_url, http_get=None, cache=None, force_refresh=False, limit=50, inv_id=None):
     dom = _root_domain(domain_or_url)
     if not dom:
         return []
@@ -229,7 +235,7 @@ def query_wayback(domain_or_url, http_get=None, cache=None, force_refresh=False,
         + urllib.parse.quote(dom)
         + "/*&output=json&collapse=urlkey&limit=150"
     )
-    r = _fetch_cached("wayback", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["wayback"])
+    r = _fetch_cached("wayback", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id, ttl=keyless_cache.DEFAULT_TTLS["wayback"])
     if not r["ok"] or not isinstance(r["json"], list) or len(r["json"]) < 2:
         return []
     out = []
@@ -252,19 +258,19 @@ def query_wayback(domain_or_url, http_get=None, cache=None, force_refresh=False,
 # ------------------------------------------------------------------------------
 # 4. RIPEstat (ASN / préfixe / pays / contact d'abus)
 # ------------------------------------------------------------------------------
-def query_ripestat(ip, http_get=None, cache=None, force_refresh=False):
+def query_ripestat(ip, http_get=None, cache=None, force_refresh=False, inv_id=None):
     ip = str(ip or "").strip()
     if not _IPV4_RE.match(ip):
         return []
     out = []
     url = f"https://stat.ripe.net/data/network-info/data.json?resource={urllib.parse.quote(ip)}"
-    r = _fetch_cached("ripestat", f"netinfo:{ip}", url, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    r = _fetch_cached("ripestat", f"netinfo:{ip}", url, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
     if r["ok"] and isinstance(r["json"], dict):
         d = (r["json"].get("data") or {})
         snippet = f"asn={d.get('asn')} prefix={d.get('prefix')} country={d.get('country')} resource={d.get('resource')}"
         out.append(_result("keyless_ripestat", "ip", ip, ip, f"RIPEstat network-info {ip}", snippet, 0.9, "RIPEstat", url))
     url2 = f"https://stat.ripe.net/data/abuse-contact-finder/data.json?resource={urllib.parse.quote(ip)}"
-    r2 = _fetch_cached("ripestat", f"abuse:{ip}", url2, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    r2 = _fetch_cached("ripestat", f"abuse:{ip}", url2, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
     if r2["ok"] and isinstance(r2["json"], dict):
         params = ((r2["json"].get("data") or {}).get("parameters") or {})
         abuse = ((r2["json"].get("data") or {}).get("abuse_contacts") or [])
@@ -281,7 +287,7 @@ def query_ripestat(ip, http_get=None, cache=None, force_refresh=False):
 DOH_RECORD_TYPES = ("A", "AAAA", "MX", "TXT", "NS")
 
 
-def query_doh(domain, http_get=None, cache=None, force_refresh=False, record_types=None):
+def query_doh(domain, http_get=None, cache=None, force_refresh=False, record_types=None, inv_id=None):
     dom = _root_domain(domain)
     if not dom:
         return []
@@ -291,7 +297,7 @@ def query_doh(domain, http_get=None, cache=None, force_refresh=False, record_typ
     for rtype in types:
         url = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(dom)}&type={rtype}"
         headers = {"Accept": "application/dns-json"}
-        r = _fetch_cached("doh", f"{dom}:{rtype}", url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["doh"])
+        r = _fetch_cached("doh", f"{dom}:{rtype}", url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id, ttl=keyless_cache.DEFAULT_TTLS["doh"])
         if not r["ok"] or not isinstance(r["json"], dict):
             continue
         for ans in (r["json"].get("Answer") or [])[:20]:
@@ -328,7 +334,7 @@ def query_doh(domain, http_get=None, cache=None, force_refresh=False, record_typ
 _OTX_TYPE_MAP = {"ip": "IPv4", "domain": "domain", "url": "URL", "email": "email", "hash": "FileHash-SHA256", "onion": "hostname"}
 
 
-def query_otx(observable_type, value, http_get=None, cache=None, force_refresh=False):
+def query_otx(observable_type, value, http_get=None, cache=None, force_refresh=False, inv_id=None):
     otx_type = _OTX_TYPE_MAP.get(str(observable_type or "").lower())
     val = str(value or "").strip()
     if not otx_type or not val:
@@ -337,7 +343,7 @@ def query_otx(observable_type, value, http_get=None, cache=None, force_refresh=F
     headers = {"Accept": "application/json"}
     if OTX_API_KEY:
         headers["X-OTX-API-KEY"] = OTX_API_KEY  # enrichissement optionnel, jamais requis
-    r = _fetch_cached("otx", f"{otx_type}:{val.lower()}", url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    r = _fetch_cached("otx", f"{otx_type}:{val.lower()}", url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
     if not r["ok"] or not isinstance(r["json"], dict):
         return []  # 401/403 sans clé -> aucun blocage
     d = r["json"]
@@ -399,17 +405,17 @@ def enrich_observable(
     for src in srcs:
         try:
             if src == "internetdb":
-                res = query_internetdb(val, http_get=http_get, cache=cache, force_refresh=force_refresh)
+                res = query_internetdb(val, http_get=http_get, cache=cache, force_refresh=force_refresh, inv_id=inv_id)
             elif src == "crtsh":
-                res = query_crtsh(val_dom, http_get=http_get, cache=cache, force_refresh=force_refresh)
+                res = query_crtsh(val_dom, http_get=http_get, cache=cache, force_refresh=force_refresh, inv_id=inv_id)
             elif src == "wayback":
-                res = query_wayback(val_dom or val, http_get=http_get, cache=cache, force_refresh=force_refresh)
+                res = query_wayback(val_dom or val, http_get=http_get, cache=cache, force_refresh=force_refresh, inv_id=inv_id)
             elif src == "ripestat":
-                res = query_ripestat(val, http_get=http_get, cache=cache, force_refresh=force_refresh)
+                res = query_ripestat(val, http_get=http_get, cache=cache, force_refresh=force_refresh, inv_id=inv_id)
             elif src == "doh":
-                res = query_doh(val_dom, http_get=http_get, cache=cache, force_refresh=force_refresh)
+                res = query_doh(val_dom, http_get=http_get, cache=cache, force_refresh=force_refresh, inv_id=inv_id)
             elif src == "otx":
-                res = query_otx(otype if otype != "url" else "url", val_dom if otype in ("email",) else val, http_get=http_get, cache=cache, force_refresh=force_refresh)
+                res = query_otx(otype if otype != "url" else "url", val_dom if otype in ("email",) else val, http_get=http_get, cache=cache, force_refresh=force_refresh, inv_id=inv_id)
             else:
                 res = []
         except Exception as exc:
@@ -455,7 +461,7 @@ async def enrich_many_async(observables, inv_id="", target="", **kwargs):
 # ==============================================================================
 
 # --- §5.1 : CertSpotter (repli circuit-breaker de crt.sh) ---
-def query_certspotter(domain, http_get=None, cache=None, force_refresh=False, limit=25):
+def query_certspotter(domain, http_get=None, cache=None, force_refresh=False, limit=25, inv_id=None):
     dom = _root_domain(domain)
     if not dom:
         return []
@@ -464,7 +470,7 @@ def query_certspotter(domain, http_get=None, cache=None, force_refresh=False, li
         + urllib.parse.quote(dom)
         + "&include_subdomains=true&expand=dns_names"
     )
-    r = _fetch_cached("certspotter", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    r = _fetch_cached("certspotter", dom, url, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
     if not r["ok"] or not isinstance(r["json"], list):
         return []
     subs, seen = [], set()
@@ -520,14 +526,14 @@ def build_dork_queries(entity_type: str, target: str) -> list:
     return [tpl.format(target=t) for tpl in tpls if t]
 
 
-def query_searxng_dorks(entity_type, target, searxng_url=None, http_get=None, cache=None, force_refresh=False, limit=20):
+def query_searxng_dorks(entity_type, target, searxng_url=None, http_get=None, cache=None, force_refresh=False, limit=20, inv_id=None):
     """Exécute les dorks via l'API JSON locale de SearXNG (§3.1, réseau interne uniquement)."""
     base = (searxng_url or SEARXNG_URL).rstrip("/")
     queries = build_dork_queries(entity_type, target)
     out = []
     for q in queries:
         url = f"{base}/search?q={urllib.parse.quote(q)}&format=json"
-        r = _fetch_cached("searxng_dorks", q.lower(), url, headers={"Accept": "application/json"}, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=1800)
+        r = _fetch_cached("searxng_dorks", q.lower(), url, headers={"Accept": "application/json"}, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id, ttl=1800)
         if not r["ok"] or not isinstance(r["json"], dict):
             continue
         for item in (r["json"].get("results") or [])[:limit]:
@@ -598,7 +604,7 @@ def extract_verification_tokens(txt: str) -> list:
     return [m.group(0) for m in VERIFICATION_TOKEN_RE.finditer(str(txt or ""))]
 
 
-def query_doh_txt_analysis(domain, http_get=None, cache=None, force_refresh=False):
+def query_doh_txt_analysis(domain, http_get=None, cache=None, force_refresh=False, inv_id=None):
     """DoH TXT analysés : MX provider, SPF (IP/plages/prestataires), jetons de vérification SaaS."""
     dom = _root_domain(domain)
     if not dom:
@@ -606,7 +612,7 @@ def query_doh_txt_analysis(domain, http_get=None, cache=None, force_refresh=Fals
     out = []
     url = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(dom)}&type=TXT"
     headers = {"Accept": "application/dns-json"}
-    r = _fetch_cached("doh_txt", dom, url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["doh"])
+    r = _fetch_cached("doh_txt", dom, url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id, ttl=keyless_cache.DEFAULT_TTLS["doh"])
     if not r["ok"] or not isinstance(r["json"], dict):
         return []
     txts = [str(a.get("data") or "").strip() for a in (r["json"].get("Answer") or []) if isinstance(a, dict)]
@@ -621,7 +627,7 @@ def query_doh_txt_analysis(domain, http_get=None, cache=None, force_refresh=Fals
     if tokens:
         out.append(_result("keyless_doh_txt", "domain", dom, dom, f"Jetons de vérification SaaS ({dom})", " | ".join(sorted(set(tokens))[:12]), 0.85, "DoH Cloudflare", url))
     url_mx = f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(dom)}&type=MX"
-    r2 = _fetch_cached("doh_txt", f"{dom}:MX", url_mx, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, ttl=keyless_cache.DEFAULT_TTLS["doh"])
+    r2 = _fetch_cached("doh_txt", f"{dom}:MX", url_mx, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id, ttl=keyless_cache.DEFAULT_TTLS["doh"])
     if r2["ok"] and isinstance(r2["json"], dict):
         for ans in (r2["json"].get("Answer") or [])[:10]:
             if isinstance(ans, dict):
@@ -633,12 +639,12 @@ def query_doh_txt_analysis(domain, http_get=None, cache=None, force_refresh=Fals
 
 
 # --- §5.4 : RIPEstat prefix-overview (ASN + détenteur officiel) ---
-def query_ripestat_prefix(ip, http_get=None, cache=None, force_refresh=False):
+def query_ripestat_prefix(ip, http_get=None, cache=None, force_refresh=False, inv_id=None):
     ip = str(ip or "").strip()
     if not _IPV4_RE.match(ip):
         return []
     url = f"https://stat.ripe.net/data/prefix-overview/data.json?resource={urllib.parse.quote(ip)}"
-    r = _fetch_cached("ripestat_prefix", ip, url, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    r = _fetch_cached("ripestat_prefix", ip, url, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
     if not r["ok"] or not isinstance(r["json"], dict):
         return []
     d = r["json"].get("data") or {}
@@ -656,12 +662,12 @@ def query_ripestat_prefix(ip, http_get=None, cache=None, force_refresh=False):
 
 
 # --- §5.5 : RDAP (IANA bootstrap public) — registrar, dates, NS ---
-def query_rdap(domain, http_get=None, cache=None, force_refresh=False):
+def query_rdap(domain, http_get=None, cache=None, force_refresh=False, inv_id=None):
     dom = _root_domain(domain)
     if not dom:
         return []
     url = f"https://rdap.org/domain/{urllib.parse.quote(dom)}"
-    r = _fetch_cached("rdap", dom, url, headers={"Accept": "application/rdap+json, application/json"}, cache=cache, http_get=http_get, force_refresh=force_refresh)
+    r = _fetch_cached("rdap", dom, url, headers={"Accept": "application/rdap+json, application/json"}, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
     if not r["ok"] or not isinstance(r["json"], dict):
         return []
     d = r["json"]
@@ -705,7 +711,7 @@ def _legal_headers():
     return {"User-Agent": LEGAL_UA, "Accept": "application/json"}
 
 
-def query_legal_registry(registry, query, http_get=None, cache=None, force_refresh=False):
+def query_legal_registry(registry, query, http_get=None, cache=None, force_refresh=False, inv_id=None):
     """Interroge un registre public sans clé API (header UA `xdptdr-osint-workbench/2.0`)."""
     reg = str(registry or "").strip().lower()
     q = str(query or "").strip()
@@ -713,7 +719,7 @@ def query_legal_registry(registry, query, http_get=None, cache=None, force_refre
         return []
     if reg == "gouv_entreprises":
         url = f"https://recherche-entreprises.api.gouv.fr/search?q={urllib.parse.quote(q)}"
-        r = _fetch_cached("legal_gouv", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        r = _fetch_cached("legal_gouv", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
         if not r["ok"] or not isinstance(r["json"], dict):
             return []
         out = []
@@ -737,7 +743,7 @@ def query_legal_registry(registry, query, http_get=None, cache=None, force_refre
             "https://bodacc-datadila.opendatasoft.com/api/explore/v2.1/catalog/datasets/annonces-commerciales/records?"
             + urllib.parse.urlencode({"where": f'search(registre,"{q}")', "limit": "20"})
         )
-        r = _fetch_cached("legal_bodacc", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        r = _fetch_cached("legal_bodacc", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
         if not r["ok"] or not isinstance(r["json"], dict):
             return []
         out = []
@@ -751,7 +757,7 @@ def query_legal_registry(registry, query, http_get=None, cache=None, force_refre
         return [x for x in out if x]
     if reg == "gleif":
         url = f"https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]={urllib.parse.quote(q)}"
-        r = _fetch_cached("legal_gleif", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        r = _fetch_cached("legal_gleif", q.lower(), url, headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
         if not r["ok"] or not isinstance(r["json"], dict):
             return []
         out = []
@@ -773,7 +779,7 @@ def query_legal_registry(registry, query, http_get=None, cache=None, force_refre
         return [x for x in out if x]
     if reg == "zefix":
         url = "https://www.zefix.admin.ch/ZefixPublicREST/api/v1/firm/search.json"
-        r = _fetch_cached("legal_zefix", q.lower(), url + "?" + urllib.parse.urlencode({"name": q}), headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh)
+        r = _fetch_cached("legal_zefix", q.lower(), url + "?" + urllib.parse.urlencode({"name": q}), headers=_legal_headers(), cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
         if not r["ok"] or not isinstance(r["json"], list):
             return []
         out = []
@@ -791,7 +797,7 @@ def query_legal_registry(registry, query, http_get=None, cache=None, force_refre
         # company_tickers.json (mapping nom -> CIK) puis submissions/CIK##########.json
         tickers_url = "https://www.sec.gov/files/company_tickers.json"
         headers = _legal_headers()
-        r = _fetch_cached("legal_sec", "tickers", tickers_url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh)
+        r = _fetch_cached("legal_sec", "tickers", tickers_url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
         if not r["ok"] or not isinstance(r["json"], dict):
             return []
         cik = ""
@@ -803,7 +809,7 @@ def query_legal_registry(registry, query, http_get=None, cache=None, force_refre
         if not cik:
             return []
         url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-        r2 = _fetch_cached("legal_sec", f"cik:{cik}", url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh)
+        r2 = _fetch_cached("legal_sec", f"cik:{cik}", url, headers=headers, cache=cache, http_get=http_get, force_refresh=force_refresh, inv_id=inv_id)
         if not r2["ok"] or not isinstance(r2["json"], dict):
             return []
         d = r2["json"]

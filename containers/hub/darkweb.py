@@ -529,7 +529,10 @@ def search_darkweb_service(
     cache = keyless_cache.get_cache()
     cache_key = f"svc2:{','.join(sorted(engines or []))}:{crawl_depth}:{max_results}:{q}"
     if not force_refresh:
-        hit = cache.get("darkweb", cache_key)
+        try:
+            hit = cache.get("darkweb", cache_key, inv_id=inv_id or None)
+        except Exception:
+            hit = None
         if hit and hit.get("ok") and hit.get("results"):
             stored = 0
             if ingest:
@@ -584,5 +587,9 @@ def search_darkweb_service(
         "invalid": ingest_res["invalid"],
         "warning": warning,
     }
-    cache.set("darkweb", cache_key, {k: out[k] for k in ("ok", "mode", "engine", "query", "engines", "results", "count")}, ttl=keyless_cache.DEFAULT_TTLS["darkweb"])
+    cache_payload = {k: out[k] for k in ("ok", "mode", "engine", "query", "engines", "results", "count")}
+    try:
+        cache.set("darkweb", cache_key, cache_payload, ttl=keyless_cache.DEFAULT_TTLS["darkweb"], inv_id=inv_id or None)
+    except Exception:
+        pass
     return out

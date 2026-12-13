@@ -22,6 +22,6 @@ COPY worker.py /opt/darkweb/worker.py
 
 EXPOSE 8094
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:8094/health || exit 1
+    CMD python3 -c 'import json,urllib.request; d=json.load(urllib.request.urlopen("http://127.0.0.1:8094/health", timeout=3)); raise SystemExit(0 if d.get("ok") and (d.get("tor_socks") or {}).get("up") else 1)'
 
 ENTRYPOINT ["python3", "/opt/darkweb/worker.py"]

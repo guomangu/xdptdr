@@ -32,6 +32,7 @@ from connectors import registry as connectors_registry
 import export_service
 import http_router
 import investigation_service
+import keyless_cache
 import mcp_server
 import pivot_playbooks
 import raw_extractor
@@ -3224,7 +3225,7 @@ def explain_investigation(inv_id=""):
     }
 
 
-def dispatch_mcp(payload):
+def dispatch_mcp(payload, actor="mcp_agent"):
     """Connecte les outils MCP aux fonctions réelles du Hub."""
 
     def _is_validated(f) -> bool:
@@ -3366,8 +3367,15 @@ def dispatch_mcp(payload):
         "osint_parse_entropy": _tool_parse_entropy,
         "osint_get_portrait": _tool_get_portrait,
     }
-    handlers.update(control_service.mcp_tool_handlers(actor="mcp_agent"))
+    handlers.update(control_service.mcp_tool_handlers(actor=str(actor or "mcp_agent")))
     return mcp_server.handle_mcp_request(payload, handlers, resources=control_service.mcp_resources())
+
+
+def initialize_runtime_storage():
+    """Initialize private Hub stores and migrate keyless cache before serving requests."""
+    apikeys._secure_data_dir()
+    vault.init_db()
+    keyless_cache.get_cache()
 
 
 class HubHandler(BaseHTTPRequestHandler):
@@ -3456,8 +3464,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
 
-    apikeys._secure_data_dir()
-    vault.init_db()
+    initialize_runtime_storage()
     server = ThreadingHTTPServer(("0.0.0.0", HUB_PORT), HubHandler)
     print(f"[osint-hub] Command Center listening on 0.0.0.0:{HUB_PORT}", flush=True)
     server.serve_forever()

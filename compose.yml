@@ -57,7 +57,10 @@ services:
     container_name: spiderfoot-osint
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
+      searxng:
+        condition: service_healthy
     environment:
       - SPIDERFOOT_DATA=/var/lib/spiderfoot
       - SPIDERFOOT_LOGS=/var/lib/spiderfoot/log
@@ -81,7 +84,14 @@ services:
       - ./.secrets/searxng.env
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python3, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8080/", timeout=3).close()']
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     environment:
       - SEARXNG_BASE_URL=http://127.0.0.1:${SEARXNG_PORT:-8080}/
       - SEARXNG_CONTACT_URL=mailto:osint@localhost
@@ -109,7 +119,14 @@ services:
     container_name: archivebox-osint
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, python3, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/", timeout=3).close()']
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
     environment:
       - ALLOWED_HOSTS=*
       - PUBLIC_INDEX=True
@@ -146,7 +163,8 @@ services:
     container_name: osint-hub
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
     environment:
       - HUB_PORT=8090
       - HUB_ALLOWED_ORIGINS=${HUB_ALLOWED_ORIGINS:-}
@@ -185,7 +203,8 @@ services:
     container_name: osint-socmint
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
     environment:
       - SOCMINT_PORT=8091
       - HTTP_PROXY=
@@ -208,7 +227,8 @@ services:
     container_name: osint-renderer
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
     environment:
       - RENDERER_PORT=8092
       - RENDERER_DATA_DIR=/data
@@ -238,7 +258,8 @@ services:
     container_name: osint-forensics
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
     environment:
       - FORENSICS_PORT=8093
       - FORENSICS_DATA_DIR=/data
@@ -265,7 +286,8 @@ services:
     container_name: osint-tor
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
     read_only: true
     tmpfs:
       - /tmp
@@ -282,8 +304,10 @@ services:
     container_name: osint-darkweb
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
-      - osint-tor
+      sentinel-dvpn:
+        condition: service_healthy
+      osint-tor:
+        condition: service_healthy
     environment:
       - DARKWEB_PORT=8094
       - TOR_SOCKS_URL=socks5h://127.0.0.1:9050
@@ -307,7 +331,8 @@ services:
     container_name: osint-netrecon
     network_mode: "service:sentinel-dvpn"
     depends_on:
-      - sentinel-dvpn
+      sentinel-dvpn:
+        condition: service_healthy
     environment:
       - NETRECON_PORT=8095
       - HTTP_PROXY=

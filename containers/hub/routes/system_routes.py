@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import apikeys
 import connector_result
+import control_service
 import darkweb
 import deep_sources
 from connectors import registry as connectors_registry
@@ -200,9 +201,39 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
     return False
 
 
+def _authorize_mcp_request(handler, payload):
+    scope = mcp_server.required_scope_for_request(payload)
+    has_origin = handler.headers.get("Origin") is not None or handler.headers.get("Referer") is not None
+    if has_origin and (
+        not http_router.request_origin_allowed(handler)
+        or not http_router.request_host_matches_origin(handler)
+    ):
+        handler._send_json({"ok": False, "error": "Origine MCP absente ou non autorisée."}, status=403)
+        return None
+
+    if scope is None and has_origin:
+        return {"actor": "same_origin_mcp_ui"}
+
+    # Originless protocol metadata is still authenticated. Private methods always
+    # require the tool/resource scope, even for a same-origin browser request.
+    required_scope = scope or "read_only"
+    auth = control_service.authorize(handler.headers, required_scope)
+    if not auth.get("ok") or not auth.get("token_id"):
+        handler._send_json({
+            "ok": False,
+            "error": "Token agent absent, invalide ou scope MCP insuffisant.",
+            "scope": required_scope,
+        }, status=403)
+        return None
+    return auth
+
+
 def handle_post(handler, parsed, body, A=None) -> bool:
     if parsed.path == "/api/mcp":
-        handler._send_json(A.dispatch_mcp(body))
+        auth = _authorize_mcp_request(handler, body)
+        if auth is None:
+            return True
+        handler._send_json(A.dispatch_mcp(body, actor=auth.get("actor", "mcp_agent")))
         return True
     if parsed.path == "/api/cache/clear":
         eng = str(body.get("engine", "")).strip()

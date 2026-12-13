@@ -709,7 +709,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        if parsed.path == "/":
+        if parsed.path == "/health":
+            self._send_json({"ok": True, "service": "sentinel-webui"})
+        elif parsed.path == "/":
             self._send_html(HTML_PAGE)
         elif parsed.path == "/api/status":
             self._send_json({

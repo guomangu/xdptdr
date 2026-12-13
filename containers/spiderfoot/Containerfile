@@ -30,5 +30,8 @@ RUN mkdir -p "${SPIDERFOOT_DATA}" "${SPIDERFOOT_LOGS}" "${SPIDERFOOT_CACHE}"
 
 EXPOSE 5001
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+    CMD curl -fsS --max-time 4 http://127.0.0.1:5001/scanlist >/dev/null || exit 1
+
 ENTRYPOINT ["python3"]
 CMD ["sf.py", "-l", "0.0.0.0:5001"]
