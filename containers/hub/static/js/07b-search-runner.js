@@ -51,6 +51,7 @@ async function fluxComplete(forceRelaunch = false) {
     return;
   }
   HubState.searchRunning = {target, startedAt: Date.now(), invId: HubState.invId || ''};
+  renderInvestigationOutcome({search_status: 'running', enrichment_status: 'pending', pending_enrichments: []}, 'running');
   renderSearchStatus();
   pushCmdLog(`investigate --target "${target}" --inv ${HubState.invId || 'nouveau'} --append ${newTokens.join(' + ') || '-'}`);
 
@@ -112,7 +113,13 @@ async function fluxComplete(forceRelaunch = false) {
       pollInvestigateUntilDone();
       return;
     }
-    if (!res.ok) { toast(res.error || 'Erreur lors de la recherche.'); pushCmdLog(`[WARN] ${res.error || 'erreur'}`); return; }
+    if (!res.ok) {
+      renderInvestigationOutcome({...res, search_status: res.search_status || 'degraded', enrichment_status: res.enrichment_status || 'degraded'}, 'degraded');
+      toast(res.error || 'Erreur lors de la recherche.');
+      pushCmdLog(`[WARN] ${res.error || 'erreur'}`);
+      return;
+    }
+    renderInvestigationOutcome(res);
     // Erreurs isolées côté serveur : la recherche a continué malgré tout (dossier sauvegardé)
     if (Array.isArray(res.errors) && res.errors.length) {
       pushCmdLog(`[WARN] ${res.errors.length} erreur(s) isolée(s), recherche poursuivie : ${res.errors.join(' | ')}`);
@@ -171,6 +178,7 @@ async function fluxComplete(forceRelaunch = false) {
     }
     refreshHealth();
   } catch (err) {
+    renderInvestigationOutcome({search_status: 'degraded', enrichment_status: 'degraded', errors: [err && err.message ? err.message : String(err)]}, 'degraded');
     pushCmdLog(`[WARN] Erreur réseau temporaire : ${err.message || err}`);
     toast('Erreur réseau temporaire — réessayez.');
   } finally {
@@ -181,6 +189,7 @@ async function fluxComplete(forceRelaunch = false) {
 
 function fluxNew() {
   HubState.invId = null;
+  renderInvestigationOutcome({search_status: 'not_run', enrichment_status: 'not_run'});
   HubState.invTarget = '';
   _termBrowserKind = 'flux';
   renderTermBrowserBar();
@@ -302,10 +311,20 @@ function renderSearchStatus() {
     if (badge) { badge.textContent = 'EN COURS'; badge.className = 'badge b-info'; }
     const lc = document.getElementById('live-scan-console');
     if (lc) lc.classList.add('open');
+    const consoleToggle = document.querySelector('.live-console-toggle');
+    if (consoleToggle && lc) consoleToggle.setAttribute('aria-expanded', String(lc.classList.contains('open')));
     const meta = document.getElementById('live-scan-meta');
     if (meta) meta.textContent = `Cible : ${r.target}`;
     const stopBtn = document.getElementById('btn-stop-live-scan');
-    if (stopBtn && !currentLinkedSfId) { stopBtn.disabled = false; stopBtn.textContent = '⏹️ Arrêter la recherche'; }
+    if (stopBtn && !currentLinkedSfId) {
+      stopBtn.disabled = true;
+      stopBtn.textContent = 'Aucun scan SpiderFoot actif';
+      stopBtn.title = 'La recherche principale ne peut pas être interrompue une fois lancée. Les recherches complémentaires et les scans SpiderFoot ont leur propre arrêt.';
+    } else if (stopBtn && currentLinkedSfId) {
+      stopBtn.disabled = false;
+      stopBtn.textContent = 'Arrêter le scan SpiderFoot';
+      stopBtn.title = 'Arrête le scan SpiderFoot lié, sans annuler la recherche principale.';
+    }
   } else {
     b.style.display = 'none';
     b.innerHTML = '';

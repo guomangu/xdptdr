@@ -14,9 +14,9 @@
           <select id="graph-inv-select" onchange="loadGraph()" title="Filtrer par dossier">
             <option value="">🌐 Tout le coffre (vue globale)</option>
           </select>
-          <label class="chk" title="Masquer les homonymes et le bruit lexical dans le graphe"><input type="checkbox" id="graph-signal-only" onchange="loadGraph()"> 🎯 Signal utile seul</label>
+          <label class="chk" title="Afficher uniquement les pistes classées prioritaires"><input type="checkbox" id="graph-signal-only" onchange="loadGraph()"> Pistes prioritaires</label>
           <button class="sec sm" onclick="loadGraph()">Actualiser</button>
-          <button class="sm" onclick="triggerAutoPivot(document.getElementById('graph-inv-select').value)">🔄 Auto-Pivot (+1)</button>
+          <button class="sm" onclick="triggerAutoPivot(document.getElementById('graph-inv-select').value)" title="Chercher à partir des informations déjà trouvées">🔄 Recherches complémentaires</button>
           <button class="sec sm" id="btn-merge-mode" onclick="toggleMergeMode()">🔗 Fusionner deux nœuds</button>
           <button class="sec sm" onclick="graphZoom(1.2)">＋</button>
           <button class="sec sm" onclick="graphZoom(0.82)">－</button>

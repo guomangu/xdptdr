@@ -356,8 +356,8 @@ function _renderPersonalInfoCard(t, isRejected, infoMap) {
 function _renderPersonalTreeList(tokens, isRejected, infoMap) {
   if (!tokens.length) {
     return `<div class="muted" style="font-size:0.8rem; padding:8px 4px;">${isRejected
-      ? 'Aucune information refusée pour le moment. Les faux positifs refusés apparaîtront ici (réversibles en 1 clic).'
-      : 'Aucune information validée pour le moment. Ajoutez une information dans la barre de recherche ou validez depuis le triage par rareté ci-dessus.'}</div>`;
+      ? 'Aucune information refusée pour le moment. Les pistes écartées apparaîtront ici et pourront être réintégrées.'
+      : 'Aucune information gardée pour le moment. Ajoutez une information dans la recherche ou gardez une piste à examiner ci-dessus.'}</div>`;
   }
   return _RARITY_TIERS.map(tierObj => {
     const group = tokens.filter(t => _normTier(t.tier) === tierObj.key);
@@ -429,17 +429,17 @@ function renderPersonalTree() {
         ${valListHtml}
         ${citesHtml}
         <div class="triage-actions">
-          <button type="button" class="btn-ok" onclick="triageValidate('${rk}')">✓ Valider</button>
-          <button type="button" class="btn-rej" onclick="triageReject('${rk}')">✕ Refuser</button>
-          <button type="button" class="btn-ghost" onclick="triageSkip('${esc(first.token)}')" title="Passer au suivant sans décider">» Passer</button>
+          <button type="button" class="btn-ok" aria-label="Garder cette information : ${esc(first.label)}" onclick="triageValidate('${rk}')">✓ Garder</button>
+          <button type="button" class="btn-rej" aria-label="Refuser cette information : ${esc(first.label)}" onclick="triageReject('${rk}')">✕ Refuser</button>
+          <button type="button" class="btn-ghost" onclick="triageSkip('${esc(first.token)}')" title="Afficher la piste suivante sans décider">» Passer</button>
           ${bs.host ? `<button type="button" class="btn-ghost" onclick="triageRejectDomain('${esc(bs.host)}')" title="Refuser tout le domaine racine ${esc(bs.host)}">✕ ${esc(bs.host)}</button>` : ''}
         </div>
       </div>`;
     }).join('');
     deckEl.innerHTML = `<div class="triage-deck">
       <div class="triage-deck-hdr">
-        <span class="triage-deck-title">Triage rapide — 1ᵉʳ résultat non validé par niveau de rareté <span class="badge b-info" style="margin-left:4px;">${pendingAll.length} en attente</span></span>
-        ${skippedSet.size > 0 ? `<button type="button" class="btn-ghost" onclick="triageResetSkipped()">↺ Réafficher ${skippedSet.size} passé(s)</button>` : ''}
+      <span class="triage-deck-title">Pistes à examiner — une proposition par catégorie <span class="badge b-info" style="margin-left:4px;">${pendingAll.length} en attente</span></span>
+      ${skippedSet.size > 0 ? `<button type="button" class="btn-ghost" onclick="triageResetSkipped()">↺ Réafficher les ${skippedSet.size} pistes passées</button>` : ''}
       </div>
       <div class="triage-grid">${cardsHtml}</div>
     </div>`;

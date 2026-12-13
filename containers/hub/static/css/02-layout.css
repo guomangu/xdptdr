@@ -199,6 +199,9 @@
   }
   .bottom-bar button .ric { font-size: 1.25rem; }
   .bottom-bar button.active { color: var(--accent); }
+  .bottom-bar button { min-width: 44px; min-height: 56px; }
+  .mobile-more-panel { display: none; }
+  .mobile-more-panel button[aria-current="page"] { color: var(--accent); outline: 1px solid var(--accent); }
 
   /* Trois zones explicites : ajout / termes recherchés / termes refusés */
   .token-zone { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 7px; }
@@ -408,5 +411,14 @@
   .dossier-more-tags summary, .dossier-excl-tags summary { cursor: pointer; font-size: 0.74rem; color: var(--muted); list-style: none; }
   .dossier-notes { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06); }
   .dossier-notes summary { cursor: pointer; font-size: 0.76rem; color: var(--muted); font-weight: 600; }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      scroll-behavior: auto !important;
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
 
 

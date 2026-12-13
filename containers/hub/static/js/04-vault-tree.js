@@ -198,7 +198,7 @@ function renderRecursiveTree(containerId, treeRoots, opts = {}) {
       }
       if (node.primary_target) {
         const pk = regData(node.primary_target);
-        actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();pivotTarget(_actionStore.get('${pk}'))">🔄 Auto-Pivot</button>`;
+        actionsHtml += `<button class="sec sm" onclick="event.stopPropagation();pivotTarget(_actionStore.get('${pk}'))" title="Chercher à partir de cette information">🔄 Rechercher à partir de cette piste</button>`;
       }
     } else if (node.depth >= 2 && node.urls && node.urls.length) {
       const bk = regData({urls: node.urls, invId, target});

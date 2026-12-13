@@ -225,9 +225,20 @@ function switchTab(name, btnOrOpts) {
   _clearTabActivity(targetTab);
 
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-  document.querySelectorAll('.tab-btn, .rail-btn, .bottom-bar button').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-btn, .rail-btn, .bottom-bar button, .mobile-more-panel button').forEach(b => b.classList.remove('active'));
   const panel = document.getElementById('tab-' + targetTab);
   if (panel) panel.classList.add('active');
+  document.querySelectorAll('.rail-btn[data-tab], .bottom-bar button[data-tab], .mobile-more-panel button[data-tab]').forEach(navButton => {
+    if (navButton.getAttribute('data-tab') === targetTab) navButton.setAttribute('aria-current', 'page');
+    else navButton.removeAttribute('aria-current');
+  });
+  const isMobileMenuView = !document.querySelector(`.bottom-bar button[data-tab="${CSS.escape(targetTab)}"]`);
+  const mobileMoreButton = document.getElementById('btn-mobile-more');
+  if (mobileMoreButton) {
+    if (isMobileMenuView) mobileMoreButton.setAttribute('aria-current', 'page');
+    else mobileMoreButton.removeAttribute('aria-current');
+  }
+  if (typeof closeMobileMore === 'function') closeMobileMore(!!(btn && btn.closest && btn.closest('.mobile-more-panel')));
   const targetBtn = btn || document.querySelector(`.tab-btn[data-tab="${targetTab}"]`);
   if (targetBtn) targetBtn.classList.add('active');
   document.querySelectorAll(`.rail-btn[data-tab="${targetTab}"]`).forEach(b => b.classList.add('active'));
