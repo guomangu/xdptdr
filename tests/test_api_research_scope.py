@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from unittest import mock
 
 
@@ -25,6 +25,23 @@ import investigation_service
 SYNTHETIC_TARGET = "Aster Example née le 23/04/1991"
 SYNTHETIC_URL = "https://directory.example.invalid/profile/aster-example.pdf"
 SYNTHETIC_QUERY = "Aster Example 23/04/1991"
+SYNTHETIC_DOB_INPUTS = (
+    "23/04/1991",
+    "1991-04-23",
+    "23 avril 1991",
+    "April 23, 1991",
+)
+SYNTHETIC_DOB_QUERY_FORMS = (
+    "1991-04-23",
+    "23/04/1991",
+    "23/4/1991", "23-4-1991", "23.4.1991",
+    "23-04-1991", "23.04.1991",
+    "23 April 1991",
+    "April 23, 1991",
+    "23 avril 1991",
+)
+SEARXNG_ENGINE_ALLOWLIST = ("google cse", "duckduckgo", "braveapi", "mojeek", "startpage")
+SYNTHETIC_ENGINE_SELECTION = ["google cse", "braveapi", "startpage"]
 
 
 class _RouteCaptureHandler:
@@ -107,6 +124,21 @@ class TestSyntheticResearchScope(unittest.TestCase):
         self.assertEqual(len(handler.responses), 1)
         return handler.responses[0]
 
+    def _mcp_investigate(self, arguments, req_id=50):
+        return self.app.dispatch_mcp({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {"name": "osint_investigate", "arguments": arguments},
+        })
+
+    @staticmethod
+    def _mcp_tool_payload(response):
+        result = response.get("result") or {}
+        if result.get("isError"):
+            return {"ok": False, "error": result.get("content", [{}])[0].get("text", "")}
+        return json.loads(result["content"][0]["text"])
+
     def _stub_external_launchers(self, stack, calls):
         """Replace all task starters with spies so a test cannot reach services."""
         import keyless_providers
@@ -174,7 +206,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["enrichment_controls"], {
-            "searxng": {"requested": True, "status": payload["search_status"]},
+            "searxng": {"requested": True, "status": payload["search_status"], "engines": []},
             "external_enrichments": {"requested": True, "status": "enabled"},
             "automatic_tasks_suppressed": [],
         })
@@ -213,6 +245,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
         self.assertEqual(controls["searxng"], {
             "requested": True,
             "status": payload["search_status"],
+            "engines": [],
         })
         self.assertEqual(controls["external_enrichments"], {
             "requested": False,
@@ -262,6 +295,188 @@ class TestSyntheticResearchScope(unittest.TestCase):
                     self.assertEqual(
                         perform.call_args.kwargs["run_external_enrichments"], expected_external
                     )
+
+    def test_rest_engines_absent_empty_and_allowed_values_reach_unified_and_response(self):
+        engine_cases = (
+            ("absent", None, []),
+            ("empty", [], []),
+            ("selected", SYNTHETIC_ENGINE_SELECTION, SYNTHETIC_ENGINE_SELECTION),
+        )
+        for case_name, supplied, expected in engine_cases:
+            with self.subTest(case=case_name):
+                calls = []
+                with ExitStack() as stack:
+                    self._stub_external_launchers(stack, calls)
+                    unified = mock.Mock(return_value=self._synthetic_search_result())
+                    stack.enter_context(mock.patch.object(self.app, "run_unified_searxng", unified))
+                    stack.enter_context(mock.patch.object(
+                        self.app.taxonomy, "classify_and_tag", return_value=self._classification()
+                    ))
+
+                    body = {
+                        "target": SYNTHETIC_TARGET,
+                        "run_external_enrichments": False,
+                    }
+                    if supplied is not None:
+                        body["searxng_engines"] = list(supplied)
+                    status, payload = self._post_investigate(body)
+
+                self.assertEqual(status, 200, payload)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(calls, [], f"limited mode started non-search work: {calls!r}")
+                unified.assert_called_once()
+                self.assertEqual(unified.call_args.kwargs["searxng_engines"], expected)
+                self.assertEqual(payload["enrichment_controls"]["searxng"]["engines"], expected)
+
+    def test_rest_allowed_engine_list_reaches_delta_and_response(self):
+        calls = []
+        inv_id = "synthetic-engine-delta"
+        self.app.save_investigations([{
+            "id": inv_id,
+            "name": "Synthetic Aster Example",
+            "target": SYNTHETIC_TARGET,
+            "target_type": "person",
+            "searxng_queries": [],
+            "searxng_results": [],
+            "entities": {},
+        }])
+        with ExitStack() as stack:
+            self._stub_external_launchers(stack, calls)
+            delta_result = dict(self._synthetic_search_result(), delta=True)
+            delta = mock.Mock(return_value=delta_result)
+            stack.enter_context(mock.patch.object(self.app, "run_delta_searxng", delta))
+
+            status, payload = self._post_investigate({
+                "target": SYNTHETIC_TARGET,
+                "inv_id": inv_id,
+                "append_tokens": ["synthetic-new-token"],
+                "run_external_enrichments": False,
+                "searxng_engines": list(SEARXNG_ENGINE_ALLOWLIST),
+            })
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["incremental"])
+        self.assertEqual(calls, [], f"limited delta started non-search work: {calls!r}")
+        delta.assert_called_once()
+        self.assertEqual(delta.call_args.kwargs["searxng_engines"], list(SEARXNG_ENGINE_ALLOWLIST))
+        self.assertEqual(
+            payload["enrichment_controls"]["searxng"]["engines"],
+            list(SEARXNG_ENGINE_ALLOWLIST),
+        )
+
+    def test_mcp_engines_schema_defaults_and_selection_are_forwarded(self):
+        listed = self.app.dispatch_mcp({"jsonrpc": "2.0", "id": 51, "method": "tools/list"})
+        tool = next(
+            item for item in listed["result"]["tools"]
+            if item["name"] == "osint_investigate"
+        )
+        schema = tool["inputSchema"]
+        self.assertIn("searxng_engines", schema["properties"])
+        self.assertNotIn("searxng_engines", schema.get("required", []))
+        engine_schema = schema["properties"]["searxng_engines"]
+        self.assertEqual(engine_schema["type"], "array")
+        self.assertEqual(engine_schema["items"]["type"], "string")
+        self.assertCountEqual(engine_schema["items"]["enum"], SEARXNG_ENGINE_ALLOWLIST)
+        self.assertEqual(engine_schema["maxItems"], 5)
+        self.assertIs(engine_schema["uniqueItems"], True)
+        self.assertEqual(engine_schema.get("default"), [])
+
+        cases = (
+            ({"target": SYNTHETIC_TARGET}, []),
+            ({"target": SYNTHETIC_TARGET, "searxng_engines": []}, []),
+            ({"target": SYNTHETIC_TARGET, "searxng_engines": SYNTHETIC_ENGINE_SELECTION}, SYNTHETIC_ENGINE_SELECTION),
+        )
+        with mock.patch.object(self.app, "perform_investigation", return_value={"ok": True}) as perform:
+            for req_id, (arguments, expected) in enumerate(cases, start=52):
+                with self.subTest(arguments=arguments):
+                    response = self._mcp_investigate(arguments, req_id=req_id)
+                    self.assertNotIn("error", response)
+                    self.assertTrue(self._mcp_tool_payload(response)["ok"])
+                    self.assertEqual(perform.call_args.kwargs["searxng_engines"], expected)
+
+    def test_rest_and_mcp_reject_invalid_engine_selections(self):
+        invalid_selections = (
+            ("null", None),
+            ("scalar", "google cse"),
+            ("unknown", ["not-a-searx-engine"]),
+            ("duplicate", ["braveapi", "braveapi"]),
+            ("over-limit", [*SEARXNG_ENGINE_ALLOWLIST, "google cse"]),
+        )
+        for case_name, selection in invalid_selections:
+            with self.subTest(route="REST", case=case_name):
+                with mock.patch.object(self.app, "perform_investigation") as perform:
+                    status, payload = self._post_investigate({
+                        "target": SYNTHETIC_TARGET,
+                        "run_external_enrichments": False,
+                        "searxng_engines": selection,
+                    })
+                self.assertEqual(status, 400, payload)
+                self.assertFalse(payload["ok"])
+                perform.assert_not_called()
+
+            with self.subTest(route="MCP", case=case_name):
+                with mock.patch.object(self.app, "perform_investigation") as perform:
+                    response = self._mcp_investigate({
+                        "target": SYNTHETIC_TARGET,
+                        "searxng_engines": selection,
+                    }, req_id=70)
+                result = self._mcp_tool_payload(response)
+                self.assertFalse(result["ok"], result)
+                perform.assert_not_called()
+
+    def test_unified_and_delta_send_google_cse_engine_name_verbatim(self):
+        searx = mock.Mock(return_value={
+            "ok": True,
+            "results": [],
+            "unresponsive_engines": [],
+        })
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                self.app, "build_osint_queries", return_value=[SYNTHETIC_QUERY]
+            ))
+            stack.enter_context(mock.patch.object(
+                self.app, "sanitize_person_queries", side_effect=lambda queries, _target: list(queries)
+            ))
+            stack.enter_context(mock.patch.object(self.app, "searxng_search", searx))
+
+            self.app.run_unified_searxng(
+                SYNTHETIC_TARGET, searxng_engines=["google cse"]
+            )
+            unified_engines = searx.call_args.kwargs["engines"]
+            searx.reset_mock()
+
+            self.app.run_delta_searxng(
+                SYNTHETIC_TARGET,
+                ["synthetic-new-token"],
+                SYNTHETIC_TARGET,
+                preset="general",
+                searxng_engines=["google cse"],
+            )
+            delta_engines = searx.call_args.kwargs["engines"]
+
+        self.assertEqual(unified_engines, "google cse")
+        self.assertEqual(delta_engines, "google cse")
+
+    def test_google_cse_engine_is_url_encoded_verbatim_without_network(self):
+        with mock.patch.object(self.app, "http_json", return_value={
+            "ok": True,
+            "status": 200,
+            "json": {"results": [], "unresponsive_engines": []},
+        }) as request, mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation") as rotate:
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                engines="google cse",
+                force_refresh=True,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertTrue(result["ok"])
+        request_url = request.call_args.args[0]
+        self.assertEqual(parse_qs(urlsplit(request_url).query)["engines"], ["google cse"])
+        self.assertIn("engines=google+cse", request_url)
+        rotate.assert_not_called()
 
     def test_limited_mode_429_and_503_are_single_searx_requests_without_sentinel_rotation(self):
         for rate_status in (429, 503):
@@ -331,59 +546,62 @@ class TestSyntheticDobScopedQueries(unittest.TestCase):
         importlib.reload(vault)
         importlib.reload(app)
 
-    def test_valid_dob_is_retained_raw_and_iso_in_every_general_query(self):
-        queries = investigation_service.build_osint_queries(SYNTHETIC_TARGET, preset="general")
-
-        self.assertGreaterEqual(len(queries), 3)
+    def _assert_every_query_has_all_synthetic_dob_forms(self, queries):
+        self.assertTrue(queries, "expected person search queries")
         for query in queries:
+            query_folded = query.casefold()
+            missing = [form for form in SYNTHETIC_DOB_QUERY_FORMS if form.casefold() not in query_folded]
             with self.subTest(query=query):
-                self.assertIn("23/04/1991", query)
-                self.assertIn("1991-04-23", query)
-        self.assertFalse(
-            any("aster" in query.lower() and "example" in query.lower() and
-                "23/04/1991" not in query and "1991-04-23" not in query
-                for query in queries),
-            f"DOB-free person query leaked into the plan: {queries!r}",
-        )
+                self.assertEqual(missing, [], f"DOB forms missing from query: {missing!r}")
+
+    def test_dob_input_spellings_expand_into_every_general_person_query(self):
+        for dob_input in SYNTHETIC_DOB_INPUTS:
+            with self.subTest(dob_input=dob_input):
+                target = f"Aster Example née le {dob_input}"
+                queries = investigation_service.build_osint_queries(target, preset="general")
+                self.assertGreaterEqual(len(queries), 3)
+                self._assert_every_query_has_all_synthetic_dob_forms(queries)
 
     def test_empty_unified_results_keep_raw_and_iso_dob_in_every_fallback_query(self):
-        calls = []
+        for dob_input in SYNTHETIC_DOB_INPUTS:
+            with self.subTest(dob_input=dob_input):
+                calls = []
 
-        def empty_search(query, **kwargs):
-            calls.append((query, kwargs))
-            return {"ok": True, "results": [], "unresponsive_engines": []}
+                def empty_search(query, **kwargs):
+                    calls.append((query, kwargs))
+                    return {"ok": True, "results": [], "unresponsive_engines": []}
 
-        with mock.patch.object(self.app, "searxng_search", side_effect=empty_search):
-            result = self.app.run_unified_searxng(SYNTHETIC_TARGET)
+                target = f"Aster Example née le {dob_input}"
+                with mock.patch.object(self.app, "searxng_search", side_effect=empty_search):
+                    result = self.app.run_unified_searxng(target)
 
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["search_status"], "no_results")
-        self.assertGreater(len(calls), 1, "empty results should exercise the controlled fallback")
-        self.assertCountEqual([query for query, _ in calls], result["queries"])
-        for query, _kwargs in calls:
-            with self.subTest(query=query):
-                self.assertIn("23/04/1991", query)
-                self.assertIn("1991-04-23", query)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["search_status"], "no_results")
+                self.assertTrue(result["fallback_used"])
+                self.assertGreater(len(calls), 3, "empty results should exercise initial and fallback queries")
+                self.assertCountEqual([query for query, _ in calls], result["queries"])
+                self._assert_every_query_has_all_synthetic_dob_forms([query for query, _ in calls])
 
     def test_empty_delta_dob_fallback_keeps_raw_and_iso_date(self):
-        calls = []
+        for dob_input in SYNTHETIC_DOB_INPUTS:
+            with self.subTest(dob_input=dob_input):
+                calls = []
 
-        def empty_search(query, **kwargs):
-            calls.append(query)
-            return {"ok": True, "results": [], "unresponsive_engines": []}
+                def empty_search(query, **kwargs):
+                    calls.append(query)
+                    return {"ok": True, "results": [], "unresponsive_engines": []}
 
-        full_target = f"{SYNTHETIC_TARGET}"
-        with mock.patch.object(self.app, "searxng_search", side_effect=empty_search):
-            result = self.app.run_delta_searxng(
-                SYNTHETIC_TARGET, ["Nova"], full_target, preset="general"
-            )
+                target = f"Aster Example née le {dob_input}"
+                with mock.patch.object(self.app, "searxng_search", side_effect=empty_search):
+                    result = self.app.run_delta_searxng(
+                        target, ["synthetic-new-token"], target, preset="general"
+                    )
 
-        self.assertTrue(result["queries"])
-        fallback_query = result["queries"][-1]
-        self.assertIn("Nova", fallback_query)
-        self.assertIn("23/04/1991", fallback_query)
-        self.assertIn("1991-04-23", fallback_query)
-        self.assertEqual(calls, result["queries"])
+                self.assertEqual(len(result["queries"]), 1)
+                fallback_query = result["queries"][-1]
+                self.assertIn("synthetic-new-token", fallback_query)
+                self.assertEqual(calls, result["queries"])
+                self._assert_every_query_has_all_synthetic_dob_forms([fallback_query])
 
     def test_delta_query_fallback_still_works_for_synthetic_person_without_dob(self):
         calls = []
