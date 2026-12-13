@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T12:10:11+01:00_
+_Dernière mise à jour : 2026-12-13T12:25:58+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T11:52:30+01:00)
-  - Résultats live toujours vides: quatre moteurs (Google CSE, DuckDuckGo, Mojeek, Startpage) ont été actifs au préflight mais ont chacun répondu degraded avec zéro source; aucun contact attribué. GitHub vient d’être ajouté à l’allowlist mais n’a pas été essayé live. Stack et données temporaires nettoyées; aucun volume persistant ou secret lu. Reprise avec une recherche GitHub strictement nom complet + DOB et/ou un ancrage public de l’utilisateur (employeur/domaine, ville ou profil public) pour éviter les homonymes.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T12:25:58+01:00)
+  - Après correction des ancres, essai API GitHub seul via tunnel validé, target strict nom complet + DOB + développeur web + Colmar 68000; preflight actif, enrichissements externes off. HTTP 200, état degraded, 6 requêtes, 0 résultat source; aucun contact attribué. Aucun autre moteur sollicité pendant cet essai. Conteneurs/tags/tempdir temporaires supprimés et worktrees propres. Poursuivre par une recherche unique sur les quatre moteurs généralistes précédemment actifs, avec les mêmes ancres et bornes, puis réévaluer les limites.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
