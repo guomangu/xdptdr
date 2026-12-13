@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T20:11:59+01:00_
+_Dernière mise à jour : 2026-12-13T20:24:12+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T20:11:59+01:00)
-  - Le scan par curseur a inspecté 200 nœuds et confirmé un candidat gratuit explicite, sans exposer son identifiant. Prochaine étape: valider un runtime isolé, le tunnel et le kill switch avant d’envoyer toute requête personnelle. Aucun nœud n’a encore été connecté.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T20:24:12+01:00)
+  - Le scan a confirmé un candidat gratuit. Le kill switch OUTPUT DROP est désormais réellement testé dans un réseau isolé et bloque le trafic synthétique hors allowlist. L’entrypoint Sentinel n’a pas répondu au healthcheck et TUN reste non testé; diagnostiquer le démarrage avant toute connexion/recherche personnelle.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
@@ -48,5 +48,7 @@ _Dernière mise à jour : 2026-12-13T20:11:59+01:00_
   - GET unique vers Validatus, limit=10/offset=0: HTTP 200 application/json; clés de premier niveau nodes,pagination; nodes_count=10; pagination next_key:string non vide et total:string de valeur numérique 0. Le total contradictoire confirme la cause du rejet interne; la doc officielle indique que total ne doit être demandé qu’avec count_total. Aucun node/address/remote/prix/cursor ou JSON brut divulgué; pas de retry/fallback/code modifié dans ce jalon.
 - [x] **Phase 2q — Ignorer le total LCD non sollicité** (`DONE` — 2026-12-13T20:09:59+01:00)
   - Le parseur ne lit/valide/stocke plus pagination.total car count_total n’est pas demandé. next_key pilote la continuation; l’offset sert de repli dans le segment et une page pleine au plafond sans key échoue fermé. Tests Sentinel/Hub 50/50, CI 206/206, py_compile et diff-check passent. Aucun appel live.
-- [ ] **Phase 2r — Vérifier tunnel et kill switch dans un runtime isolé** (`IN_PROGRESS` — 2026-12-13T20:11:59+01:00)
-  - Avant toute recherche d’identité, confirmer qu’un runtime conteneur isolé peut démarrer avec l’interface TUN/NET_ADMIN, que le kill switch `OUTPUT DROP` bloque réellement les sorties hors VPN, que le tunnel Sentinel est établi et que seule la route tunnel atteint le réseau. Utiliser uniquement des checks de connectivité sans identité et les checks IP/route/DNS; ne jamais lancer le moteur OSINT. Si le runtime isolé ne peut pas être créé, ne pas tenter de connexion; documenter le blocage et sa condition de reprise.
+- [-] **Phase 2r — Vérifier tunnel et kill switch dans un runtime isolé** (`BLOCKED` — 2026-12-13T20:24:12+01:00)
+  - Cause: le probe synthétique avec NET_ADMIN a validé OUTPUT DROP, loopback permis et egress non allowlisté bloqué, mais l’entrypoint complet n’a pas répondu au healthcheck après 12 s avec réseau none, AUTO_CONNECT_VPN=false et CLI stub; /dev/net/tun n’a pas été monté/testé. Aucun nœud connecté. Condition de reprise: diagnostiquer le healthcheck sans logs bruts, démarrer l’UI dans le runtime isolé et valider TUN ainsi que le tunnel/route avant une recherche personnelle.
+- [ ] **Phase 2s — Diagnostiquer le démarrage Sentinel sans logs bruts** (`IN_PROGRESS` — 2026-12-13T20:24:12+01:00)
+  - Inspecter statiquement l’entrypoint, le serveur UI et le healthcheck Compose; reproduire en réseau none avec auto-connexion désactivée et CLI stub. Déterminer le stade qui bloque en ne rapportant que PID/exit/status/étape contrôlée, jamais logs ni sortie brute. Corriger le démarrage avec tests si défaut local; vérifier nettoyage des conteneurs. Aucun montage/TUN ou connexion node avant healthcheck; aucune donnée personnelle, Hub/SearXNG ou trafic externe.
