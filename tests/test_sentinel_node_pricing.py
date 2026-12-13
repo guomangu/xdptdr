@@ -1427,6 +1427,21 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
 
 class VPNGateProfileSanitizerTests(unittest.TestCase):
     CANDIDATE_IP = "8.8.8.8"
+    PROFILE_REJECTION_KINDS = {
+        "none",
+        "base64_invalid",
+        "utf8_invalid",
+        "candidate_invalid",
+        "remote_invalid",
+        "remote_candidate_mismatch",
+        "directive_rejected",
+        "inline_invalid",
+        "size_limit",
+        "required_fields_missing",
+        "configuration_invalid",
+        "internal_error",
+        "cleanup_failed",
+    }
 
     @classmethod
     def base_profile(cls):
@@ -1481,10 +1496,14 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
             self.encode_profile(profile), candidate_ip
         )
 
-    def assert_profile_rejected(self, profile, candidate_ip=None):
+    def assert_profile_rejected(self, profile, candidate_ip=None, expected_kind=None):
         with self.assertRaises(webui.VPNGateProfileError) as caught:
             self.sanitize(profile, candidate_ip)
         message = str(caught.exception)
+        self.assertIn(caught.exception.kind, self.PROFILE_REJECTION_KINDS)
+        if expected_kind is not None:
+            self.assertEqual(caught.exception.kind, expected_kind)
+        self.assertEqual(message, "VPN Gate profile rejected")
         self.assertNotIn("synthetic-profile-marker", message)
         self.assertNotIn("8.8.8.8", message)
         self.assertNotIn("/tmp/", message)
@@ -1618,28 +1637,34 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
                 profile = self.base_profile().replace(
                     "nobind\n", f"nobind\n{directive}\n"
                 )
-                self.assert_profile_rejected(profile)
+                self.assert_profile_rejected(
+                    profile, expected_kind="directive_rejected"
+                )
 
     def test_remote_must_be_single_public_ipv4_matching_candidate(self):
         invalid_remotes = (
-            "vpn.synthetic.invalid 1194",
-            "127.0.0.1 1194",
-            "10.20.30.40 1194",
-            "169.254.10.20 1194",
-            "192.0.2.44 1194",
-            "1.1.1.1 1194",
-            "8.8.8.8 0",
-            "8.8.8.8 65536",
-            "8.8.8.8 1194 remote-random-hostname",
+            ("vpn.synthetic.invalid 1194", "remote_invalid"),
+            ("127.0.0.1 1194", "remote_invalid"),
+            ("10.20.30.40 1194", "remote_invalid"),
+            ("169.254.10.20 1194", "remote_invalid"),
+            ("192.0.2.44 1194", "remote_invalid"),
+            ("1.1.1.1 1194", "remote_candidate_mismatch"),
+            ("8.8.8.8 0", "remote_invalid"),
+            ("8.8.8.8 65536", "remote_invalid"),
+            ("8.8.8.8 1194 remote-random-hostname", "remote_invalid"),
         )
-        for remote in invalid_remotes:
+        for remote, expected_kind in invalid_remotes:
             with self.subTest(remote_class=remote.split()[0]):
                 profile = self.base_profile().replace(
                     f"remote {self.CANDIDATE_IP} 1194", f"remote {remote}"
                 )
-                self.assert_profile_rejected(profile)
+                self.assert_profile_rejected(profile, expected_kind=expected_kind)
 
-        self.assert_profile_rejected(self.base_profile(), candidate_ip="192.168.0.4")
+        self.assert_profile_rejected(
+            self.base_profile(),
+            candidate_ip="192.168.0.4",
+            expected_kind="candidate_invalid",
+        )
 
     def test_duplicate_or_ambiguous_options_and_inline_blocks_are_rejected(self):
         ca_block = (
@@ -1670,12 +1695,130 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
                 self.assert_profile_rejected(profile)
 
     def test_malformed_base64_and_utf8_errors_are_generic(self):
-        for profile_b64 in ("not-base64*", self.encode_profile(b"\xff\xfe")):
-            with self.subTest(profile_kind="invalid-encoding"):
+        cases = (
+            ("not-base64*", "base64_invalid"),
+            (self.encode_profile(b"\xff\xfe"), "utf8_invalid"),
+        )
+        for profile_b64, expected_kind in cases:
+            with self.subTest(profile_kind=expected_kind):
                 with self.assertRaises(webui.VPNGateProfileError) as caught:
                     webui._sanitize_vpngate_profile(profile_b64, self.CANDIDATE_IP)
+                self.assertEqual(caught.exception.kind, expected_kind)
                 self.assertNotIn(profile_b64, str(caught.exception))
                 self.assertNotIn("8.8.8.8", str(caught.exception))
+
+    def test_candidate_remote_directive_inline_and_size_reasons_are_stable(self):
+        cases = (
+            ("candidate", self.base_profile(), "192.168.0.4", "candidate_invalid"),
+            (
+                "remote",
+                self.base_profile().replace(
+                    f"remote {self.CANDIDATE_IP} 1194", "remote vpn.synthetic.invalid 1194"
+                ),
+                self.CANDIDATE_IP,
+                "remote_invalid",
+            ),
+            (
+                "mismatch",
+                self.base_profile().replace(
+                    f"remote {self.CANDIDATE_IP} 1194", "remote 1.1.1.1 1194"
+                ),
+                self.CANDIDATE_IP,
+                "remote_candidate_mismatch",
+            ),
+            (
+                "unknown-directive",
+                self.base_profile().replace(
+                    "nobind\n", "nobind\nsynthetic-unknown-option marker\n"
+                ),
+                self.CANDIDATE_IP,
+                "directive_rejected",
+            ),
+            (
+                "executable-directive",
+                self.base_profile().replace("nobind\n", "nobind\nplugin synthetic-plugin\n"),
+                self.CANDIDATE_IP,
+                "directive_rejected",
+            ),
+            (
+                "inline-crypto",
+                self.base_profile().replace("Y2E=\n", "%%%\n", 1),
+                self.CANDIDATE_IP,
+                "inline_invalid",
+            ),
+            (
+                "size-limit",
+                self.base_profile() + "#" + "x" * webui.VPNGATE_OVPN_MAX_LINE_BYTES + "\n",
+                self.CANDIDATE_IP,
+                "size_limit",
+            ),
+        )
+        for label, profile, candidate_ip, expected_kind in cases:
+            with self.subTest(label=label):
+                self.assert_profile_rejected(
+                    profile,
+                    candidate_ip=candidate_ip,
+                    expected_kind=expected_kind,
+                )
+
+    def test_missing_required_fields_and_ambiguous_configuration_are_distinguished(self):
+        missing_fields = (
+            self.base_profile().replace(
+                f"remote {self.CANDIDATE_IP} 1194\n", ""
+            ),
+            self.base_profile().replace(
+                "<ca>\n"
+                "-----BEGIN CERTIFICATE-----\n"
+                "Y2E=\n"
+                "-----END CERTIFICATE-----\n"
+                "</ca>\n",
+                "",
+            ),
+        )
+        for profile in missing_fields:
+            with self.subTest(profile_size=len(profile)):
+                self.assert_profile_rejected(
+                    profile, expected_kind="required_fields_missing"
+                )
+
+        ambiguous_profiles = (
+            self.base_profile().replace("proto udp\n", "proto udp\nproto tcp-client\n"),
+            self.base_profile().replace("client\n", "client\ntls-client\n", 1),
+            self.base_profile().replace(
+                "nobind\n", "nobind\nport 1194\n"
+            ),
+            self.base_profile().replace(
+                "<key>\n"
+                "-----BEGIN PRIVATE KEY-----\n"
+                "a2V5\n"
+                "-----END PRIVATE KEY-----\n"
+                "</key>\n",
+                "",
+            ),
+        )
+        for profile in ambiguous_profiles:
+            with self.subTest(profile_size=len(profile)):
+                self.assert_profile_rejected(
+                    profile, expected_kind="configuration_invalid"
+                )
+
+    def test_missing_candidate_fields_are_generic_and_never_start_openvpn(self):
+        state = {
+            "error_kind": "none",
+            "profile_rejection_kind": "none",
+        }
+        popen = mock.Mock()
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             mock.patch.object(webui, "_remove_vpngate_profile_file", return_value=True), \
+             mock.patch.object(webui.subprocess, "Popen", popen):
+            ok, error = webui._try_ovpn_candidate({"ip": self.CANDIDATE_IP})
+
+        self.assertFalse(ok)
+        self.assertEqual(error, "Profil VPN Gate invalide ou connexion impossible.")
+        self.assertEqual(state["error_kind"], "profile_rejected")
+        self.assertEqual(state["profile_rejection_kind"], "required_fields_missing")
+        self.assertNotIn(self.CANDIDATE_IP, error)
+        popen.assert_not_called()
 
     def test_oversized_profile_is_rejected(self):
         oversized_comments = "#x\n" * (webui.VPNGATE_OVPN_MAX_PROFILE_BYTES // 2)
@@ -1696,7 +1839,7 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
         )
         for profile in cases:
             with self.subTest(profile_size=len(profile)):
-                self.assert_profile_rejected(profile)
+                self.assert_profile_rejected(profile, expected_kind="size_limit")
 
     def test_try_candidate_writes_only_the_reconstructed_profile(self):
         raw_profile = self.base_profile()
@@ -1894,14 +2037,18 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
             "connected": False,
             "active_tunnel": None,
             "log": [],
+            "profile_rejection_kind": "none",
         }
         output = io.StringIO()
         popen = mock.Mock()
+        fetch = mock.Mock(return_value=[candidate])
+        attempt = mock.Mock(wraps=webui._try_ovpn_candidate)
 
         with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
              mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
              mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
-             mock.patch.object(webui, "_fetch_ranked_free_tunnels", return_value=[candidate]), \
+             mock.patch.object(webui, "_fetch_ranked_free_tunnels", fetch), \
+             mock.patch.object(webui, "_try_ovpn_candidate", attempt), \
              mock.patch.object(webui.subprocess, "Popen", popen), \
              redirect_stdout(output):
             webui._run_autoconnect_worker(max_attempts=1)
@@ -1909,11 +2056,18 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
         self.assertFalse(state["connected"])
         self.assertFalse(state["running"])
         self.assertEqual(state["attempt"], 1)
+        self.assertEqual(state["error_kind"], "profile_rejected")
+        self.assertEqual(state["profile_rejection_kind"], "directive_rejected")
         serialized = json.dumps(state)
         self.assertNotIn(marker, output.getvalue())
         self.assertNotIn(marker, serialized)
+        self.assertNotIn(candidate["ip"], serialized)
+        self.assertNotIn(candidate["hostname"], serialized)
+        self.assertNotIn(candidate["ovpn_b64"], serialized)
         self.assertNotIn(raw_profile, output.getvalue())
         self.assertNotIn(raw_profile, serialized)
+        fetch.assert_called_once()
+        attempt.assert_called_once()
         popen.assert_not_called()
 
 
@@ -1955,7 +2109,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
 
     def run_failure_case(self, case):
         raw_profile = VPNGateProfileSanitizerTests.base_profile()
-        if case == "profile_rejected":
+        if case in {"profile_rejected", "profile_rejected_cleanup_failed"}:
             raw_profile = raw_profile.replace(
                 "nobind\n", f"nobind\nup /tmp/{self.PRIVATE_MARKER}\n"
             )
@@ -1969,6 +2123,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
             "active_tunnel": None,
             "log": [],
             "error_kind": "none",
+            "profile_rejection_kind": "none",
         }
         process = mock.Mock()
         process.poll.side_effect = lambda: 1 if process.terminate.called else None
@@ -1996,6 +2151,10 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
                 if case == "profile_cleanup_failed":
                     stack.enter_context(mock.patch.object(
                         webui, "_remove_vpngate_profile_file", return_value=False
+                    ))
+                elif case == "profile_rejected_cleanup_failed":
+                    stack.enter_context(mock.patch.object(
+                        webui, "_remove_vpngate_profile_file", side_effect=[True, False]
                     ))
                 elif case == "profile_write_failed":
                     stack.enter_context(mock.patch.object(
@@ -2090,6 +2249,10 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
         self.assertFalse(state["running"])
         self.assertEqual(state["attempt"], 1)
         self.assertIn(state["error_kind"], self.ERROR_KINDS)
+        self.assertIn(
+            state["profile_rejection_kind"],
+            VPNGateProfileSanitizerTests.PROFILE_REJECTION_KINDS,
+        )
         return state, output.getvalue(), popen, process
 
     def test_catalogue_failures_are_classified_without_details(self):
@@ -2127,6 +2290,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
     def test_candidate_failure_stages_have_stable_generic_classification(self):
         cases = {
             "profile_rejected": "profile_rejected",
+            "profile_rejected_cleanup_failed": "cleanup_failed",
             "profile_cleanup_failed": "profile_cleanup_failed",
             "profile_write_failed": "profile_write_failed",
             "firewall_rule_failed": "firewall_rule_failed",
@@ -2142,10 +2306,60 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
             with self.subTest(case=case):
                 state, _output, popen, _process = self.run_failure_case(case)
                 self.assertEqual(state["error_kind"], expected_kind)
+                expected_profile_kind = {
+                    "profile_rejected": "directive_rejected",
+                    "profile_rejected_cleanup_failed": "cleanup_failed",
+                }.get(case, "none")
+                self.assertEqual(
+                    state["profile_rejection_kind"], expected_profile_kind
+                )
+                if case in {"profile_rejected", "profile_rejected_cleanup_failed"}:
+                    popen.assert_not_called()
                 if case == "firewall_rule_failed":
                     popen.assert_not_called()
                 if case == "openvpn_start_failed":
                     popen.assert_called_once()
+
+    def test_profile_rejection_subcode_is_whitelisted_in_status_api_only(self):
+        state, _output, popen, _process = self.run_failure_case("profile_rejected")
+        raw_profile = VPNGateProfileSanitizerTests.base_profile().replace(
+            "nobind\n", f"nobind\nup /tmp/{self.PRIVATE_MARKER}\n"
+        )
+        candidate = self.candidate(profile=raw_profile)
+        handler = webui.Handler.__new__(webui.Handler)
+        handler.path = "/api/autoconnect/status"
+        handler.wfile = io.BytesIO()
+        handler.send_response = mock.Mock()
+        handler.send_header = mock.Mock()
+        handler.end_headers = mock.Mock()
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state):
+            handler.do_GET()
+
+        body = handler.wfile.getvalue().decode("utf-8")
+        payload = json.loads(body)
+        self.assertEqual(payload["error_kind"], "profile_rejected")
+        self.assertEqual(payload["profile_rejection_kind"], "directive_rejected")
+        self.assertNotIn(self.CANDIDATE_IP, body)
+        self.assertNotIn(self.CANDIDATE_HOST, body)
+        self.assertNotIn(self.PRIVATE_MARKER, body)
+        self.assertNotIn("up /tmp/", body)
+        self.assertNotIn(raw_profile, body)
+        self.assertNotIn(candidate["ovpn_b64"], body)
+        self.assertNotIn("profile_rejection_kind", webui.HTML_PAGE)
+        popen.assert_not_called()
+
+    def test_unknown_profile_rejection_kind_becomes_generic_enum(self):
+        marker = f"{self.CANDIDATE_IP} {self.CANDIDATE_HOST} {self.PRIVATE_MARKER}"
+        state = {"profile_rejection_kind": "none"}
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state):
+            webui._set_profile_rejection_kind(marker)
+
+        self.assertEqual(state["profile_rejection_kind"], "internal_error")
+        self.assertNotIn(marker, json.dumps(state))
+        error = webui.VPNGateProfileError(marker)
+        self.assertEqual(error.kind, "internal_error")
+        self.assertEqual(str(error), "VPN Gate profile rejected")
+        self.assertNotIn(marker, str(error))
 
     def test_firewall_rule_add_failure_never_starts_openvpn(self):
         state, _output, popen, _process = self.run_failure_case("firewall_rule_failed")
