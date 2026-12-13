@@ -5,6 +5,7 @@ import io
 import json
 from email.message import Message
 from pathlib import Path
+import re
 import socket
 import sys
 import unittest
@@ -66,6 +67,11 @@ class FakeOpener:
         if callable(response):
             response = response(request, timeout)
         if isinstance(response, BaseException):
+            # HTTPError is also a file-like response and warns if its body is
+            # left open. query_nodes deliberately does not inspect error
+            # bodies, so close the synthetic response before raising it.
+            if isinstance(response, HTTPError):
+                response.close()
             raise response
         if isinstance(response, FakeResponse):
             # Normal fixtures inherit the requested URL including pagination
@@ -444,21 +450,27 @@ class SentinelNodePricingTests(unittest.TestCase):
 
 
 class SentinelLCDKillSwitchTests(unittest.TestCase):
-    def run_killswitch_with_fakes(self, *, fail_lcd_dns=False):
-        hosts = list(dict.fromkeys((*webui.RPC_HOSTS, *webui.SENTINEL_LCD_HOSTS)))
+    def run_killswitch_with_fakes(self, *, fail_hosts=()):
+        rpc_hosts = tuple(webui.SENTINEL_RPC_HOSTS)
+        vpngate_hosts = tuple(webui.VPNGATE_HOSTS)
+        lcd_hosts = tuple(webui.SENTINEL_LCD_HOSTS)
+        hosts = list(dict.fromkeys((*rpc_hosts, *vpngate_hosts, *lcd_hosts)))
         ip_by_host = {host: f"192.0.2.{index}" for index, host in enumerate(hosts, start=1)}
         dns_calls = []
         commands = []
+        events = []
 
         def fake_getaddrinfo(host, port, family, *args):
             dns_calls.append((host, port, family, args))
-            if fail_lcd_dns and host in webui.SENTINEL_LCD_HOSTS:
+            events.append(("dns", host))
+            if host in fail_hosts:
                 raise OSError("synthetic DNS failure")
             return [(family, args[0] if args else socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip_by_host[host], port))]
 
         def fake_run_cmd(args, timeout=15):
             command = list(args)
             commands.append(command)
+            events.append(("command", command))
             if command == ["iptables", "-S", "OUTPUT"]:
                 return {"ok": True, "stdout": "-P OUTPUT DROP", "stderr": ""}
             return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
@@ -466,69 +478,160 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         with mock.patch.object(webui.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
              mock.patch.object(webui, "run_cmd", side_effect=fake_run_cmd):
             result = webui.set_killswitch(True)
-        return result, dns_calls, commands, ip_by_host
+        return result, dns_calls, commands, ip_by_host, events
 
-    def test_killswitch_resolves_lcd_hosts_separately_and_allows_only_ip_443(self):
-        result, dns_calls, commands, ip_by_host = self.run_killswitch_with_fakes()
+    def test_python_host_classes_are_distinct_and_rpc_addresses_match_rpc_hosts(self):
+        rpc_hosts = tuple(webui.SENTINEL_RPC_HOSTS)
+        vpngate_hosts = tuple(webui.VPNGATE_HOSTS)
+        lcd_hosts = tuple(webui.SENTINEL_LCD_HOSTS)
+
+        self.assertEqual(len(rpc_hosts), len(set(rpc_hosts)))
+        self.assertEqual(len(vpngate_hosts), len(set(vpngate_hosts)))
+        self.assertEqual(len(lcd_hosts), len(set(lcd_hosts)))
+        self.assertTrue(set(rpc_hosts).isdisjoint(vpngate_hosts))
+        self.assertTrue(set(rpc_hosts).isdisjoint(lcd_hosts))
+        self.assertTrue(set(vpngate_hosts).isdisjoint(lcd_hosts))
+        self.assertEqual(webui.RPC_ADDRS, ",".join(f"https://{host}:443" for host in rpc_hosts))
+
+    def test_killswitch_resolves_each_host_class_before_drop_and_scopes_ports(self):
+        result, dns_calls, commands, ip_by_host, events = self.run_killswitch_with_fakes()
 
         self.assertTrue(result["active"])
-        self.assertTrue(set(webui.SENTINEL_LCD_HOSTS).isdisjoint(webui.RPC_HOSTS))
-        self.assertTrue(all(host not in webui.RPC_ADDRS for host in webui.SENTINEL_LCD_HOSTS))
-        lcd_dns_calls = [call for call in dns_calls if call[0] in webui.SENTINEL_LCD_HOSTS]
-        self.assertEqual({call[0] for call in lcd_dns_calls}, set(webui.SENTINEL_LCD_HOSTS))
-        for host, port, family, args in lcd_dns_calls:
-            self.assertEqual((port, family, args), (443, socket.AF_INET, (socket.SOCK_STREAM,)))
+        rpc_hosts = set(webui.SENTINEL_RPC_HOSTS)
+        vpngate_hosts = set(webui.VPNGATE_HOSTS)
+        lcd_hosts = set(webui.SENTINEL_LCD_HOSTS)
+        host_classes = (rpc_hosts, vpngate_hosts, lcd_hosts)
+        for host_class in host_classes:
+            class_dns_calls = [call for call in dns_calls if call[0] in host_class]
+            self.assertEqual({call[0] for call in class_dns_calls}, host_class)
+            for host, port, family, args in class_dns_calls:
+                self.assertEqual((port, family, args), (443, socket.AF_INET, (socket.SOCK_STREAM,)))
 
         drop = ["iptables", "-P", "OUTPUT", "DROP"]
         self.assertIn(drop, commands)
-        drop_index = commands.index(drop)
-        rules = [command for command in commands if command[:3] == ["iptables", "-A", "OUTPUT"]]
-        https_rules = [command for command in rules if "--dport" in command and command[command.index("--dport") + 1] == "443"]
-        for host in webui.SENTINEL_LCD_HOSTS:
-            expected = ["iptables", "-A", "OUTPUT", "-d", ip_by_host[host], "-p", "tcp", "--dport", "443", "-j", "ACCEPT"]
-            self.assertIn(expected, commands)
-            self.assertGreater(commands.index(expected), drop_index)
-        self.assertTrue(https_rules)
-        self.assertTrue(all("-d" in command for command in https_rules))
+        drop_event_index = events.index(("command", drop))
+        self.assertTrue(all(event[0] == "dns" for event in events[:drop_event_index]))
+        self.assertEqual({event[1] for event in events[:drop_event_index]}, rpc_hosts | vpngate_hosts | lcd_hosts)
+
+        def accepted_rules_for(ports):
+            return [
+                command for command in commands
+                if command[:3] == ["iptables", "-A", "OUTPUT"]
+                and "--dport" in command
+                and command[command.index("--dport") + 1] in ports
+            ]
+
+        port_rules = [
+            command for command in commands
+            if command[:3] == ["iptables", "-A", "OUTPUT"] and "--dport" in command
+        ]
+        self.assertTrue(all("-d" in command for command in port_rules))
+        self.assertEqual(
+            {command[command.index("--dport") + 1] for command in port_rules},
+            {"26657", "9090", "443"},
+        )
+
+        expected_rules = set()
+        for host in webui.SENTINEL_RPC_HOSTS:
+            for port in (26657, 9090, 443):
+                expected_rules.add((ip_by_host[host], str(port)))
+        for host in webui.VPNGATE_HOSTS + webui.SENTINEL_LCD_HOSTS:
+            expected_rules.add((ip_by_host[host], "443"))
+        actual_rules = accepted_rules_for({"26657", "9090", "443"})
+        self.assertEqual(
+            {(command[command.index("-d") + 1], command[command.index("--dport") + 1]) for command in actual_rules},
+            expected_rules,
+        )
+        self.assertNotIn(["iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", "26657", "-j", "ACCEPT"], commands)
+        self.assertNotIn(["iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", "9090", "-j", "ACCEPT"], commands)
         self.assertNotIn(["iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", "443", "-j", "ACCEPT"], commands)
         self.assertNotIn(["iptables", "-P", "OUTPUT", "ACCEPT"], commands)
 
-    def test_lcd_dns_failures_leave_output_policy_drop_without_global_https_allow(self):
-        result, _dns_calls, commands, _ip_by_host = self.run_killswitch_with_fakes(fail_lcd_dns=True)
+    def test_dns_failures_create_no_rules_for_unresolved_host_classes(self):
+        failed_hosts = {
+            webui.SENTINEL_RPC_HOSTS[0],
+            webui.VPNGATE_HOSTS[0],
+            webui.SENTINEL_LCD_HOSTS[0],
+        }
+        result, _dns_calls, commands, ip_by_host, _events = self.run_killswitch_with_fakes(fail_hosts=failed_hosts)
 
         self.assertTrue(result["active"])
+        rules = [command for command in commands if command[:3] == ["iptables", "-A", "OUTPUT"]]
+        destination_rules = [command for command in rules if "-d" in command]
+        allowed_destinations = {ip_by_host[host] for host in ip_by_host if host not in failed_hosts}
+        self.assertTrue(all(command[command.index("-d") + 1] in allowed_destinations for command in destination_rules))
+        for host in failed_hosts:
+            self.assertNotIn(ip_by_host[host], {command[command.index("-d") + 1] for command in destination_rules})
         self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
-        self.assertNotIn(["iptables", "-P", "OUTPUT", "ACCEPT"], commands)
-        https_rules = [
-            command for command in commands
-            if command[:3] == ["iptables", "-A", "OUTPUT"]
-            and "--dport" in command and command[command.index("--dport") + 1] == "443"
-        ]
-        self.assertTrue(https_rules)  # Existing RPC allowlist remains destination-scoped.
-        self.assertTrue(all("-d" in command for command in https_rules))
-        lcd_ips = {f"192.0.2.{index}" for index, _host in enumerate(
-            list(dict.fromkeys((*webui.RPC_HOSTS, *webui.SENTINEL_LCD_HOSTS))), start=1
-        ) if _host in webui.SENTINEL_LCD_HOSTS}
-        self.assertTrue(all(command[command.index("-d") + 1] not in lcd_ips for command in https_rules))
 
-    def test_entrypoint_resolves_lcd_hosts_before_drop_and_allows_only_destination_ips(self):
+    @staticmethod
+    def shell_host_lists(source):
+        assignments = dict(re.findall(r'(?m)^([A-Z_]+)="([^"]*)"$', source))
+        return {
+            "SENTINEL_RPC_HOSTS": tuple(assignments["SENTINEL_RPC_HOSTS"].split()),
+            "VPNGATE_HOSTS": tuple(assignments["VPNGATE_HOSTS"].split()),
+            "SENTINEL_LCD_HOSTS": tuple(assignments["SENTINEL_LCD_HOSTS"].split()),
+        }
+
+    def test_entrypoint_host_lists_match_python_and_dns_runs_before_drop(self):
         script_path = Path(__file__).resolve().parent.parent / "sentinel-entrypoint.sh"
         source = script_path.read_text(encoding="utf-8")
-        drop_index = source.index("iptables -P OUTPUT DROP")
-        lcd_list_index = source.index("SENTINEL_LCD_HOSTS=")
-        lcd_resolve_index = source.index('LCD_IPS="$(SENTINEL_LCD_HOSTS=')
-        before_drop = source[:drop_index]
+        shell_hosts = self.shell_host_lists(source)
+        expected_hosts = {
+            "SENTINEL_RPC_HOSTS": tuple(webui.SENTINEL_RPC_HOSTS),
+            "VPNGATE_HOSTS": tuple(webui.VPNGATE_HOSTS),
+            "SENTINEL_LCD_HOSTS": tuple(webui.SENTINEL_LCD_HOSTS),
+        }
+        self.assertEqual(shell_hosts, expected_hosts)
 
-        self.assertLess(lcd_list_index, lcd_resolve_index)
-        self.assertLess(lcd_resolve_index, drop_index)
-        self.assertIn("socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)", before_drop)
-        for host in webui.SENTINEL_LCD_HOSTS:
-            self.assertIn(host, before_drop)
-        self.assertIn('iptables -A OUTPUT -d "${ip}" -p tcp --dport 443 -j ACCEPT', source)
+        drop_index = source.index("iptables -P OUTPUT DROP")
+        before_drop = source[:drop_index]
+        self.assertIn("resolve_ipv4_hosts()", before_drop)
+        for variable, hosts_variable in (
+            ("RPC_IPS", "SENTINEL_RPC_HOSTS"),
+            ("VPNGATE_IPS", "VPNGATE_HOSTS"),
+            ("LCD_IPS", "SENTINEL_LCD_HOSTS"),
+        ):
+            assignment = f'{variable}="$(resolve_ipv4_hosts "${{{hosts_variable}}}")"'
+            self.assertIn(assignment, before_drop)
+
+        resolver = before_drop[before_drop.index("resolve_ipv4_hosts()") :]
+        self.assertIn("socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)", resolver)
+        self.assertIn("socket.AF_INET", resolver)
+        self.assertIn("socket.SOCK_STREAM", resolver)
+
+    def test_entrypoint_rules_scope_rpc_ports_and_https_to_their_host_classes(self):
+        script_path = Path(__file__).resolve().parent.parent / "sentinel-entrypoint.sh"
+        source = script_path.read_text(encoding="utf-8")
+        self.assertRegex(
+            source,
+            r"for ip in \$\{RPC_IPS\}; do\s+"
+            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 26657 -j ACCEPT\s+'
+            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 9090 -j ACCEPT\s+'
+            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT\s+done',
+        )
+        self.assertRegex(
+            source,
+            r"for ip in \$\{VPNGATE_IPS\}; do\s+"
+            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT',
+        )
+        self.assertRegex(
+            source,
+            r"for ip in \$\{LCD_IPS\}; do\s+"
+            r'iptables -A OUTPUT -d "\$\{ip\}" -p tcp --dport 443 -j ACCEPT',
+        )
         for line in source.splitlines():
-            if "iptables -A OUTPUT" in line and "--dport 443" in line:
-                self.assertIn("-d", line)
-        self.assertNotIn("iptables -A OUTPUT -p tcp --dport 443 -j ACCEPT", source)
+            if "iptables -A OUTPUT" in line and "--dport" in line:
+                self.assertIn('-d "${ip}"', line)
+        port_rule_lines = [
+            line for line in source.splitlines()
+            if "iptables -A OUTPUT" in line and "--dport" in line
+        ]
+        self.assertEqual(len(port_rule_lines), 5)
+        self.assertNotRegex(source, r"iptables -A OUTPUT -p tcp --dport (?:26657|9090|443) -j ACCEPT")
+        self.assertNotIn('iptables -A OUTPUT -p tcp --dport 26657 -j ACCEPT', source)
+        self.assertNotIn('iptables -A OUTPUT -p tcp --dport 9090 -j ACCEPT', source)
+        self.assertNotIn('iptables -A OUTPUT -p tcp --dport 443 -j ACCEPT', source)
 
 
 if __name__ == "__main__":
