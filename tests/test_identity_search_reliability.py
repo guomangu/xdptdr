@@ -410,5 +410,73 @@ class TestSyntheticSearchOutcome(unittest.TestCase):
         self.assertEqual(summarize(0, 2, [], [["synthetic-engine", "suspended"]]), "degraded")
 
 
+class TestSyntheticEnrichmentSummary(unittest.TestCase):
+    def setUp(self):
+        self.summarize = investigation_service.summarize_enrichment_status
+
+    def test_pending_tasks_are_deduplicated_and_described(self):
+        result = self.summarize(
+            ["synthetic-github", "synthetic-deep-source", "synthetic-github"],
+            [],
+            [],
+            False,
+        )
+
+        self.assertEqual(result["enrichment_status"], "pending")
+        self.assertTrue(result["enrichment_incomplete"])
+        self.assertEqual(
+            result["pending_enrichments"],
+            ["synthetic-github", "synthetic-deep-source"],
+        )
+        self.assertEqual(
+            result["incomplete_enrichments"],
+            [
+                {"name": "synthetic-github", "status": "pending"},
+                {"name": "synthetic-deep-source", "status": "pending"},
+            ],
+        )
+
+    def test_empty_active_set_is_complete(self):
+        result = self.summarize([], [], [], False)
+
+        self.assertEqual(result["enrichment_status"], "complete")
+        self.assertIs(result["enrichment_incomplete"], False)
+        self.assertEqual(result["pending_enrichments"], [])
+        self.assertEqual(result["incomplete_enrichments"], [])
+
+    def test_local_error_is_preserved_with_remaining_pending_tasks(self):
+        error = "synthetic-enricher: synthetic task failure"
+        result = self.summarize(
+            ["synthetic-github", "synthetic-deep-source"],
+            [error],
+            [],
+            False,
+        )
+
+        self.assertEqual(result["enrichment_status"], "degraded")
+        self.assertTrue(result["enrichment_incomplete"])
+        self.assertEqual(result["pending_enrichments"], ["synthetic-github", "synthetic-deep-source"])
+        self.assertEqual(
+            result["incomplete_enrichments"],
+            [
+                error,
+                {"name": "synthetic-github", "status": "pending"},
+                {"name": "synthetic-deep-source", "status": "pending"},
+            ],
+        )
+
+    def test_upstream_degradation_is_preserved(self):
+        upstream_issue = {
+            "engine": "synthetic-engine",
+            "status": "degraded",
+            "reason": "synthetic upstream fixture",
+        }
+        result = self.summarize([], [], [upstream_issue], True)
+
+        self.assertEqual(result["enrichment_status"], "degraded")
+        self.assertTrue(result["enrichment_incomplete"])
+        self.assertEqual(result["incomplete_enrichments"], [upstream_issue])
+
+
 if __name__ == "__main__":
     unittest.main()
