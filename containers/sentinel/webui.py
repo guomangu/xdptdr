@@ -192,11 +192,16 @@ def _query_nodes_page(limit, offset):
     # dvpncli may prefix JSON with a log line (for example, configuration validation).
     stripped = raw.strip()
     if stripped.startswith("["):
-        try:
-            json.loads(stripped)
-        except (json.JSONDecodeError, TypeError):
-            return None, "json_invalid"
-        return None, "schema_invalid"
+        first_value = stripped[1:].lstrip()
+        # Bracketed log labels such as [INFO] are plain CLI output, not JSON
+        # arrays. Only try decoding when the next character can start a JSON
+        # value; this still classifies malformed array-shaped payloads safely.
+        if not first_value or first_value[0] in '{["0123456789tfn-':
+            try:
+                json.loads(stripped)
+            except (json.JSONDecodeError, TypeError):
+                return None, "json_invalid"
+            return None, "schema_invalid"
     json_start = raw.find("{")
     if json_start < 0:
         # A valid JSON value with another top-level shape is a schema error;
