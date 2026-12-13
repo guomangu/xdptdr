@@ -2652,15 +2652,18 @@ def perform_investigation(
             step_errors.append(f"store_findings: {exc}")
             log_activity("vault", f"Erreur stockage isolée (poursuite) : {exc}", level="error")
         if stored_source_keys and searx_res:
-            contact_facts = [
-                dict(contact)
-                for contact in ((searx_res.get("entities") or {}).get("contacts") or [])
+            contact_entities = (searx_res.get("entities") or {}).get("contacts") or []
+            source_contacts = [
+                contact
+                for contact in contact_entities
                 if isinstance(contact, dict)
-                and contact.get("identity_match") == "name_match"
                 and contact.get("source_url")
                 and contact.get("engine")
                 and (str(contact["source_url"]), str(contact["engine"])) in stored_source_keys
             ]
+            # Les faits historiques extraits restent réservés aux correspondances
+            # lexicales complètes; les autres contacts restent des candidats de revue.
+            contact_facts = [dict(contact) for contact in source_contacts if contact.get("identity_match") == "name_match"]
             if contact_facts:
                 try:
                     contact_write = vault.store_identity_contact_facts(inv_id, contact_facts)
@@ -2669,6 +2672,52 @@ def perform_investigation(
                         step_errors.append(f"contact_store: {skipped_contacts} contact(s) without a matching source finding")
                 except Exception as exc:
                     step_errors.append(f"contact_store: {exc}")
+            if source_contacts:
+                candidate_inputs = [
+                    {
+                        "entity_type": contact.get("entity_type"),
+                        "value_raw": contact.get("value_raw"),
+                        "value_norm": contact.get("value_norm"),
+                        "source_url": contact.get("source_url"),
+                        "engine": contact.get("engine"),
+                        "source": contact.get("source") or "searxng",
+                        "identity_match": contact.get("identity_match") or "unclassified",
+                        "title": contact.get("title") or "",
+                        "snippet_ctx": contact.get("snippet_ctx") or "",
+                    }
+                    for contact in source_contacts
+                    if contact.get("entity_type") in ("type:email", "type:phone")
+                    and contact.get("value_raw")
+                    and contact.get("value_norm")
+                ]
+                if candidate_inputs:
+                    try:
+                        stored_candidates = vault.store_identity_contact_candidates(inv_id, candidate_inputs)
+                        if not isinstance(stored_candidates, list):
+                            stored_candidates = []
+                        by_contact_key = {
+                            (
+                                str(candidate.get("entity_type") or ""),
+                                str(candidate.get("value_norm") or ""),
+                                str(candidate.get("source_url") or ""),
+                                str(candidate.get("engine") or ""),
+                            ): candidate
+                            for candidate in stored_candidates
+                            if isinstance(candidate, dict) and candidate.get("candidate_id") is not None
+                        }
+                        for contact in source_contacts:
+                            candidate = by_contact_key.get((
+                                str(contact.get("entity_type") or ""),
+                                str(contact.get("value_norm") or ""),
+                                str(contact.get("source_url") or ""),
+                                str(contact.get("engine") or ""),
+                            ))
+                            if candidate:
+                                contact["candidate_id"] = candidate["candidate_id"]
+                                if candidate.get("review_status"):
+                                    contact["review_status"] = candidate["review_status"]
+                    except Exception as exc:
+                        step_errors.append(f"contact_candidate_store: {exc}")
         if auto_archive:
             # Anti-gaspillage d'archives scellées : seules les cibles directes (S_anchor >= 0.85) sont archivées
             try:

@@ -37,6 +37,14 @@ import app as A
 
 
 def handle_get(handler, parsed, qs, A=None) -> bool:
+    if parsed.path == "/api/contact-reviews":
+        inv_id = str((qs.get("inv_id") or [""])[0] or "").strip()
+        if not inv_id:
+            handler._send_json({"ok": False, "error": "Paramètre 'inv_id' requis."}, status=400)
+            return True
+        contacts = vault.get_identity_contact_candidates(inv_id)
+        handler._send_json({"ok": True, "inv_id": inv_id, "contacts": contacts})
+        return True
     if parsed.path == "/api/vault/tree":
         inv_id = qs.get("inv_id", [""])[0]
         q = qs.get("q", [""])[0]
@@ -153,6 +161,42 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
 
 
 def handle_post(handler, parsed, body, A=None) -> bool:
+    if parsed.path == "/api/contact-reviews":
+        payload = body if isinstance(body, dict) else {}
+        inv_id = str(payload.get("inv_id") or "").strip()
+        raw_candidate_id = payload.get("candidate_id")
+        decision = str(payload.get("decision") or "").strip()
+        if not inv_id:
+            handler._send_json({"ok": False, "error": "Paramètre 'inv_id' requis."}, status=400)
+            return True
+        if isinstance(raw_candidate_id, bool) or not isinstance(raw_candidate_id, (int, str)):
+            handler._send_json({"ok": False, "error": "Paramètre 'candidate_id' entier requis."}, status=400)
+            return True
+        try:
+            candidate_id = int(raw_candidate_id)
+        except (TypeError, ValueError):
+            handler._send_json({"ok": False, "error": "Paramètre 'candidate_id' entier requis."}, status=400)
+            return True
+        if candidate_id <= 0:
+            handler._send_json({"ok": False, "error": "Paramètre 'candidate_id' invalide."}, status=400)
+            return True
+        if decision not in ("validated", "rejected"):
+            handler._send_json({"ok": False, "error": "decision doit être 'validated' ou 'rejected'."}, status=400)
+            return True
+
+        result = vault.set_identity_contact_review(inv_id, candidate_id, decision)
+        if result.get("ok"):
+            handler._send_json(result)
+            return True
+        error = str(result.get("error") or "")
+        if error == "contact_candidate_not_found":
+            status = 404
+        elif error in ("missing_inv_id", "invalid_decision", "invalid_candidate_id"):
+            status = 400
+        else:
+            status = 500
+        handler._send_json(result, status=status)
+        return True
     if parsed.path == "/api/vault/merge":
         keep_id = str(body.get("keep_id", "")).strip()
         merge_id = str(body.get("merge_id", "")).strip()
