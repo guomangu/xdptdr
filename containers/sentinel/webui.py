@@ -36,24 +36,20 @@ VPNGATE_API = "https://www.vpngate.net/api/iphone/"
 # These public LCD providers and the official redirect target are listed in
 # Sentinel's endpoint documentation. Keep them static: a request parameter or
 # environment variable must never choose an arbitrary outbound URL.
-SENTINEL_LCD_BASE_URLS = (
-    "https://lcd.sentinel.co",
-    "https://api-sentinel.busurnode.com",
-    "https://api.sentinel.validatus.com",
-    "https://sentinel-rest.publicnode.com",
-    "https://sentinel-api.polkachu.com",
-    "https://api.sentineldao.com",
-)
-SENTINEL_LCD_ALLOWED_HOSTS = frozenset({
+SENTINEL_LCD_HOSTS = (
     "lcd.sentinel.co",
     "api-sentinel.busurnode.com",
     "api.sentinel.validatus.com",
     "sentinel-rest.publicnode.com",
     "sentinel-api.polkachu.com",
     "api.sentineldao.com",
-    # lcd.sentinel.co documents this HTTPS redirect target.
     "fullapi-sentinel.busurnode.com",
-})
+)
+SENTINEL_LCD_BASE_URLS = tuple(
+    f"https://{host}" for host in SENTINEL_LCD_HOSTS
+    if host != "fullapi-sentinel.busurnode.com"
+)
+SENTINEL_LCD_ALLOWED_HOSTS = frozenset(SENTINEL_LCD_HOSTS)
 SENTINEL_NODE_LIST_PATH = "/sentinel/node/v3/nodes"
 SENTINEL_LCD_TIMEOUT_SECONDS = 5
 MAX_SENTINEL_PAGE_BYTES = 1_000_000
@@ -859,6 +855,14 @@ def set_killswitch(enable=True):
             except Exception:
                 pass
         rpc_ips = sorted(rpc_ips)
+        lcd_ips = set()
+        for host in SENTINEL_LCD_HOSTS:
+            try:
+                for r in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
+                    lcd_ips.add(r[4][0])
+            except Exception:
+                pass
+        lcd_ips = sorted(lcd_ips)
         cmds = [
             ["iptables", "-F", "OUTPUT"],
             ["iptables", "-P", "OUTPUT", "DROP"],
@@ -875,6 +879,8 @@ def set_killswitch(enable=True):
             ["iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", "9090", "-j", "ACCEPT"],
         ]
         for ip in rpc_ips:
+            cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
+        for ip in lcd_ips:
             cmds.append(["iptables", "-A", "OUTPUT", "-d", ip, "-p", "tcp", "--dport", "443", "-j", "ACCEPT"])
     else:
         cmds = [
