@@ -281,7 +281,12 @@ def ensure_column(conn, table_name: str, column_name: str, column_def: str) -> N
         try:
             conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def}")
         except sqlite3.OperationalError:
-            pass
+            # A concurrent initializer may have added the same column after
+            # our PRAGMA read. Suppress only that idempotent race; locked DBs,
+            # malformed DDL, missing tables, and I/O failures must surface.
+            current = {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+            if column_name not in current:
+                raise
 
 
 def migrate_term_index_scope(conn) -> None:

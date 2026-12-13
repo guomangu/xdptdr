@@ -1111,15 +1111,44 @@ def get_call_cache_stats():
 
 
 def purge_investigation_data(inv_id):
-    """Remove one investigation's rows and only its confined archive/export files."""
+    """Purge scoped vault and derived provider-cache rows before removing dossier files."""
+    scope = str(inv_id or "").strip()
+    if not scope:
+        return vault_storage.purge_investigation_data(
+            A.DB_PATH, inv_id, A.ARCHIVES_DIR,
+            dossiers_root=A.DATA_DIR / "dossiers", lock=A._DB_LOCK,
+        )
+    cache_db = A.DATA_DIR / "keyless_cache.db"
+    cache_paths = [cache_db, *(Path(str(cache_db) + suffix) for suffix in ("-wal", "-shm", "-journal"))]
+    deleted_cache_rows = 0
+    if any(path.exists() or path.is_symlink() for path in cache_paths):
+        try:
+            import keyless_cache
+
+            deleted_cache_rows = keyless_cache.KeylessCache(db_path=cache_db).purge_investigation(scope)
+        except Exception:
+            return {
+                "ok": False,
+                "complete": False,
+                "retryable": True,
+                "inv_id": scope,
+                "deleted_rows": {},
+                "deleted_files": 0,
+                "retained_external_archives": 0,
+                "retained_shared_snapshots": 0,
+                "partial_reasons": ["keyless_cache_purge_failed"],
+                "errors": ["keyless_cache_purge_failed"],
+            }
     result = vault_storage.purge_investigation_data(
         A.DB_PATH,
-        inv_id,
+        scope,
         A.ARCHIVES_DIR,
         dossiers_root=A.DATA_DIR / "dossiers",
         lock=A._DB_LOCK,
     )
-    if result.get("ok"):
+    result.setdefault("deleted_rows", {})
+    result["deleted_rows"]["keyless_cache"] = deleted_cache_rows
+    if result.get("ok") or result.get("deleted_rows"):
         tree_engine.invalidate_tree_cache()
     return result
 
