@@ -94,10 +94,35 @@ def build_osint_queries(target: str, preset: str = "general") -> list:
     # parcours professionnel même quand la cible n'a pas de qualificateurs.
     # Chaque requête garde le noyau complet pour limiter les faux homonymes.
     if preset == "general" and ttype == "person" and core:
-        queries.extend((
-            f"{core_q} (contact OR email OR phone OR telephone OR address)",
-            f"{core_q} (employment OR work OR company OR profession OR job)",
-        ))
+        birth_dates = spec.get("birth_dates") or ([spec.get("birth_date")] if spec.get("birth_date") else [])
+        raw_birth_dates = spec.get("birth_date_raws") or []
+        birth_values = list(dict.fromkeys(
+            str(date).strip()
+            for date in [*birth_dates, *raw_birth_dates]
+            if str(date or "").strip()
+        ))[:8]
+        quoted_birth_dates = [f'"{date}"' for date in birth_values]
+        birth_clause = (
+            f"({' OR '.join(quoted_birth_dates)})"
+            if len(quoted_birth_dates) > 1
+            else (quoted_birth_dates[0] if quoted_birth_dates else "")
+        )
+        if birth_clause:
+            # Une date de naissance valide est un garde-fou d'identité: chaque
+            # recherche nominative, y compris contact et emploi, doit la garder.
+            qualified_core = f"{core_q} {birth_clause}"
+            queries = [
+                f"{qualified_core}{tail}",
+                f"{qualified_core} (contact OR email OR phone OR telephone OR address){tail}",
+                f"{qualified_core} (employment OR work OR company OR profession OR job){tail}",
+            ]
+        else:
+            # Préserver les requêtes généralistes historiques quand aucun DOB
+            # n'est fourni.
+            queries.extend((
+                f"{core_q} (contact OR email OR phone OR telephone OR address)",
+                f"{core_q} (employment OR work OR company OR profession OR job)",
+            ))
 
     return list(dict.fromkeys(query for query in queries if query))
 

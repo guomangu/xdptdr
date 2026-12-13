@@ -111,7 +111,7 @@ MCP_TOOLS = [
     },
     {
         "name": "osint_investigate",
-        "description": "Lance une investigation OSINT unifiée (SearXNG Dorks + classement SQLite + SpiderFoot + SOCMINT) via le tunnel VPN.",
+        "description": "Lance une investigation OSINT unifiée. `run_external_enrichments=false` limite les traitements externes automatiques tout en laissant SearXNG contrôlable séparément.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -130,6 +130,11 @@ MCP_TOOLS = [
                     "type": "integer",
                     "description": "Nombre de niveaux de pivots automatiques récursifs (0 à 5, défaut: 2).",
                     "default": 2,
+                },
+                "run_external_enrichments": {
+                    "type": "boolean",
+                    "description": "Active les enrichissements automatiques hors SearXNG (défaut: true).",
+                    "default": True,
                 },
             },
             "required": ["target"],
