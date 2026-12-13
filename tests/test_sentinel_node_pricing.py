@@ -1,5 +1,6 @@
 """Synthetic, offline tests for Sentinel's REST free-node listing contract."""
 
+import base64
 import importlib
 import gzip
 import io
@@ -1421,6 +1422,498 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
         self.assertEqual(state["max_attempts"], 1)
         self.assertFalse(state["running"])
         self.assertFalse(state["connected"])
+
+
+class VPNGateProfileSanitizerTests(unittest.TestCase):
+    CANDIDATE_IP = "8.8.8.8"
+
+    @classmethod
+    def base_profile(cls):
+        return (
+            "# synthetic-profile-marker\n"
+            "client\n"
+            "dev tun\n"
+            "proto udp\n"
+            f"remote {cls.CANDIDATE_IP} 1194\n"
+            "nobind\n"
+            "persist-key\n"
+            "persist-tun\n"
+            "remote-cert-tls server\n"
+            "<ca>\n"
+            "-----BEGIN CERTIFICATE-----\n"
+            "Y2E=\n"
+            "-----END CERTIFICATE-----\n"
+            "</ca>\n"
+            "<cert>\n"
+            "-----BEGIN CERTIFICATE-----\n"
+            "Y2VydA==\n"
+            "-----END CERTIFICATE-----\n"
+            "</cert>\n"
+            "<key>\n"
+            "-----BEGIN PRIVATE KEY-----\n"
+            "a2V5\n"
+            "-----END PRIVATE KEY-----\n"
+            "</key>\n"
+            "<tls-auth>\n"
+            "-----BEGIN OpenVPN Static key V1-----\n"
+            + ("0123456789abcdef" * 32)
+            + "\n"
+            "-----END OpenVPN Static key V1-----\n"
+            "</tls-auth>\n"
+            "key-direction 1\n"
+        )
+
+    @classmethod
+    def encode_profile(cls, profile=None):
+        if profile is None:
+            profile = cls.base_profile()
+        if isinstance(profile, str):
+            profile = profile.encode("utf-8")
+        return base64.b64encode(profile).decode("ascii")
+
+    def sanitize(self, profile=None, candidate_ip=None):
+        if profile is None:
+            profile = self.base_profile()
+        if candidate_ip is None:
+            candidate_ip = self.CANDIDATE_IP
+        return webui._sanitize_vpngate_profile(
+            self.encode_profile(profile), candidate_ip
+        )
+
+    def assert_profile_rejected(self, profile, candidate_ip=None):
+        with self.assertRaises(webui.VPNGateProfileError) as caught:
+            self.sanitize(profile, candidate_ip)
+        message = str(caught.exception)
+        self.assertNotIn("synthetic-profile-marker", message)
+        self.assertNotIn("8.8.8.8", message)
+        self.assertNotIn("/tmp/", message)
+
+    def test_valid_profile_is_reconstructed_with_only_canonical_directives(self):
+        result = self.sanitize()
+
+        self.assertEqual(result["remote_ip"], self.CANDIDATE_IP)
+        self.assertEqual(result["remote_port"], 1194)
+        self.assertEqual(result["remote_proto"], "udp")
+        config = result["config"]
+        self.assertIn("client\n", config)
+        self.assertIn("dev tun\n", config)
+        self.assertIn(f"remote {self.CANDIDATE_IP} 1194\n", config)
+        self.assertIn("remote-cert-tls server\n", config)
+        self.assertIn("<ca>\n", config)
+        self.assertIn("<cert>\n", config)
+        self.assertIn("<key>\n", config)
+        self.assertIn("<tls-auth>\n", config)
+        self.assertIn("key-direction 1\n", config)
+        self.assertIn("route-nopull\n", config)
+        self.assertIn("redirect-gateway def1\n", config)
+        self.assertIn("dhcp-option DNS 1.1.1.1\n", config)
+        self.assertNotIn("synthetic-profile-marker", config)
+
+    def test_tcp_client_profile_is_canonicalized(self):
+        profile = self.base_profile().replace("proto udp\n", "proto tcp-client\n")
+
+        result = self.sanitize(profile)
+
+        self.assertEqual(result["remote_proto"], "tcp")
+        self.assertIn("proto tcp-client\n", result["config"])
+
+    def test_ipv4_tcp_variants_are_canonicalized(self):
+        profiles = (
+            self.base_profile().replace("proto udp\n", "proto tcp4-client\n"),
+            self.base_profile().replace("proto udp\n", "").replace(
+                f"remote {self.CANDIDATE_IP} 1194\n",
+                f"remote {self.CANDIDATE_IP} 443 tcp4\n",
+            ),
+        )
+        for profile in profiles:
+            with self.subTest(profile=profile.splitlines()[3]):
+                result = self.sanitize(profile)
+                self.assertEqual(result["remote_proto"], "tcp")
+                self.assertIn("proto tcp-client\n", result["config"])
+
+    def test_remote_proto_is_used_only_when_no_global_proto_exists(self):
+        profile = self.base_profile().replace("proto udp\n", "").replace(
+            f"remote {self.CANDIDATE_IP} 1194\n",
+            f"remote {self.CANDIDATE_IP} 1194 udp\n",
+        )
+
+        result = self.sanitize(profile)
+
+        self.assertEqual(result["remote_proto"], "udp")
+        self.assertIn("proto udp\n", result["config"])
+        self.assertIn(f"remote {self.CANDIDATE_IP} 1194\n", result["config"])
+
+    def test_remote_host_port_and_proto_forms_normalize_to_explicit_values(self):
+        profiles = (
+            (
+                self.base_profile().replace("proto udp\n", "").replace(
+                    f"remote {self.CANDIDATE_IP} 1194\n",
+                    f"remote {self.CANDIDATE_IP}\n",
+                ),
+                "udp",
+                1194,
+            ),
+            (self.base_profile(), "udp", 1194),
+            (
+                self.base_profile().replace("proto udp\n", "").replace(
+                    f"remote {self.CANDIDATE_IP} 1194\n",
+                    f"remote {self.CANDIDATE_IP} 443 tcp-client\n",
+                ),
+                "tcp",
+                443,
+            ),
+        )
+        for profile, expected_proto, expected_port in profiles:
+            with self.subTest(expected_proto=expected_proto, expected_port=expected_port):
+                result = self.sanitize(profile)
+                self.assertEqual(result["remote_proto"], expected_proto)
+                self.assertEqual(result["remote_port"], expected_port)
+                expected_config_proto = "tcp-client" if expected_proto == "tcp" else expected_proto
+                self.assertIn(f"proto {expected_config_proto}\n", result["config"])
+                self.assertIn(
+                    f"remote {self.CANDIDATE_IP} {expected_port}\n",
+                    result["config"],
+                )
+
+    def test_tls_client_alias_is_canonicalized_and_duplicates_are_rejected(self):
+        proto_conflict = self.base_profile().replace(
+            f"remote {self.CANDIDATE_IP} 1194\n",
+            f"remote {self.CANDIDATE_IP} 1194 tcp-client\n",
+        )
+        tls_client_only = self.base_profile().replace("client\n", "tls-client\n", 1)
+        neither_client_directive = self.base_profile().replace("client\n", "", 1).replace(
+            "tls-client\n", "", 1
+        )
+
+        self.assert_profile_rejected(proto_conflict)
+        self.assert_profile_rejected(neither_client_directive)
+        result = self.sanitize(tls_client_only)
+        self.assertIn("client\n", result["config"])
+        self.assertNotIn("tls-client\n", result["config"])
+
+    def test_executable_and_unrecognized_directives_are_rejected(self):
+        directives = (
+            "plugin /tmp/synthetic-plugin.so",
+            "up /tmp/synthetic-up-marker",
+            "down /tmp/synthetic-down-marker",
+            "route-up /tmp/synthetic-route-up-marker",
+            "route-pre-down /tmp/synthetic-route-down-marker",
+            "ipchange /tmp/synthetic-ipchange-marker",
+            "tls-verify /tmp/synthetic-tls-verify-marker",
+            "auth-user-pass-verify /tmp/synthetic-auth-marker via-file",
+            "client-connect /tmp/synthetic-client-connect-marker",
+            "client-disconnect /tmp/synthetic-client-disconnect-marker",
+            "learn-address /tmp/synthetic-learn-address-marker",
+            "script-security 2",
+            "management 127.0.0.1 7505",
+            "config /tmp/synthetic-included-config",
+            "ca /tmp/synthetic-external-ca.pem",
+            "key /tmp/synthetic-external-key.pem",
+            "setenv opt synthetic-unknown-option",
+            "synthetic-unknown-option value",
+        )
+        for directive in directives:
+            with self.subTest(directive=directive.split()[0]):
+                profile = self.base_profile().replace(
+                    "nobind\n", f"nobind\n{directive}\n"
+                )
+                self.assert_profile_rejected(profile)
+
+    def test_remote_must_be_single_public_ipv4_matching_candidate(self):
+        invalid_remotes = (
+            "vpn.synthetic.invalid 1194",
+            "127.0.0.1 1194",
+            "10.20.30.40 1194",
+            "169.254.10.20 1194",
+            "192.0.2.44 1194",
+            "1.1.1.1 1194",
+            "8.8.8.8 0",
+            "8.8.8.8 65536",
+            "8.8.8.8 1194 remote-random-hostname",
+        )
+        for remote in invalid_remotes:
+            with self.subTest(remote_class=remote.split()[0]):
+                profile = self.base_profile().replace(
+                    f"remote {self.CANDIDATE_IP} 1194", f"remote {remote}"
+                )
+                self.assert_profile_rejected(profile)
+
+        self.assert_profile_rejected(self.base_profile(), candidate_ip="192.168.0.4")
+
+    def test_duplicate_or_ambiguous_options_and_inline_blocks_are_rejected(self):
+        ca_block = (
+            "<ca>\n"
+            "-----BEGIN CERTIFICATE-----\n"
+            "Y2E=\n"
+            "-----END CERTIFICATE-----\n"
+            "</ca>\n"
+        )
+        malformed_profiles = (
+            self.base_profile() + f"remote {self.CANDIDATE_IP} 443\n",
+            self.base_profile().replace("proto udp\n", "proto udp\nproto tcp-client\n"),
+            self.base_profile().replace("client\n", "client\ntls-client\n"),
+            self.base_profile().replace("nobind\n", "nobind\nnobind\n"),
+            self.base_profile() + ca_block,
+            self.base_profile().replace("</ca>\n", "</ca>\n</ca>\n", 1),
+            self.base_profile().replace("proto udp\n", "proto udp6\n"),
+            self.base_profile().replace("remote 8.8.8.8 1194\n", 'remote "8.8.8.8" 1194\n'),
+            self.base_profile().replace("nobind\n", "nobind # inline comment\n"),
+            self.base_profile().replace("</ca>\n", "</ca>\nup /tmp/inline-marker\n", 1),
+            self.base_profile().replace(
+                "Y2E=\n", "up /tmp/inline-block-marker\nY2E=\n", 1
+            ),
+            self.base_profile().replace("<ca>\n", "<connection>\n<ca>\n", 1),
+        )
+        for profile in malformed_profiles:
+            with self.subTest(profile_size=len(profile)):
+                self.assert_profile_rejected(profile)
+
+    def test_malformed_base64_and_utf8_errors_are_generic(self):
+        for profile_b64 in ("not-base64*", self.encode_profile(b"\xff\xfe")):
+            with self.subTest(profile_kind="invalid-encoding"):
+                with self.assertRaises(webui.VPNGateProfileError) as caught:
+                    webui._sanitize_vpngate_profile(profile_b64, self.CANDIDATE_IP)
+                self.assertNotIn(profile_b64, str(caught.exception))
+                self.assertNotIn("8.8.8.8", str(caught.exception))
+
+    def test_oversized_profile_is_rejected(self):
+        oversized_comments = "#x\n" * (webui.VPNGATE_OVPN_MAX_PROFILE_BYTES // 2)
+        oversized_inline = ("QUJD" * 16) + "\n"
+        oversized_inline = oversized_inline * (
+            webui.VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES // 64 + 1
+        )
+        cases = (
+            self.base_profile() + oversized_comments,
+            self.base_profile().replace(
+                "persist-tun\n",
+                "persist-tun\n#" + "x" * webui.VPNGATE_OVPN_MAX_LINE_BYTES + "\n",
+            ),
+            self.base_profile().replace(
+                "Y2E=\n",
+                oversized_inline,
+            ),
+        )
+        for profile in cases:
+            with self.subTest(profile_size=len(profile)):
+                self.assert_profile_rejected(profile)
+
+    def test_try_candidate_writes_only_the_reconstructed_profile(self):
+        raw_profile = self.base_profile()
+        expected = self.sanitize(raw_profile)
+        encoded = self.encode_profile(raw_profile)
+        process = mock.Mock()
+        process.poll.return_value = 1
+        process.returncode = 1
+        process.stdout = io.StringIO("")
+        observed = {}
+
+        def capture_profile_at_launch(command, **_kwargs):
+            path = command[command.index("--config") + 1]
+            observed["path"] = path
+            observed["config"] = Path(path).read_text(encoding="utf-8")
+            observed["mode"] = Path(path).stat().st_mode & 0o777
+            observed["directory_entries"] = sorted(
+                entry.name for entry in Path(path).parent.iterdir()
+            )
+            return process
+
+        popen = mock.Mock(side_effect=capture_profile_at_launch)
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-profile-sanitize-") as temp_dir:
+            target = Path(temp_dir) / "profile.ovpn"
+            with mock.patch.object(webui, "VPNGATE_OVPN_CONFIG_PATH", str(target)), \
+                 mock.patch.object(webui.subprocess, "Popen", popen), \
+                 mock.patch.object(webui, "_add_ovpn_rule") as add_rule, \
+                 mock.patch.object(webui, "_remove_ovpn_rule"), \
+                 mock.patch.object(webui.time, "sleep"):
+                ok, _error = webui._try_ovpn_candidate({
+                    "ip": self.CANDIDATE_IP,
+                    "ovpn_b64": encoded,
+                })
+
+            self.assertFalse(ok)
+            self.assertEqual(observed["path"], str(target))
+            self.assertEqual(observed["config"], expected["config"])
+            self.assertEqual(observed["mode"], 0o600)
+            self.assertEqual(observed["directory_entries"], ["profile.ovpn"])
+            self.assertNotIn("synthetic-profile-marker", observed["config"])
+            self.assertFalse(target.exists())
+            self.assertEqual(popen.call_count, 1)
+            openvpn_command = popen.call_args.args[0]
+            self.assertEqual(openvpn_command[0], "openvpn")
+            self.assertEqual(openvpn_command[openvpn_command.index("--config") + 1], str(target))
+            add_rule.assert_called_once_with(
+                self.CANDIDATE_IP, expected["remote_proto"], expected["remote_port"]
+            )
+
+    def test_partial_profile_file_is_removed_when_write_fails(self):
+        marker = "synthetic-private-write-failure"
+        raw_profile = self.base_profile()
+        popen = mock.Mock()
+        add_rule = mock.Mock()
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-profile-partial-") as temp_dir:
+            target = Path(temp_dir) / "profile.ovpn"
+            with mock.patch.object(webui, "VPNGATE_OVPN_CONFIG_PATH", str(target)), \
+                 mock.patch.object(webui.os, "fsync", side_effect=OSError(marker)), \
+                 mock.patch.object(webui.subprocess, "Popen", popen), \
+                 mock.patch.object(webui, "_add_ovpn_rule", add_rule), \
+                 mock.patch.object(webui, "_remove_ovpn_rule"):
+                ok, error = webui._try_ovpn_candidate({
+                    "ip": self.CANDIDATE_IP,
+                    "ovpn_b64": self.encode_profile(raw_profile),
+                })
+
+            self.assertFalse(ok)
+            self.assertNotIn(marker, error)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(Path(temp_dir).iterdir()), [])
+            add_rule.assert_not_called()
+            popen.assert_not_called()
+
+    def test_stale_profile_is_removed_before_rejecting_new_payload(self):
+        marker = "synthetic-stale-profile-private-marker"
+        candidate = {
+            "ip": self.CANDIDATE_IP,
+            "ovpn_b64": self.encode_profile(
+                self.base_profile().replace(
+                    "nobind\n", f"nobind\nup /tmp/{marker}\n"
+                )
+            ),
+        }
+        popen = mock.Mock()
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-profile-stale-") as temp_dir:
+            target = Path(temp_dir) / "profile.ovpn"
+            target.write_text(marker, encoding="utf-8")
+            with mock.patch.object(webui, "VPNGATE_OVPN_CONFIG_PATH", str(target)), \
+                 mock.patch.object(webui.subprocess, "Popen", popen):
+                ok, error = webui._try_ovpn_candidate(candidate)
+
+            self.assertFalse(ok)
+            self.assertNotIn(marker, error)
+            self.assertFalse(target.exists())
+            popen.assert_not_called()
+
+    def test_firewall_rule_error_is_generic_and_removes_profile(self):
+        marker = "synthetic-private-rule-error"
+        process = mock.Mock()
+        popen = mock.Mock(return_value=process)
+        remove_rule = mock.Mock()
+
+        with tempfile.TemporaryDirectory(prefix="vpngate-profile-rule-error-") as temp_dir:
+            target = Path(temp_dir) / "profile.ovpn"
+            with mock.patch.object(webui, "VPNGATE_OVPN_CONFIG_PATH", str(target)), \
+                 mock.patch.object(webui, "VPN_PROC", None), \
+                 mock.patch.object(webui, "_add_ovpn_rule", side_effect=RuntimeError(marker)), \
+                 mock.patch.object(webui, "_remove_ovpn_rule", remove_rule), \
+                 mock.patch.object(webui.subprocess, "Popen", popen):
+                ok, error = webui._try_ovpn_candidate({
+                    "ip": self.CANDIDATE_IP,
+                    "ovpn_b64": self.encode_profile(),
+                })
+
+            self.assertFalse(ok)
+            self.assertNotIn(marker, error)
+            self.assertFalse(target.exists())
+            remove_rule.assert_called()
+            popen.assert_not_called()
+
+    def test_malformed_egress_result_stops_process_and_cleans_profile_and_rule(self):
+        marker = "synthetic-private-egress-error"
+        malformed_results = (
+            None,
+            {},
+            {"reachable": "true", "ip": marker},
+            RuntimeError(marker),
+        )
+        for result in malformed_results:
+            with self.subTest(result_kind=type(result).__name__):
+                process = mock.Mock()
+                process.poll.return_value = None
+                popen = mock.Mock(return_value=process)
+                add_rule = mock.Mock()
+                remove_rule = mock.Mock()
+
+                with tempfile.TemporaryDirectory(prefix="vpngate-profile-egress-error-") as temp_dir:
+                    target = Path(temp_dir) / "profile.ovpn"
+                    if isinstance(result, BaseException):
+                        get_public_ip = mock.Mock(side_effect=result)
+                    else:
+                        get_public_ip = mock.Mock(return_value=result)
+                    with mock.patch.object(webui, "VPNGATE_OVPN_CONFIG_PATH", str(target)), \
+                         mock.patch.object(webui, "VPN_PROC", None), \
+                         mock.patch.object(webui, "_add_ovpn_rule", add_rule), \
+                         mock.patch.object(webui, "_remove_ovpn_rule", remove_rule), \
+                         mock.patch.object(webui, "get_vpn_interfaces", return_value=[
+                             {"name": "tun0", "state": "UP"}
+                         ]), \
+                         mock.patch.object(webui, "get_public_ip", get_public_ip), \
+                         mock.patch.object(webui.subprocess, "Popen", popen), \
+                         mock.patch.object(webui.time, "sleep"):
+                        ok, error = webui._try_ovpn_candidate({
+                            "ip": self.CANDIDATE_IP,
+                            "ovpn_b64": self.encode_profile(),
+                        })
+
+                    self.assertFalse(ok)
+                    self.assertNotIn(marker, error)
+                    self.assertFalse(target.exists())
+                    add_rule.assert_called_once_with(self.CANDIDATE_IP, "udp", 1194)
+                    remove_rule.assert_called()
+                    process.terminate.assert_called_once()
+                    process.wait.assert_called()
+                    popen.assert_called_once()
+                    self.assertIs(
+                        popen.call_args.kwargs["stdout"], subprocess.DEVNULL
+                    )
+                    self.assertIs(
+                        popen.call_args.kwargs["stderr"], subprocess.DEVNULL
+                    )
+
+    def test_invalid_profile_never_reaches_openvpn_or_logs_raw_input(self):
+        marker = "synthetic-command-payload-private-marker"
+        raw_profile = self.base_profile().replace(
+            "nobind\n", f"nobind\nup /tmp/{marker}\n"
+        )
+        candidate = {
+            "ip": self.CANDIDATE_IP,
+            "hostname": "candidate.synthetic.invalid",
+            "country": "Synthetic",
+            "country_code": "ZZ",
+            "speed_mbps": 1.0,
+            "ping_ms": 10,
+            "perf_score": 1.0,
+            "ovpn_b64": self.encode_profile(raw_profile),
+        }
+        state = {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 7,
+            "connected": False,
+            "active_tunnel": None,
+            "log": [],
+        }
+        output = io.StringIO()
+        popen = mock.Mock()
+
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
+             mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
+             mock.patch.object(webui, "fetch_ranked_free_tunnels", return_value=[candidate]), \
+             mock.patch.object(webui.subprocess, "Popen", popen), \
+             redirect_stdout(output):
+            webui._run_autoconnect_worker(max_attempts=1)
+
+        self.assertFalse(state["connected"])
+        self.assertFalse(state["running"])
+        self.assertEqual(state["attempt"], 1)
+        serialized = json.dumps(state)
+        self.assertNotIn(marker, output.getvalue())
+        self.assertNotIn(marker, serialized)
+        self.assertNotIn(raw_profile, output.getvalue())
+        self.assertNotIn(raw_profile, serialized)
+        popen.assert_not_called()
 
 
 class SentinelLCDKillSwitchTests(unittest.TestCase):
