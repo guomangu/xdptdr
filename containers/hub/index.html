@@ -371,7 +371,7 @@
   <button id="btn-mobile-more" aria-controls="mobile-more-panel" aria-expanded="false" onclick="toggleMobileMore()"><span class="ric" aria-hidden="true">⋯</span>Plus</button>
 </nav>
 
-<div class="drawer" id="drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawer-title" tabindex="-1">
+<div class="drawer" id="drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawer-title" tabindex="-1" inert>
   <div class="drawer-head">
     <span id="drawer-title">🔎 Inspection</span>
     <button class="sec sm" id="drawer-close" aria-label="Fermer le panneau de détails" onclick="closeDrawer()">Fermer</button>
@@ -379,7 +379,7 @@
   <div class="drawer-body" id="drawer-body"></div>
 </div>
 
-<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></div>
 
 <!-- Menu contextuel : changer le type d'une information à la volée (date, lieu, métier…) -->
 <div id="kind-menu" class="kind-menu" style="display:none;"></div>
