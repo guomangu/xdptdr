@@ -61,7 +61,7 @@ def sha256_hex(data) -> str:
 def gzip_bytes(data) -> bytes:
     if isinstance(data, str):
         data = data.encode("utf-8", errors="replace")
-    return gzip.compress(data or b"", compresslevel=6)
+    return gzip.compress(data or b"", compresslevel=6, mtime=0)
 
 
 def snapshot_filename(sha256: str) -> str:

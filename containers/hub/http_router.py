@@ -209,7 +209,7 @@ def _validate_socmint_callback_auth(handler):
     """Authenticate the loopback SOCMINT capability before reading its body."""
     try:
         peer = ipaddress.ip_address(handler.client_address[0])
-        if peer.ipv4_mapped:
+        if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
             peer = peer.ipv4_mapped
     except (ValueError, IndexError, TypeError):
         peer = None
