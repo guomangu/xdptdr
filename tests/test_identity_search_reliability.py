@@ -277,6 +277,23 @@ class TestSyntheticSearchOutcome(unittest.TestCase):
         self.assertEqual(len(response["results"]), 1)
         self.assertEqual(response["results"][0]["identity_match"], "unanchored")
 
+    def test_email_local_part_alone_does_not_promote_identity_match(self):
+        candidate = {
+            "title": "Fiche de contact fictive",
+            "url": "https://directory.example.invalid/profile/contact-record",
+            "content": "Contact : aster.example@contact.invalid.",
+            "engine": "synthetic-engine",
+            "engines": ["synthetic-engine"],
+        }
+        response = self._run_search_with_stub(
+            lambda *args, **kwargs: {"ok": True, "results": [candidate], "unresponsive_engines": []}
+        )
+
+        self.assertEqual(len(response["results"]), 1)
+        identity_match = response["results"][0]["identity_match"]
+        self.assertNotIn(identity_match, ("name_match", "candidate_match"))
+        self.assertIn(identity_match, ("unanchored", "ambiguous"))
+
     def test_name_collision_filter_drops_single_token_and_near_homonyms(self):
         spec = taxonomy.parse_target_spec(SYNTHETIC_TARGET)
         full_name = {
