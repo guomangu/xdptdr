@@ -1,6 +1,6 @@
 # Micro-conteneur Headless Renderer (port interne 8092) — Chromium headless à la demande
 # Budget RAM cible : 384m · shm_size: 256m · Sans Playwright ni Node.js
-FROM docker.io/library/python:3.11-slim-bookworm
+FROM docker.io/library/python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -9,12 +9,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TOR_SOCKS_HOST=127.0.0.1 \
     TOR_SOCKS_PORT=9050
 
-RUN apt-get update && \
+RUN rm -f /etc/apt/sources.list.d/debian.sources && \
+    printf '%s\n' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261212T000000Z/ bookworm main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261212T000000Z/ bookworm-updates main' \
+      'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261212T000000Z/ bookworm-security main' \
+      > /etc/apt/sources.list && \
+    apt-get -o Acquire::Check-Valid-Until=false update && \
     apt-get install -y --no-install-recommends \
-      chromium \
-      ca-certificates \
-      fonts-liberation && \
-    rm -rf /var/lib/apt/lists/*
+      chromium=156.0.8078.149-1~deb12u1 \
+      ca-certificates=20250419~deb12u2 \
+      fonts-liberation=1:1.07.4-11 && \
+    rm -rf /var/lib/apt/lists/* /var/cache/fontconfig/* /var/cache/ldconfig/* && \
+    rm -f /var/log/alternatives.log /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log && \
+    rm -f /etc/machine-id /var/lib/dbus/machine-id && \
+    touch /etc/machine-id && chmod 0444 /etc/machine-id && \
+    mkdir -p /var/lib/dbus && ln -s /etc/machine-id /var/lib/dbus/machine-id
 
 WORKDIR /opt/renderer
 COPY common /opt/renderer/common

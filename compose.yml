@@ -78,7 +78,7 @@ services:
 
   # 3. Métamoteur OSINT : SearXNG (partage strictement le réseau de Sentinel + API JSON pour SpiderFoot)
   searxng:
-    image: docker.io/searxng/searxng:latest
+    image: docker.io/searxng/searxng:2026.12.12-24d2ed53d@sha256:2c7656ab9a5f6d50783c9345174d126c070de859ac784045b603b90db7effcd0
     container_name: searxng-osint
     env_file:
       - ./.secrets/searxng.env
@@ -115,7 +115,7 @@ services:
   #    Profil "full" uniquement (service lourd) : le profil par défaut s'en passe (snapshots SingleFile légers).
   archivebox:
     profiles: ["full"]
-    image: docker.io/archivebox/archivebox:latest
+    image: docker.io/archivebox/archivebox:0.9.77@sha256:f63170551ec48d7aa087c71e2d093156dbf4b4ed8680e2f97f22483e3bc71e55
     container_name: archivebox-osint
     network_mode: "service:sentinel-dvpn"
     depends_on:
@@ -349,7 +349,7 @@ services:
   # 12. Interface Graphique d'Administration : Portainer CE — profil "full" uniquement (service lourd)
   portainer:
     profiles: ["full"]
-    image: docker.io/portainer/portainer-ce:latest
+    image: docker.io/portainer/portainer-ce:2.45.5@sha256:5511b5ce4f5d40edc4cacb639e1e901cb13483caebbe921fd8b2818bfe556d6a
     container_name: osint-portainer
     security_opt:
       - label=disable

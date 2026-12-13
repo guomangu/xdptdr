@@ -1,27 +1,24 @@
 # LOT 8 — Micro-conteneur NetRecon (port interne 8095) : subfinder + httpx (Go statiques)
-# Multi-stage : build Go (toolchain épinglée, >= go.mod des outils) -> alpine:3.20 + python3
+# Multi-stage : build Go épinglé -> Python Debian Bookworm épinglé
 # Budget RAM cible : 96m · sources passives UNIQUEMENT sans clé API (provider-config.yaml)
-FROM docker.io/library/golang:1.27-alpine AS gobuild
-
-# Versions épinglées (reproductible) — subfinder/httpx récents exigent Go >= 1.26
-ARG SUBFINDER_VERSION=v2.17.0
-ARG HTTPX_VERSION=v1.12.0
+FROM docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS gobuild
 
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local
 
-RUN apk add --no-cache git build-base && \
-    go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@${SUBFINDER_VERSION} && \
-    go install github.com/projectdiscovery/httpx/cmd/httpx@${HTTPX_VERSION}
+WORKDIR /build
+COPY go.mod go.sum ./
+RUN go mod download all && go mod verify && \
+    go install -mod=readonly github.com/projectdiscovery/subfinder/v2/cmd/subfinder && \
+    go install -mod=readonly github.com/projectdiscovery/httpx/cmd/httpx
 
-FROM docker.io/library/alpine:3.20
+FROM docker.io/library/python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     NETRECON_PORT=8095
 
-RUN apk add --no-cache python3 ca-certificates && \
-    mkdir -p /opt/netrecon
+RUN mkdir -p /opt/netrecon
 
 COPY --from=gobuild /go/bin/subfinder /usr/local/bin/subfinder
 COPY --from=gobuild /go/bin/httpx /usr/local/bin/httpx
