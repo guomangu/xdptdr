@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T20:43:11+01:00_
+_Dernière mise à jour : 2026-12-13T21:06:14+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -56,5 +56,5 @@ _Dernière mise à jour : 2026-12-13T20:43:11+01:00_
   - Image Sentinel reconstruite depuis le contexte courant avec `--pull=never --network=none`; les couches étaient locales, empreinte et webui.py concordants. Dans un conteneur éphémère network none: healthcheck exact PASS, TUNSETIFF synthétique PASS (interface détruite à fermeture), OUTPUT DROP + loopback PASS, destination synthétique non allowlistée bloquée avec compteur DROP incrémenté. Aucun réseau externe, VPN, nœud ou service OSINT. Sonde supprimée, conteneur préexistant QA laissé intact; dépôt et quatre worktrees propres.
 - [-] **Phase 2r — Vérifier tunnel Sentinel et kill switch** (`BLOCKED` — 2026-12-13T20:43:11+01:00)
   - Cause: `dvpncli connect` utilise un prix de gas non nul (`0.1udvpn` par défaut) et le besoin de fonds n’est pas confirmé. Aucun nœud Sentinel n’a été connecté. Condition de reprise: autorisation d’un budget on-chain explicite ou validation d’un chemin de tunnel sans transaction. L’image, le healthcheck, TUN et kill switch isolé sont désormais validés.
-- [ ] **Phase 2u — Valider le tunnel VPN Gate gratuit** (`IN_PROGRESS` — 2026-12-13T20:43:11+01:00)
-  - Le projet dispose déjà d’un chemin VPN Gate/OpenVPN sans transaction. Dans un conteneur temporaire avec l’image actuelle, kill switch actif et TUN/NET_ADMIN, tenter au plus un endpoint gratuit (max_attempts=1), sans data volume, Hub/SearXNG ni identité. Vérifier seulement connected, interface TUN, route par tunnel et egress public reachable via VPN; ne jamais imprimer IP/hostname/log/remote/output. Nettoyer/disconnecter après le test. Si échec, aucune nouvelle tentative; diagnostiquer offline.
+- [-] **Phase 2u — Valider le tunnel VPN Gate gratuit** (`BLOCKED` — 2026-12-13T21:06:14+01:00)
+  - Cause: le parcours one-shot isolé s’est arrêté avant la sélection d’une candidate VPN Gate (`connected=false`, `attempts=0`, `error_kind=attempt_timeout`); aucun processus OpenVPN ni tunnel n’a été lancé, donc TUN/route/egress restent non vérifiés. Le conteneur temporaire a été supprimé par cleanup; `qa-sentinel-inspect2` est resté intact. Aucune requête d’identité n’a été effectuée. Reprise: diagnostiquer hors ligne le délai du catalogue/préflight et corriger ou borner son comportement avec validation synthétique; un nouvel essai live ne pourra être planifié qu’après ce correctif dans un jalon distinct.
