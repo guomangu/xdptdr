@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T11:32:48+01:00_
+_Dernière mise à jour : 2026-12-13T11:34:56+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -16,3 +16,5 @@ _Dernière mise à jour : 2026-12-13T11:32:48+01:00_
   - Intégré sur main avec backend, tests et docs. `python3 tests/run_ci.py` passe 129/129 depuis le dépôt principal après fusion; compileall, 17 node --check, bash -n, YAML Compose et git diff-check passent. Neuf images locales ont chacune deux builds rootless bit-identiques sur amd64; Sentinel est aussi vérifié deux fois sur arm64. La matrice des digests/couches et limites est documentée. Aucun service applicatif ni donnée runtime n’a été utilisé; worktrees propres.
 - [-] **Phase 6 — Chiffrement au repos et effacement vérifiable** (`BLOCKED` — 2026-12-13T08:40:08+01:00)
   - Cause persistante: gocryptfs upstream est vérifié mais FUSE mount échoue `Operation not permitted` dans ce runner; la vue déchiffrée et son bind mount rootless/SELinux ne peuvent pas être testés. SQLCipher 4.20/sqlcipher3 0.6.5 valide migration, absence de sentinelles en DB/WAL, mauvais key et rekey en tempdir mais laisse JSON, logs, dossiers et archives lisibles; aucune solution partielle n’est intégrée. Documentation mergeée: inventaire complet de HUB_DATA_DIR et ArchiveBox, options sourcées, portée et limites. Condition de reprise: Linux runner permettant FUSE non privilégié et bind mount rootless avec SELinux, ou autre solution complète testable en tempdir. Aucun runtime n’a été modifié.
+- [ ] **Phase 2c — Couverture des moteurs et diagnostic de requêtes** (`IN_PROGRESS` — 2026-12-13T11:34:56+01:00)
+  - La recherche live autorisée via Google CSE, DuckDuckGo, Mojeek et Startpage n’a renvoyé aucune source et signalait un état degraded. Le code de requêtes impose une clause OR de nombreuses formes DOB à chaque requête personne. Vérifier hors identité l’inventaire réel des moteurs actifs et la couverture de l’allowlist, identifier si la stratégie DOB est trop restrictive pour les moteurs, puis intégrer un changement justifié avec tests/docs; conserver une sélection explicite et ne jamais envoyer une recherche nom seul.
