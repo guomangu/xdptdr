@@ -134,6 +134,17 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("focusDossierDeleteResult()", self.js)
         self.assertIn("document.getElementById('toast')", self.js)
 
+    def test_operations_module_loads_after_dossiers_before_runtime_handlers(self):
+        scripts = re.findall(r'<script\s+src="/static/js/([^"]+)"', self.index_html)
+        self.assertLess(scripts.index("03-dossiers-tools.js"), scripts.index("03c-operations-tools.js"))
+        self.assertLess(scripts.index("03c-operations-tools.js"), scripts.index("03b-quick-tools.js"))
+        self.assertLess(scripts.index("03b-quick-tools.js"), scripts.index("11-events-init.js"))
+        operations = (HUB_DIR / "static" / "js" / "03c-operations-tools.js").read_text(encoding="utf-8")
+        self.assertIn("function renderToolsCards()", operations)
+        self.assertIn("async function archiveOneUrl(", operations)
+        self.assertIn("async function triggerAutoPivot(", operations)
+        self.assertIn("async function runWebCheck(", operations)
+
     def test_save_resume_and_stop_controls_have_existing_actions(self):
         self.assertIn("btn-save-dossier", self.elements)
         self.assertIn("btn-stop-live-scan", self.elements)
