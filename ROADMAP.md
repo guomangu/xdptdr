@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T12:51:14+01:00_
+_Dernière mise à jour : 2026-12-13T12:59:44+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T12:51:14+01:00)
-  - Recherche réelle avec ancres améliorées via GitHub seul: HTTP 200, degraded, 6 requêtes, zéro source/contact; précédent delta via les quatre moteurs explicites également zero/degraded. Le vrai chemin Sentinel dVPN a été testé en stack temporaire: endpoint de nœuds gratuit sans prix nul explicite; essai `dvpncli --page.limit 100` code 1 sans JSON, donc aucun nœud gratuit vérifié, aucune connexion ni recherche sur ce chemin. Toute ressource temporaire a été supprimée. Correctif ancres métier/ville/CP intégré et validé CI 161/161. Suite: une seule recherche incrémentale bornée via catégorie SearXNG `general` standard (sans liste moteurs explicite), toujours nom complet+DOB+ancres, external enrichments off, pour couvrir le comportement normal du Hub.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T12:59:44+01:00)
+  - Tentative mode général non exécutée: dans la stack Sentinel temporaire, `/health` et OUTPUT DROP actifs, IPv6 désactivé; `tun` a signalé UP sans route tun, l’autoconnexion VPN Gate/OpenVPN a échoué 7/7 et l’egress est resté bloqué. Aucun Hub/SearXNG, aucun plan ni POST identité. Nœud Sentinel dVPN gratuit non confirmé; aucun connect. Tous conteneurs, réseau, tags et tempdir supprimés. Phase ouverte; reprendre seulement avec tunnel et route vérifiés, sans trafic hors tunnel.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
