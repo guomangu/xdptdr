@@ -20,6 +20,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -66,6 +67,10 @@ VPNGATE_MAX_COMPRESSED_BYTES = 8 * 1024 * 1024
 VPNGATE_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
 VPNGATE_READ_CHUNK_BYTES = 64 * 1024
 VPNGATE_CACHE_PATH = "/tmp/vpngate_cache.csv"
+VPNGATE_OVPN_MAX_PROFILE_BYTES = 256 * 1024
+VPNGATE_OVPN_MAX_LINE_BYTES = 4 * 1024
+VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES = 128 * 1024
+VPNGATE_OVPN_CONFIG_PATH = "/tmp/osint_free_vpn.ovpn"
 
 
 class VPNGateFeedError(RuntimeError):
@@ -73,6 +78,343 @@ class VPNGateFeedError(RuntimeError):
 
     def __init__(self):
         super().__init__("VPN Gate feed unavailable")
+
+
+class VPNGateProfileError(ValueError):
+    """Generic rejection of an untrusted VPN Gate OpenVPN profile."""
+
+    def __init__(self):
+        super().__init__("VPN Gate profile rejected")
+
+
+def _validate_vpngate_inline_block(name, lines):
+    """Validate one bounded PEM/static-key block without interpreting it as config."""
+    if not lines or len("\n".join(lines).encode("utf-8")) > VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES:
+        raise VPNGateProfileError()
+
+    if name in {"ca", "cert"}:
+        allowed_markers = {"CERTIFICATE"}
+    elif name == "key":
+        allowed_markers = {"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"}
+    else:
+        allowed_markers = {"OpenVPN Static key V1"}
+
+    output = []
+    open_marker = None
+    payload = []
+    pem_count = 0
+    static_key_char_count = 0
+    for line in lines:
+        if line.startswith("-----BEGIN ") and line.endswith("-----"):
+            if open_marker is not None:
+                raise VPNGateProfileError()
+            marker = line[len("-----BEGIN "):-5]
+            if marker not in allowed_markers:
+                raise VPNGateProfileError()
+            open_marker = marker
+            payload = []
+            output.append(line)
+            continue
+        if line.startswith("-----END ") and line.endswith("-----"):
+            marker = line[len("-----END "):-5]
+            if open_marker is None or marker != open_marker:
+                raise VPNGateProfileError()
+            if name in {"ca", "cert", "key"}:
+                encoded = "".join(payload)
+                if not encoded:
+                    raise VPNGateProfileError()
+                try:
+                    base64.b64decode(encoded, validate=True)
+                except Exception:
+                    raise VPNGateProfileError() from None
+            elif not payload or any(not re.fullmatch(r"[0-9A-Fa-f]+", item) for item in payload):
+                raise VPNGateProfileError()
+            else:
+                static_key_char_count = sum(len(item) for item in payload)
+            open_marker = None
+            payload = []
+            pem_count += 1
+            output.append(line)
+            continue
+
+        if open_marker is None:
+            # The static-key format permits comments before its marker. PEM
+            # blocks do not; reject anything else rather than preserve it.
+            if name in {"tls-auth", "tls-crypt"} and (not line or line.startswith("#")):
+                continue
+            raise VPNGateProfileError()
+        if name in {"ca", "cert", "key"}:
+            if not re.fullmatch(r"[A-Za-z0-9+/=]+", line):
+                raise VPNGateProfileError()
+            payload.append(line)
+        else:
+            if not re.fullmatch(r"[0-9A-Fa-f]+", line):
+                raise VPNGateProfileError()
+            payload.append(line)
+        output.append(line)
+
+    if open_marker is not None or not pem_count:
+        raise VPNGateProfileError()
+    if name != "ca" and pem_count != 1:
+        raise VPNGateProfileError()
+    if name in {"tls-auth", "tls-crypt"} and static_key_char_count != 512:
+        raise VPNGateProfileError()
+    return output
+
+
+def _sanitize_vpngate_profile(profile_b64, candidate_ip):
+    """Decode and rebuild a minimal, allowlisted config from untrusted VPN Gate data.
+
+    The feed is allowed to supply only the candidate's public IPv4 endpoint, a
+    transport selection, a small set of client/TLS settings, and inline crypto
+    material. No input line is copied into the resulting config verbatim.
+    """
+    try:
+        candidate = ipaddress.IPv4Address(candidate_ip)
+        if not candidate.is_global:
+            raise VPNGateProfileError()
+        if not isinstance(profile_b64, str):
+            raise VPNGateProfileError()
+        max_encoded = 4 * ((VPNGATE_OVPN_MAX_PROFILE_BYTES + 2) // 3)
+        if len(profile_b64) > max_encoded:
+            raise VPNGateProfileError()
+        encoded = profile_b64.strip()
+        if not encoded or len(encoded) > max_encoded or not encoded.isascii():
+            raise VPNGateProfileError()
+        raw = base64.b64decode(encoded, validate=True)
+        if not raw or len(raw) > VPNGATE_OVPN_MAX_PROFILE_BYTES:
+            raise VPNGateProfileError()
+        text = raw.decode("utf-8", errors="strict")
+    except VPNGateProfileError:
+        raise
+    except Exception:
+        raise VPNGateProfileError() from None
+
+    if "\x00" in text or "\ufeff" in text or "\r" in text.replace("\r\n", ""):
+        raise VPNGateProfileError()
+    text = text.replace("\r\n", "\n")
+    lines = text.split("\n")
+    if len(lines) > 4096:
+        raise VPNGateProfileError()
+
+    values = {}
+    blocks = {}
+    compression_seen = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if len(line.encode("utf-8")) > VPNGATE_OVPN_MAX_LINE_BYTES:
+            raise VPNGateProfileError()
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if any(char in stripped for char in ('"', "'", "\\", "\t")):
+            raise VPNGateProfileError()
+
+        block_open = re.fullmatch(r"<(ca|cert|key|tls-auth|tls-crypt)>", stripped)
+        if block_open:
+            name = block_open.group(1)
+            if name in blocks:
+                raise VPNGateProfileError()
+            block_lines = []
+            block_bytes = 0
+            close_tag = f"</{name}>"
+            while index < len(lines):
+                block_line = lines[index]
+                index += 1
+                if len(block_line.encode("utf-8")) > VPNGATE_OVPN_MAX_LINE_BYTES:
+                    raise VPNGateProfileError()
+                if block_line.strip() == close_tag:
+                    break
+                if any(ord(char) < 32 and char != "\t" for char in block_line):
+                    raise VPNGateProfileError()
+                block_bytes += len(block_line.encode("utf-8")) + 1
+                if block_bytes > VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES:
+                    raise VPNGateProfileError()
+                # Inline material is never parsed as directives. It is later
+                # checked for a single expected PEM/static-key structure.
+                block_lines.append(block_line.strip())
+            else:
+                raise VPNGateProfileError()
+            blocks[name] = _validate_vpngate_inline_block(name, block_lines)
+            continue
+
+        if stripped.startswith("<") or stripped.startswith("</"):
+            raise VPNGateProfileError()
+        if any(char in stripped for char in "#;"):
+            # Comments are supported only as whole lines above; OpenVPN's
+            # escaping/quote rules are deliberately not emulated here.
+            raise VPNGateProfileError()
+
+        parts = stripped.split()
+        key = parts[0].lower()
+        args = parts[1:]
+        if key in values:
+            raise VPNGateProfileError()
+
+        if key == "remote":
+            if len(args) not in {1, 2, 3}:
+                raise VPNGateProfileError()
+            try:
+                remote = ipaddress.IPv4Address(args[0])
+            except Exception:
+                raise VPNGateProfileError() from None
+            if not remote.is_global or remote != candidate:
+                raise VPNGateProfileError()
+            port = None
+            if len(args) >= 2:
+                if not args[1].isascii() or not args[1].isdigit():
+                    raise VPNGateProfileError()
+                try:
+                    port = int(args[1], 10)
+                except Exception:
+                    raise VPNGateProfileError() from None
+                if not 1 <= port <= 65535:
+                    raise VPNGateProfileError()
+            inline_proto = None
+            if len(args) == 3:
+                proto_map = {
+                    "udp": "udp", "udp4": "udp",
+                    "tcp": "tcp", "tcp4": "tcp",
+                    "tcp-client": "tcp", "tcp4-client": "tcp",
+                }
+                inline_proto = proto_map.get(args[2].lower())
+                if inline_proto is None:
+                    raise VPNGateProfileError()
+            values[key] = (str(remote), port, inline_proto)
+        elif key == "port":
+            if len(args) != 1 or not args[0].isascii() or not args[0].isdigit():
+                raise VPNGateProfileError()
+            try:
+                port = int(args[0], 10)
+            except Exception:
+                raise VPNGateProfileError() from None
+            if not 1 <= port <= 65535:
+                raise VPNGateProfileError()
+            values[key] = port
+        elif key == "proto":
+            if len(args) != 1:
+                raise VPNGateProfileError()
+            proto_map = {
+                "udp": "udp", "udp4": "udp",
+                "tcp": "tcp", "tcp4": "tcp",
+                "tcp-client": "tcp", "tcp4-client": "tcp",
+            }
+            proto = proto_map.get(args[0].lower())
+            if proto is None:
+                raise VPNGateProfileError()
+            values[key] = proto
+        elif key in {"client", "tls-client", "nobind", "persist-key", "persist-tun"}:
+            if args:
+                raise VPNGateProfileError()
+            values[key] = True
+        elif key == "dev":
+            if args != ["tun"]:
+                raise VPNGateProfileError()
+            values[key] = "tun"
+        elif key == "remote-cert-tls":
+            if [arg.lower() for arg in args] != ["server"]:
+                raise VPNGateProfileError()
+            values[key] = "server"
+        elif key == "resolv-retry":
+            if [arg.lower() for arg in args] != ["infinite"]:
+                raise VPNGateProfileError()
+            values[key] = "infinite"
+        elif key == "key-direction":
+            if len(args) != 1 or args[0] not in {"0", "1"}:
+                raise VPNGateProfileError()
+            values[key] = args[0]
+        elif key == "cipher":
+            allowed = {"AES-128-CBC", "AES-256-CBC", "AES-128-GCM", "AES-256-GCM"}
+            cipher = args[0].upper() if len(args) == 1 else ""
+            if cipher not in allowed:
+                raise VPNGateProfileError()
+            values[key] = cipher
+        elif key == "auth":
+            allowed = {"SHA1", "SHA256", "SHA384", "SHA512"}
+            auth = args[0].upper() if len(args) == 1 else ""
+            if auth not in allowed:
+                raise VPNGateProfileError()
+            values[key] = auth
+        elif key == "verb":
+            if len(args) != 1 or args[0] not in {"0", "1", "2", "3", "4"}:
+                raise VPNGateProfileError()
+            values[key] = args[0]
+        elif key == "redirect-gateway":
+            if len(args) > 1 or (args and args[0].lower() != "def1"):
+                raise VPNGateProfileError()
+            values[key] = "def1"
+        elif key == "comp-lzo":
+            if args and [arg.lower() for arg in args] not in (["yes"], ["no"], ["adaptive"]):
+                raise VPNGateProfileError()
+            if compression_seen:
+                raise VPNGateProfileError()
+            compression_seen = True
+        elif key == "compress":
+            if args and [arg.lower() for arg in args] not in (["stub"], ["stub-v2"], ["lzo"], ["lz4"], ["lz4-v2"], ["migrate"]):
+                raise VPNGateProfileError()
+            if compression_seen:
+                raise VPNGateProfileError()
+            compression_seen = True
+        else:
+            # Includes script/plugin hooks, config/include paths and every
+            # directive whose semantics are not explicitly reconstructed.
+            raise VPNGateProfileError()
+
+        if key in {"client", "tls-client", "nobind", "persist-key", "persist-tun"} and values[key] is not True:
+            raise VPNGateProfileError()
+
+    if not {"dev", "remote", "remote-cert-tls"}.issubset(values) or "ca" not in blocks:
+        raise VPNGateProfileError()
+    if ("client" in values) == ("tls-client" in values):
+        raise VPNGateProfileError()
+    remote_ip, remote_port, inline_proto = values["remote"]
+    if "proto" in values and inline_proto is not None:
+        raise VPNGateProfileError()
+    if "port" in values and remote_port is not None:
+        raise VPNGateProfileError()
+    remote_port = remote_port if remote_port is not None else values.get("port", 1194)
+    remote_proto = values.get("proto") or inline_proto or "udp"
+    if ("cert" in blocks) != ("key" in blocks):
+        raise VPNGateProfileError()
+    if "tls-auth" in blocks and "tls-crypt" in blocks:
+        raise VPNGateProfileError()
+    if "key-direction" in values and "tls-auth" not in blocks:
+        raise VPNGateProfileError()
+
+    config = [
+        "client",
+        "dev tun",
+        f"proto {'tcp-client' if remote_proto == 'tcp' else 'udp'}",
+        f"remote {remote_ip} {remote_port}",
+        "nobind",
+        "persist-key",
+        "persist-tun",
+        "remote-cert-tls server",
+    ]
+    if "resolv-retry" in values:
+        config.append("resolv-retry infinite")
+    if "cipher" in values:
+        config.append(f"cipher {values['cipher']}")
+    if "auth" in values:
+        config.append(f"auth {values['auth']}")
+    if "key-direction" in values:
+        config.append(f"key-direction {values['key-direction']}")
+    # `client` enables option pulling. Ignore all server-pushed routes/DNS and
+    # install only our local full-tunnel route policy below.
+    config.extend(("route-nopull", "redirect-gateway def1", "dhcp-option DNS 1.1.1.1", "dhcp-option DNS 9.9.9.9"))
+    for name in ("ca", "cert", "key", "tls-auth", "tls-crypt"):
+        if name in blocks:
+            config.append(f"<{name}>")
+            config.extend(blocks[name])
+            config.append(f"</{name}>")
+    return {
+        "config": "\n".join(config) + "\n",
+        "remote_ip": remote_ip,
+        "remote_port": remote_port,
+        "remote_proto": remote_proto,
+    }
 
 
 class _SentinelLCDRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -888,22 +1230,81 @@ def _add_ovpn_rule(ip, proto, port):
     ACTIVE_OVPN_RULE = (ip, proto, str(port))
 
 
+def _remove_vpngate_profile_file():
+    """Remove only the fixed VPN Gate profile path; unlink never follows symlinks."""
+    try:
+        os.unlink(VPNGATE_OVPN_CONFIG_PATH)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _write_vpngate_profile_file(config_text):
+    """Atomically write only rebuilt config with owner-only permissions."""
+    temp_path = None
+    fd = None
+    try:
+        directory = os.path.dirname(VPNGATE_OVPN_CONFIG_PATH) or "."
+        fd, temp_path = tempfile.mkstemp(prefix=".vpngate-profile-", dir=directory)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as profile_file:
+            fd = None
+            profile_file.write(config_text)
+            profile_file.flush()
+            os.fsync(profile_file.fileno())
+        os.replace(temp_path, VPNGATE_OVPN_CONFIG_PATH)
+        temp_path = None
+        return True
+    except Exception:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _stop_vpngate_openvpn_process():
+    global VPN_PROC
+    process = VPN_PROC
+    if process is not None:
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+        VPN_PROC = None
+
+
 def disconnect_vpn():
     global VPN_PROC, ACTIVE_TUNNEL
-    if VPN_PROC is not None and VPN_PROC.poll() is None:
-        VPN_PROC.terminate()
-        try:
-            VPN_PROC.wait(timeout=6)
-        except subprocess.TimeoutExpired:
-            VPN_PROC.kill()
-        VPN_PROC = None
+    _stop_vpngate_openvpn_process()
     run_cmd(["pkill", "-TERM", "-f", "dvpncli connect"], timeout=5)
     run_cmd(["pkill", "-TERM", "-f", "openvpn --config /tmp/osint_free_vpn.ovpn"], timeout=5)
     _remove_ovpn_rule()
+    profile_removed = _remove_vpngate_profile_file()
     ACTIVE_TUNNEL = None
     AUTOCONNECT_STATE["connected"] = False
     AUTOCONNECT_STATE["active_tunnel"] = None
-    return {"ok": True, "output": "Tunnel VPN déconnecté proprement (SIGTERM)."}
+    return {
+        "ok": profile_removed,
+        "output": "Tunnel VPN déconnecté; profil temporaire supprimé." if profile_removed else "Nettoyage du profil temporaire impossible.",
+    }
 
 
 def _vpngate_remaining(deadline):
@@ -1153,37 +1554,20 @@ def _autoconnect_log(msg):
         AUTOCONNECT_STATE["log"] = AUTOCONNECT_STATE["log"][-60:]
 
 
-def _try_ovpn_candidate(cand):
+def _connect_vpngate_profile(safe_profile):
     global VPN_PROC
+    ovpn_path = VPNGATE_OVPN_CONFIG_PATH
     try:
-        ovpn_text = base64.b64decode(cand["ovpn_b64"]).decode("utf-8", errors="replace")
-    except Exception as exc:
-        return False, f"Décodage .ovpn impossible: {exc}"
+        if not _write_vpngate_profile_file(safe_profile["config"]):
+            _remove_vpngate_profile_file()
+            return False, "Impossible de préparer le profil VPN Gate."
+    except Exception:
+        _remove_vpngate_profile_file()
+        return False, "Impossible de préparer le profil VPN Gate."
 
-    remote_m = re.search(r"^\s*remote\s+([0-9.]+)\s+(\d+)", ovpn_text, re.MULTILINE)
-    proto_m = re.search(r"^\s*proto\s+(tcp|udp)", ovpn_text, re.MULTILINE | re.IGNORECASE)
-    remote_ip = remote_m.group(1) if remote_m else cand["ip"]
-    remote_port = remote_m.group(2) if remote_m else "443"
-    remote_proto = proto_m.group(1).lower() if proto_m else "tcp"
-
-    # Nettoyer les options incompatibles OpenVPN 2.7 / OpenSSL 3.5
-    cleaned_lines = []
-    has_redirect = False
-    for line in ovpn_text.splitlines():
-        s = line.strip().lower()
-        if s.startswith("comp-lzo") or s.startswith("compress "):
-            continue
-        if s.startswith("redirect-gateway"):
-            has_redirect = True
-        cleaned_lines.append(line)
-    if not has_redirect:
-        cleaned_lines.append("redirect-gateway def1")
-    cleaned_lines.append("dhcp-option DNS 1.1.1.1")
-    cleaned_lines.append("dhcp-option DNS 9.9.9.9")
-
-    ovpn_path = "/tmp/osint_free_vpn.ovpn"
-    with open(ovpn_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(cleaned_lines) + "\n")
+    remote_ip = safe_profile["remote_ip"]
+    remote_port = safe_profile["remote_port"]
+    remote_proto = safe_profile["remote_proto"]
 
     # Autorisation chirurgicale dans le Kill Switch uniquement pour cet endpoint VPN
     _add_ovpn_rule(remote_ip, remote_proto, remote_port)
@@ -1200,44 +1584,86 @@ def _try_ovpn_candidate(cand):
         "--nobind",
         "--verb", "2",
     ]
-    VPN_PROC = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        VPN_PROC = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        _remove_ovpn_rule()
+        VPN_PROC = None
+        _remove_vpngate_profile_file()
+        return False, "OpenVPN n'a pas pu démarrer."
 
     # Attendre l'interface tun* (jusqu'à 12s)
     tun_ready = False
-    for _ in range(12):
-        if VPN_PROC.poll() is not None:
-            out = (VPN_PROC.stdout.read() if VPN_PROC.stdout else "")[-300:]
-            _remove_ovpn_rule()
-            return False, f"OpenVPN arrêté prématurément ({out.strip() or 'code ' + str(VPN_PROC.returncode)})"
-        if any(i["name"].startswith("tun") and i["state"] == "UP" for i in get_vpn_interfaces()):
-            tun_ready = True
-            break
-        time.sleep(1)
+    try:
+        for _ in range(12):
+            if VPN_PROC.poll() is not None:
+                _remove_ovpn_rule()
+                VPN_PROC = None
+                _remove_vpngate_profile_file()
+                return False, "OpenVPN s'est arrêté avant d'établir le tunnel."
+            if any(i["name"].startswith("tun") and i["state"] == "UP" for i in get_vpn_interfaces()):
+                tun_ready = True
+                break
+            time.sleep(1)
+    except Exception:
+        _stop_vpngate_openvpn_process()
+        _remove_ovpn_rule()
+        _remove_vpngate_profile_file()
+        return False, "Impossible de vérifier l'état du tunnel VPN Gate."
 
     if not tun_ready:
-        VPN_PROC.terminate()
-        try:
-            VPN_PROC.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            VPN_PROC.kill()
-        VPN_PROC = None
+        _stop_vpngate_openvpn_process()
         _remove_ovpn_rule()
-        return False, "Timeout handshake OpenVPN (>12s)"
+        _remove_vpngate_profile_file()
+        return False, "Délai de connexion OpenVPN dépassé."
+
+    # OpenVPN parsed the configuration before opening the tunnel. Keep no
+    # reusable profile file once that point has been reached.
+    if not _remove_vpngate_profile_file():
+        _stop_vpngate_openvpn_process()
+        _remove_ovpn_rule()
+        return False, "Impossible de nettoyer le profil VPN Gate temporaire."
 
     # Vérifier la connectivité réelle et la nouvelle IP publique à travers le tunnel
     time.sleep(1)
-    ip_info = get_public_ip()
-    if not ip_info["reachable"]:
-        VPN_PROC.terminate()
-        try:
-            VPN_PROC.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            VPN_PROC.kill()
-        VPN_PROC = None
+    try:
+        ip_info = get_public_ip()
+        if (
+            not isinstance(ip_info, dict)
+            or ip_info.get("reachable") is not True
+            or not isinstance(ip_info.get("ip"), str)
+            or not ip_info["ip"].strip()
+            or len(ip_info["ip"]) > 128
+        ):
+            raise ValueError()
+    except Exception:
+        _stop_vpngate_openvpn_process()
         _remove_ovpn_rule()
-        return False, "Tunnel monté mais aucun trafic Internet sortant vérifié"
+        _remove_vpngate_profile_file()
+        return False, "Vérification de la connectivité du tunnel impossible."
 
-    return True, ip_info["ip"]
+    return True, ip_info["ip"].strip()
+
+
+def _try_ovpn_candidate(cand):
+    """Validate candidate input and leave no partial profile/process on errors."""
+    if not _remove_vpngate_profile_file():
+        return False, "Impossible de nettoyer le profil VPN Gate précédent."
+    try:
+        safe_profile = _sanitize_vpngate_profile(cand["ovpn_b64"], cand["ip"])
+        return _connect_vpngate_profile(safe_profile)
+    except Exception:
+        # Never echo the profile, decode exception, candidate, or subprocess output.
+        try:
+            _stop_vpngate_openvpn_process()
+        except Exception:
+            pass
+        try:
+            _remove_ovpn_rule()
+        except Exception:
+            pass
+        _remove_vpngate_profile_file()
+        return False, "Profil VPN Gate invalide ou connexion impossible."
 
 
 def _run_autoconnect_worker(country="", max_attempts=7):
@@ -1265,10 +1691,7 @@ def _run_autoconnect_worker(country="", max_attempts=7):
 
             for idx, cand in enumerate(top_n, 1):
                 AUTOCONNECT_STATE["attempt"] = idx
-                _autoconnect_log(
-                    f"Essai {idx}/{len(top_n)} : {cand['country']} ({cand['country_code']}) · "
-                    f"{cand['speed_mbps']} Mbps · {cand['ping_ms']} ms · {cand['ip']}..."
-                )
+                _autoconnect_log(f"Essai {idx}/{len(top_n)} du tunnel VPN Gate...")
                 ok, info = _try_ovpn_candidate(cand)
                 if ok:
                     ACTIVE_TUNNEL = {
@@ -1285,16 +1708,14 @@ def _run_autoconnect_worker(country="", max_attempts=7):
                     }
                     AUTOCONNECT_STATE["connected"] = True
                     AUTOCONNECT_STATE["active_tunnel"] = ACTIVE_TUNNEL
-                    _autoconnect_log(
-                        f"✅ Connecté au tunnel #{idx} : {cand['country']} ({cand['speed_mbps']} Mbps, {cand['ping_ms']} ms) · IP publique = {info}"
-                    )
+                    _autoconnect_log(f"Tunnel VPN Gate #{idx} connecté; egress vérifié.")
                     return
                 else:
-                    _autoconnect_log(f"✗ Échec essai {idx}/{len(top_n)} ({cand['ip']}) : {info}")
+                    _autoconnect_log(f"Échec générique de l’essai {idx}/{len(top_n)}.")
 
             _autoconnect_log(f"❌ Les {len(top_n)} tentatives ont échoué. Kill Switch toujours actif (aucune fuite IP).")
-        except Exception as exc:
-            _autoconnect_log(f"❌ Erreur lors de l'auto-connexion : {exc}")
+        except Exception:
+            _autoconnect_log("❌ Échec générique de l’auto-connexion VPN Gate.")
         finally:
             AUTOCONNECT_STATE["running"] = False
 
