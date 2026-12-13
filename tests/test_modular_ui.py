@@ -45,6 +45,10 @@ class TestModularUI(unittest.TestCase):
         class _FakeHandler(hub_app.HubHandler):
             def __init__(self, path):
                 self.path = path
+                self.headers = {
+                    "Host": f"localhost:{hub_app.HUB_PORT}",
+                    "Origin": f"http://localhost:{hub_app.HUB_PORT}",
+                }
 
             def _send_bytes(self, data, content_type, status=200, extra_headers=None):
                 sent["status"] = status
