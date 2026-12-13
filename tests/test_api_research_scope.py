@@ -40,7 +40,9 @@ SYNTHETIC_DOB_QUERY_FORMS = (
     "April 23, 1991",
     "23 avril 1991",
 )
-SEARXNG_ENGINE_ALLOWLIST = ("google cse", "duckduckgo", "braveapi", "mojeek", "startpage")
+SEARXNG_ENGINE_ALLOWLIST = (
+    "google cse", "duckduckgo", "braveapi", "mojeek", "startpage", "github",
+)
 SYNTHETIC_ENGINE_SELECTION = ["mojeek", "startpage"]
 
 
@@ -301,6 +303,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
             ("absent", None, []),
             ("empty", [], []),
             ("selected", SYNTHETIC_ENGINE_SELECTION, SYNTHETIC_ENGINE_SELECTION),
+            ("github", ["github"], ["github"]),
         )
         for case_name, supplied, expected in engine_cases:
             with self.subTest(case=case_name):
@@ -334,6 +337,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
     def test_rest_allowed_engine_list_reaches_delta_and_response(self):
         calls = []
         inv_id = "synthetic-engine-delta"
+        max_selection = list(SEARXNG_ENGINE_ALLOWLIST[:5])
         self.app.save_investigations([{
             "id": inv_id,
             "name": "Synthetic Aster Example",
@@ -357,7 +361,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
                 "inv_id": inv_id,
                 "append_tokens": ["synthetic-new-token"],
                 "run_external_enrichments": False,
-                "searxng_engines": list(SEARXNG_ENGINE_ALLOWLIST),
+                "searxng_engines": max_selection,
             })
 
         self.assertEqual(status, 200, payload)
@@ -365,10 +369,10 @@ class TestSyntheticResearchScope(unittest.TestCase):
         self.assertTrue(payload["incremental"])
         self.assertEqual(calls, [], f"limited delta started non-search work: {calls!r}")
         delta.assert_called_once()
-        self.assertEqual(delta.call_args.kwargs["searxng_engines"], list(SEARXNG_ENGINE_ALLOWLIST))
+        self.assertEqual(delta.call_args.kwargs["searxng_engines"], max_selection)
         self.assertEqual(
             payload["enrichment_controls"]["searxng"]["engines"],
-            list(SEARXNG_ENGINE_ALLOWLIST),
+            max_selection,
         )
 
     def test_mcp_engines_schema_defaults_and_selection_are_forwarded(self):
@@ -392,6 +396,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
             ({"target": SYNTHETIC_TARGET}, []),
             ({"target": SYNTHETIC_TARGET, "searxng_engines": []}, []),
             ({"target": SYNTHETIC_TARGET, "searxng_engines": SYNTHETIC_ENGINE_SELECTION}, SYNTHETIC_ENGINE_SELECTION),
+            ({"target": SYNTHETIC_TARGET, "searxng_engines": ["github"]}, ["github"]),
         )
         with mock.patch.object(self.app, "searxng_engine_selection_error", return_value=None), \
              mock.patch.object(self.app, "perform_investigation", return_value={"ok": True}) as perform:
@@ -506,6 +511,113 @@ class TestSyntheticResearchScope(unittest.TestCase):
         self.assertEqual(params["engines"], ["mojeek"])
         self.assertNotIn("categories", params)
         self.assertIn("engines=mojeek", request_url)
+        rotate.assert_not_called()
+
+    def test_github_engine_is_preflighted_without_categories_and_filters_provenance(self):
+        requested = {
+            "title": "Synthetic GitHub repository result",
+            "url": "https://github.example.invalid/aster-example/synthetic-project",
+            "content": "Synthetic repository fixture; no real person or repository.",
+            "engine": "github",
+            "engines": ["github"],
+        }
+        mixed = {
+            "title": "Synthetic mixed GitHub and DuckDuckGo result",
+            "url": "https://github.example.invalid/mixed",
+            "content": "A result attributed to GitHub and an unrequested source.",
+            "engine": "github",
+            "engines": ["github", "duckduckgo"],
+        }
+        unexpected = {
+            "title": "Synthetic DuckDuckGo fallback",
+            "url": "https://duckduckgo.example.invalid/result",
+            "content": "An unrequested engine result.",
+            "engine": "duckduckgo",
+            "engines": ["duckduckgo"],
+        }
+        unattributed = {
+            "title": "Synthetic result without engine provenance",
+            "url": "https://unattributed.example.invalid/result",
+            "content": "No engine attribution is available.",
+        }
+        config = {
+            "ok": True,
+            "status": 200,
+            "json": {"engines": [
+                {"name": "github", "enabled": True},
+                {"name": "duckduckgo", "enabled": True},
+            ]},
+        }
+        search = {
+            "ok": True,
+            "status": 200,
+            "json": {
+                "results": [requested, mixed, unexpected, unattributed],
+                "unresponsive_engines": [],
+            },
+        }
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            if urlsplit(url).path.endswith("/config"):
+                return config
+            if urlsplit(url).path.endswith("/search"):
+                params = parse_qs(urlsplit(url).query)
+                self.assertEqual(params.get("engines"), ["github"])
+                self.assertNotIn("categories", params)
+                return search
+            self.fail(f"unexpected synthetic HTTP URL: {url}")
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation") as rotate:
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                categories="general",
+                engines="github",
+                force_refresh=True,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+                inv_id="synthetic-github-selection",
+            )
+
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([item["url"] for item in result["results"]], [requested["url"]])
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(
+            [urlsplit(url).path.rsplit("/", 1)[-1] for url in requests],
+            ["config", "search"],
+        )
+        rotate.assert_not_called()
+
+    def test_inactive_github_engine_fails_before_cache_and_search(self):
+        requests = []
+
+        def fake_http(url, **kwargs):
+            requests.append(url)
+            self.assertTrue(urlsplit(url).path.endswith("/config"), url)
+            return {
+                "ok": True,
+                "status": 200,
+                "json": {"engines": [{"name": "github", "enabled": False}]},
+            }
+
+        with mock.patch.object(self.app, "http_json", side_effect=fake_http), \
+             mock.patch.object(self.vault, "get_cached_call") as cached, \
+             mock.patch.object(self.app, "_maybe_rotate_vpn_on_saturation") as rotate:
+            result = self.app.searxng_search(
+                SYNTHETIC_QUERY,
+                engines="github",
+                force_refresh=False,
+                _allow_rotate=False,
+                allow_vpn_rotate=False,
+            )
+
+        self.assertFalse(result["ok"], result)
+        self.assertEqual(result.get("results"), [])
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(urlsplit(requests[0]).path.endswith("/config"))
+        cached.assert_not_called()
         rotate.assert_not_called()
 
     def test_inactive_selection_fails_before_cache_and_search(self):
@@ -951,6 +1063,7 @@ class TestSyntheticResearchScope(unittest.TestCase):
             investigation_service.validate_searxng_engines(["mojeek", "startpage"]),
             ["mojeek", "startpage"],
         )
+        self.assertEqual(investigation_service.validate_searxng_engines(["github"]), ["github"])
         self.assertEqual(
             investigation_service.validate_searxng_engines(["braveapi", "google cse"]),
             ["braveapi", "google cse"],
@@ -1091,6 +1204,32 @@ class TestSyntheticDobScopedQueries(unittest.TestCase):
                 queries = investigation_service.build_osint_queries(target, preset="general")
                 self.assertGreaterEqual(len(queries), 3)
                 self._assert_every_query_has_all_synthetic_dob_forms(queries)
+
+    def test_github_selection_keeps_dob_on_initial_and_fallback_queries(self):
+        calls = []
+
+        def empty_search(query, **kwargs):
+            calls.append((query, kwargs))
+            return {"ok": True, "results": [], "unresponsive_engines": []}
+
+        with mock.patch.object(
+            self.app, "searxng_engine_selection_error", return_value=None
+        ), mock.patch.object(self.app, "searxng_search", side_effect=empty_search):
+            result = self.app.run_unified_searxng(
+                SYNTHETIC_TARGET,
+                preset="general",
+                searxng_engines=["github"],
+                allow_vpn_rotate=False,
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["fallback_used"])
+        self.assertGreater(len(calls), 3, "empty results should exercise initial and fallback queries")
+        queries = [query for query, _kwargs in calls]
+        self._assert_every_query_has_all_synthetic_dob_forms(queries)
+        self.assertTrue(all("aster example" in query.casefold() for query in queries))
+        self.assertFalse(any(query.strip().casefold() == "aster example" for query in queries))
+        self.assertTrue(all(kwargs.get("engines") == "github" for _query, kwargs in calls))
 
     def test_empty_unified_results_keep_raw_and_iso_dob_in_every_fallback_query(self):
         for dob_input in SYNTHETIC_DOB_INPUTS:
