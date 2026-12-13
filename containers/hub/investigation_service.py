@@ -23,6 +23,26 @@ def format_qualifier_clause(qualifiers, max_items: int = 4) -> str:
     return "(" + " OR ".join(parts) + ")" if len(parts) > 1 else parts[0]
 
 
+def birth_date_query_values(target_spec) -> list:
+    """Retourne les formes ISO et source de chaque date de naissance valide."""
+    spec = target_spec or {}
+    birth_dates = spec.get("birth_dates") or ([spec.get("birth_date")] if spec.get("birth_date") else [])
+    raw_birth_dates = spec.get("birth_date_raws") or []
+    return list(dict.fromkeys(
+        str(date).strip()
+        for date in [*birth_dates, *raw_birth_dates]
+        if str(date or "").strip()
+    ))[:8]
+
+
+def format_birth_date_clause(target_spec) -> str:
+    """Construit une clause SearXNG imposant les formes observées du DOB."""
+    quoted_birth_dates = [f'"{date}"' for date in birth_date_query_values(target_spec)]
+    if len(quoted_birth_dates) > 1:
+        return f"({' OR '.join(quoted_birth_dates)})"
+    return quoted_birth_dates[0] if quoted_birth_dates else ""
+
+
 def build_osint_queries(target: str, preset: str = "general") -> list:
     """Génère des requêtes OSINT optimisées à partir de l'analyse multi-termes."""
     spec = taxonomy.parse_target_spec(target)
@@ -94,19 +114,7 @@ def build_osint_queries(target: str, preset: str = "general") -> list:
     # parcours professionnel même quand la cible n'a pas de qualificateurs.
     # Chaque requête garde le noyau complet pour limiter les faux homonymes.
     if preset == "general" and ttype == "person" and core:
-        birth_dates = spec.get("birth_dates") or ([spec.get("birth_date")] if spec.get("birth_date") else [])
-        raw_birth_dates = spec.get("birth_date_raws") or []
-        birth_values = list(dict.fromkeys(
-            str(date).strip()
-            for date in [*birth_dates, *raw_birth_dates]
-            if str(date or "").strip()
-        ))[:8]
-        quoted_birth_dates = [f'"{date}"' for date in birth_values]
-        birth_clause = (
-            f"({' OR '.join(quoted_birth_dates)})"
-            if len(quoted_birth_dates) > 1
-            else (quoted_birth_dates[0] if quoted_birth_dates else "")
-        )
+        birth_clause = format_birth_date_clause(spec)
         if birth_clause:
             # Une date de naissance valide est un garde-fou d'identité: chaque
             # recherche nominative, y compris contact et emploi, doit la garder.

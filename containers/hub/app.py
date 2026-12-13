@@ -985,13 +985,27 @@ def run_unified_searxng(
     # explicite; seul le nom complet constitue un signal de correspondance.
     fallback_used = False
     if not merged and any('"' in q for q in raw_queries):
-        fb_raw = []
-        clean_t = str(spec.get("clean") or target or "").replace('"', "").strip()
-        core_t = str(spec.get("core_entity") or "").replace('"', "").strip()
-        if clean_t and clean_t not in raw_queries:
-            fb_raw.append(clean_t)
-        if core_t and core_t.lower() != clean_t.lower() and core_t not in raw_queries:
-            fb_raw.append(core_t)
+        dob_values = investigation_service.birth_date_query_values(spec)
+        if preset == "general" and spec.get("kind") == "person" and dob_values:
+            # Ne jamais retirer le seul ancrage DOB d'une requête nominative.
+            # Le repli ne relâche que les guillemets des requêtes déjà DOB-bound.
+            fb_raw = list(dict.fromkeys(
+                candidate
+                for query in raw_queries
+                if any(value in query for value in dob_values)
+                for candidate in [query.replace('"', "").strip()]
+                if candidate and candidate not in raw_queries
+            ))
+        else:
+            # Préserver le repli historique pour tous les autres cas, notamment
+            # les recherches généralistes sans DOB.
+            fb_raw = []
+            clean_t = str(spec.get("clean") or target or "").replace('"', "").strip()
+            core_t = str(spec.get("core_entity") or "").replace('"', "").strip()
+            if clean_t and clean_t not in raw_queries:
+                fb_raw.append(clean_t)
+            if core_t and core_t.lower() != clean_t.lower() and core_t not in raw_queries:
+                fb_raw.append(core_t)
         if inv_id and fb_raw:
             fb_queries, fb_skipped = vault.filter_unexecuted_queries(inv_id, "searxng", fb_raw)
             skipped_queries.extend(fb_skipped)
@@ -1069,7 +1083,15 @@ def run_delta_searxng(
         spec = taxonomy.parse_target_spec(full_target)
         core = spec["core_entity"] or base_target
         core_q = f'"{core}"' if " " in core else core
-        delta_queries = [f"{core_q} {append_tokens[0]}"]
+        birth_clause = (
+            investigation_service.format_birth_date_clause(spec)
+            if preset == "general" and spec.get("kind") == "person"
+            else ""
+        )
+        if birth_clause:
+            delta_queries = [f"{core_q} {birth_clause} {append_tokens[0]}"]
+        else:
+            delta_queries = [f"{core_q} {append_tokens[0]}"]
     if inv_id:
         delta_queries, skipped_queries = vault.filter_unexecuted_queries(inv_id, "searxng", delta_queries)
     else:
@@ -2658,7 +2680,7 @@ def perform_investigation(
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "vpn_ip": vpn_ip,
             "dork_preset": preset,
-            "sf_usecase": sf_usecase if run_sf else None,
+            "sf_usecase": sf_usecase if run_external_enrichments and run_sf else None,
             "searxng_queries": [],
             "searxng_count": 0,
             "searxng_results": [],
@@ -2956,7 +2978,7 @@ def perform_investigation(
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "vpn_ip": vpn_ip,
             "dork_preset": preset,
-            "sf_usecase": sf_usecase if run_sf else None,
+            "sf_usecase": sf_usecase if run_external_enrichments and run_sf else None,
             "spiderfoot_scan_id": sf_res.get("scan_id") if (sf_res and sf_res.get("ok")) else None,
             "searxng_queries": searx_res.get("queries", []) if searx_res else [],
             "searxng_count": searx_res.get("count", 0) if searx_res else 0,
@@ -3413,7 +3435,10 @@ def dispatch_mcp(payload, actor="mcp_agent"):
         return res
 
     def _tool_investigate(args):
+        run_searx = args.get("run_searxng", True)
         run_external_enrichments = args.get("run_external_enrichments", True)
+        if not isinstance(run_searx, bool):
+            return {"ok": False, "error": "run_searxng doit être un booléen."}
         if not isinstance(run_external_enrichments, bool):
             return {
                 "ok": False,
@@ -3424,6 +3449,7 @@ def dispatch_mcp(payload, actor="mcp_agent"):
             preset=str(args.get("dork_preset", "general")),
             sf_usecase=str(args.get("sf_usecase", "passive")),
             autopivot_depth=int(args.get("autopivot_depth", 2) or 0),
+            run_searx=run_searx,
             run_external_enrichments=run_external_enrichments,
         )
 
