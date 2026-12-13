@@ -97,6 +97,22 @@ class TestSyntheticBirthDateScoring(unittest.TestCase):
 
                 self.assertGreaterEqual(result["anchor_score"], 0.85)
 
+    def test_exact_date_without_birth_label_does_not_reach_direct_threshold(self):
+        result = self._classify(
+            "23/04/1991. Ingénieure à Nantes. Équipe fictive Nova Atelier."
+        )
+
+        self.assertLess(result["anchor_score"], 0.85)
+
+    def test_birth_label_with_concordant_date_can_reach_direct_threshold(self):
+        for birth_reference in ("Née le 23/04/1991", "Date of birth: 1991-04-23"):
+            with self.subTest(birth_reference=birth_reference):
+                result = self._classify(
+                    f"{birth_reference}. Ingénieure à Nantes. Équipe fictive Nova Atelier."
+                )
+
+                self.assertGreaterEqual(result["anchor_score"], 0.85)
+
 
 class TestSyntheticIdentityExtraction(unittest.TestCase):
     def test_contacts_are_normalized_and_retain_result_provenance(self):
