@@ -20,6 +20,11 @@ from pathlib import Path
 
 import singlefile
 
+_CONTAINERS_ROOT = str(Path(__file__).resolve().parents[1])
+if _CONTAINERS_ROOT not in sys.path:
+    sys.path.insert(0, _CONTAINERS_ROOT)
+from common import url_security
+
 PORT = int(os.environ.get("RENDERER_PORT", "8092"))
 CHROMIUM_BIN = shutil.which("chromium") or shutil.which("chromium-browser") or "/usr/bin/chromium"
 RENDERER_DATA_DIR = os.environ.get("RENDERER_DATA_DIR", "/data")
@@ -29,9 +34,10 @@ _RENDER_SEMAPHORE = threading.Semaphore(2)
 
 
 def render_page(url, take_screenshot=True):
-    url = (url or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return {"ok": False, "error": "URL invalide (http:// ou https:// requis)."}
+    try:
+        url = url_security.validate_url(url).url
+    except url_security.UnsafeURL as exc:
+        return {"ok": False, "error": str(exc)}
 
     base_flags = [
         CHROMIUM_BIN,
@@ -41,13 +47,15 @@ def render_page(url, take_screenshot=True):
         "--disable-dev-shm-usage",
         "--disable-extensions",
         "--disable-background-networking",
+        "--disable-quic",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--disable-sync",
         "--no-first-run",
         "--window-size=1280,900",
         "--virtual-time-budget=8000",
     ]
 
-    with _RENDER_SEMAPHORE:
+    with _RENDER_SEMAPHORE, url_security.FilteringProxy() as proxy:
         with tempfile.TemporaryDirectory(prefix="render_") as tmpdir:
             profile_dir = str(Path(tmpdir) / "profile")
             html_out = ""
@@ -56,7 +64,12 @@ def render_page(url, take_screenshot=True):
             # 1. Extraction du DOM rendu après exécution JS
             try:
                 dom_proc = subprocess.run(
-                    base_flags + [f"--user-data-dir={profile_dir}", "--dump-dom", url],
+                    base_flags + [
+                        f"--user-data-dir={profile_dir}",
+                        f"--proxy-server=http://127.0.0.1:{proxy.port}",
+                        "--proxy-bypass-list=<-loopback>",
+                        "--dump-dom", url,
+                    ],
                     capture_output=True,
                     timeout=22,
                     check=False,
@@ -73,7 +86,12 @@ def render_page(url, take_screenshot=True):
                 shot_path = Path(tmpdir) / "capture.png"
                 try:
                     subprocess.run(
-                        base_flags + [f"--user-data-dir={profile_dir}", f"--screenshot={shot_path}", url],
+                        base_flags + [
+                            f"--user-data-dir={profile_dir}",
+                            f"--proxy-server=http://127.0.0.1:{proxy.port}",
+                            "--proxy-bypass-list=<-loopback>",
+                            f"--screenshot={shot_path}", url,
+                        ],
                         capture_output=True,
                         timeout=22,
                         check=False,
@@ -101,11 +119,13 @@ def snapshot_page(url, use_tor=False, data_dir=None):
     enregistré sous `<data_dir>/snapshots/<sha16>.html.gz`.
     Pages `.onion` : Chromium passe par le proxy SOCKS5 de Tor (socks5h).
     """
-    url = (url or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return {"ok": False, "error": "URL invalide (http:// ou https:// requis)."}
     onion = singlefile.detect_onion(url)
-    proxy_flags = singlefile.chromium_proxy_flags(url, TOR_SOCKS_HOST, TOR_SOCKS_PORT) if (onion or use_tor) else []
+    try:
+        # Onion hostnames are resolved only by the configured SOCKS5h transport.
+        url = url_security.validate_url(url, allow_onion=bool(onion)).url
+    except url_security.UnsafeURL as exc:
+        return {"ok": False, "error": str(exc)}
+    onion = singlefile.detect_onion(url)
 
     base_flags = [
         CHROMIUM_BIN,
@@ -115,18 +135,29 @@ def snapshot_page(url, use_tor=False, data_dir=None):
         "--disable-dev-shm-usage",
         "--disable-extensions",
         "--disable-background-networking",
+        "--disable-quic",
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--disable-sync",
         "--no-first-run",
         "--window-size=1280,900",
         "--virtual-time-budget=8000",
     ]
 
-    with _RENDER_SEMAPHORE:
+    with _RENDER_SEMAPHORE, url_security.FilteringProxy(
+        allow_onion=bool(onion),
+        tor_host=TOR_SOCKS_HOST,
+        tor_port=TOR_SOCKS_PORT,
+    ) as proxy:
         with tempfile.TemporaryDirectory(prefix="snap_") as tmpdir:
             profile_dir = str(Path(tmpdir) / "profile")
             try:
                 dom_proc = subprocess.run(
-                    base_flags + proxy_flags + [f"--user-data-dir={profile_dir}", "--dump-dom", url],
+                    base_flags + [
+                        f"--user-data-dir={profile_dir}",
+                        f"--proxy-server=http://127.0.0.1:{proxy.port}",
+                        "--proxy-bypass-list=<-loopback>",
+                        "--dump-dom", url,
+                    ],
                     capture_output=True,
                     timeout=25,
                     check=False,
@@ -146,6 +177,7 @@ def snapshot_page(url, use_tor=False, data_dir=None):
     raw = single_html.encode("utf-8", errors="replace")
     sha = singlefile.sha256_hex(raw)
     gz = singlefile.gzip_bytes(raw)
+    file_sha = singlefile.sha256_hex(gz)
 
     out_dir = Path(data_dir or RENDERER_DATA_DIR) / "snapshots"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -162,6 +194,7 @@ def snapshot_page(url, use_tor=False, data_dir=None):
         "onion": onion,
         "title": title,
         "sha256": sha,
+        "file_sha256": file_sha,
         "path": str(out_path),
         "size_bytes": len(gz),
         "raw_bytes": len(raw),
@@ -178,13 +211,26 @@ class RendererHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0:
-            return {}
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return None, 415, "Content-Type application/json requis."
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or not raw_length.isascii() or not raw_length.isdecimal():
+            return None, 400, "Content-Length requis et valide."
+        if len(raw_length) > 10 or int(raw_length) > 1024 * 1024:
+            return None, 413, "Corps JSON trop volumineux."
+        length = int(raw_length)
+        if length == 0:
+            return {}, 0, ""
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            return {}
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                return None, 400, "Corps JSON incomplet."
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, 400, "JSON invalide."
+        if not isinstance(body, dict):
+            return None, 400, "Le corps JSON doit être un objet."
+        return body, 0, ""
 
     def do_GET(self):
         if self.path == "/health":
@@ -193,7 +239,10 @@ class RendererHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, status=404)
 
     def do_POST(self):
-        body = self._read_json()
+        body, status, error = self._read_json()
+        if status:
+            self._send_json({"ok": False, "error": error}, status=status)
+            return
         if self.path == "/render":
             res = render_page(body.get("url", ""), take_screenshot=bool(body.get("screenshot", True)))
             self._send_json(res)

@@ -30,6 +30,11 @@ def _auth(handler, scope):
     if not res.get("ok"):
         handler._send_json({"ok": False, "error": res.get("error", "Non autorisé"), "scope": scope}, status=403)
         return None
+    # Origins are optional only after authorize() has verified a provisioned
+    # agent token and its scope. There is no anonymous bootstrap path.
+    if not res.get("token_id"):
+        handler._send_json({"ok": False, "error": "Token agent provisionné requis."}, status=403)
+        return None
     return res
 
 
@@ -76,7 +81,8 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
         auth = _auth(handler, "admin_opsec")
         if auth is None:
             return True
-        handler._send_json(apikeys.list_agent_tokens())
+        result = apikeys.list_agent_tokens()
+        handler._send_json(result, status=200 if result.get("ok") else 500)
         return True
     m = _JOB_RE.match(path)
     if m:
@@ -212,7 +218,8 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             return True
         name = str(body.get("name", "agent")) if isinstance(body, dict) else "agent"
         scopes = body.get("scopes") if isinstance(body, dict) else None
-        handler._send_json(apikeys.issue_agent_token(name, scopes))
+        result = apikeys.issue_agent_token(name, scopes)
+        handler._send_json(result, status=201 if result.get("ok") else 500)
         return True
     if path == "/api/v1/control/agents/tokens/revoke":
         import apikeys
@@ -220,7 +227,8 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         if auth is None:
             return True
         token_id = str(body.get("token_id", "")) if isinstance(body, dict) else ""
-        handler._send_json(apikeys.revoke_agent_token(token_id))
+        result = apikeys.revoke_agent_token(token_id)
+        handler._send_json(result, status=200 if result.get("ok") else 500)
         return True
     return False
 

@@ -17,8 +17,9 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/renderer
-COPY renderer.py /opt/renderer/renderer.py
-COPY singlefile.py /opt/renderer/singlefile.py
+COPY common /opt/renderer/common
+COPY renderer/renderer.py /opt/renderer/renderer.py
+COPY renderer/singlefile.py /opt/renderer/singlefile.py
 
 RUN mkdir -p /data/snapshots
 

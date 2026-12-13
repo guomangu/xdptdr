@@ -77,6 +77,8 @@ services:
   searxng:
     image: docker.io/searxng/searxng:latest
     container_name: searxng-osint
+    env_file:
+      - ./.secrets/searxng.env
     network_mode: "service:sentinel-dvpn"
     depends_on:
       - sentinel-dvpn
@@ -138,8 +140,8 @@ services:
   # 5. Interface Centrale de Contrôle : OSINT Hub (8090) — Pont Sentinel + SpiderFoot + SearXNG + ArchiveBox
   osint-hub:
     build:
-      context: ./containers/hub
-      dockerfile: Containerfile
+      context: ./containers
+      dockerfile: hub/Containerfile
     image: localhost/osint-hub:local
     container_name: osint-hub
     network_mode: "service:sentinel-dvpn"
@@ -147,6 +149,7 @@ services:
       - sentinel-dvpn
     environment:
       - HUB_PORT=8090
+      - HUB_ALLOWED_ORIGINS=${HUB_ALLOWED_ORIGINS:-}
       - HUB_DATA_DIR=/data
       - STACK_PROFILE=${STACK_PROFILE:-light}
       - SENTINEL_PORT=${SENTINEL_PORT:-3845}
@@ -199,8 +202,8 @@ services:
   # 7. Micro-conteneur Headless Renderer (8092 interne) — Chromium headless SPA + PNG
   headless-renderer:
     build:
-      context: ./containers/renderer
-      dockerfile: Containerfile
+      context: ./containers
+      dockerfile: renderer/Containerfile
     image: localhost/osint-renderer:local
     container_name: osint-renderer
     network_mode: "service:sentinel-dvpn"
@@ -229,8 +232,8 @@ services:
   # 8. Micro-conteneur Document Forensics (8093 interne) — ExifTool + Poppler + Tesseract OCR
   doc-forensics:
     build:
-      context: ./containers/forensics
-      dockerfile: Containerfile
+      context: ./containers
+      dockerfile: forensics/Containerfile
     image: localhost/osint-forensics:local
     container_name: osint-forensics
     network_mode: "service:sentinel-dvpn"

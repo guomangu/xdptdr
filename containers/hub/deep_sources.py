@@ -113,7 +113,7 @@ def enrich_git_identity_artifacts(username, platform="github", inv_id="", target
 
     plat = (platform or "github").strip().lower()
     if not force_refresh:
-        cached = vault.get_cached_call(f"deep_git_{plat}", uname)
+        cached = vault.get_cached_call(f"deep_git_{plat}", uname, inv_id=inv_id or None)
         if cached and cached.get("ok"):
             return cached
 
@@ -279,7 +279,7 @@ def enrich_git_identity_artifacts(username, platform="github", inv_id="", target
         "items": items,
     }
     if items:
-        vault.put_cached_call(f"deep_git_{plat}", result, len(items), uname)
+        vault.put_cached_call(f"deep_git_{plat}", result, len(items), uname, inv_id=inv_id or None)
     return result
 
 
@@ -335,7 +335,7 @@ def query_pgp_keyserver(query, inv_id="", target="", force_refresh=False):
         return {"ok": False, "error": "Requête PGP vide", "keys": [], "findings_added": 0}
 
     if not force_refresh:
-        cached = vault.get_cached_call("deep_pgp_hkp", q)
+        cached = vault.get_cached_call("deep_pgp_hkp", q, inv_id=inv_id or None)
         if cached and cached.get("ok"):
             return cached
 
@@ -382,7 +382,7 @@ def query_pgp_keyserver(query, inv_id="", target="", force_refresh=False):
     added = vault.store_findings(inv_id, target or q, items) if (items and inv_id) else 0
     out = {"ok": True, "query": q, "keys": keys[:10], "findings_added": added, "items": items}
     if keys:
-        vault.put_cached_call("deep_pgp_hkp", out, len(keys), q)
+        vault.put_cached_call("deep_pgp_hkp", out, len(keys), q, inv_id=inv_id or None)
     return out
 
 
@@ -433,7 +433,7 @@ def query_crtsh_logs(domain, inv_id="", target="", limit=25, force_refresh=False
         return {"ok": False, "error": "Domaine générique ou invalide", "subdomains": [], "findings_added": 0}
 
     if not force_refresh:
-        cached = vault.get_cached_call("deep_crtsh", reg)
+        cached = vault.get_cached_call("deep_crtsh", reg, inv_id=inv_id or None)
         if cached and cached.get("ok"):
             return cached
 
@@ -469,7 +469,7 @@ def query_crtsh_logs(domain, inv_id="", target="", limit=25, force_refresh=False
     added = vault.store_findings(inv_id, target or reg, items) if (items and inv_id) else 0
     out = {"ok": True, "domain": reg, "subdomains": subs, "findings_added": added, "items": items}
     if subs:
-        vault.put_cached_call("deep_crtsh", out, len(subs), reg)
+        vault.put_cached_call("deep_crtsh", out, len(subs), reg, inv_id=inv_id or None)
     return out
 
 
@@ -525,7 +525,7 @@ def query_wayback_cdx(url, inv_id="", target="", is_dead=False, limit=5, force_r
         return {"ok": False, "error": "URL invalide pour Wayback CDX", "captures": [], "findings_added": 0}
 
     if not force_refresh:
-        cached = vault.get_cached_call("deep_wayback_cdx", u)
+        cached = vault.get_cached_call("deep_wayback_cdx", u, inv_id=inv_id or None)
         if cached and cached.get("ok"):
             return cached
 
@@ -568,7 +568,7 @@ def query_wayback_cdx(url, inv_id="", target="", is_dead=False, limit=5, force_r
     added = vault.store_findings(inv_id, target or u, items) if (items and inv_id) else 0
     out = {"ok": True, "url": u, **parsed, "findings_added": added, "items": items}
     if parsed["captures"]:
-        vault.put_cached_call("deep_wayback_cdx", out, len(parsed["captures"]), u)
+        vault.put_cached_call("deep_wayback_cdx", out, len(parsed["captures"]), u, inv_id=inv_id or None)
     return out
 
 
@@ -643,13 +643,13 @@ def query_telegram_public(usernames, inv_id="", target="", force_refresh=False):
     found = []
     items = []
     for uname in cleaned:
-        cached = None if force_refresh else vault.get_cached_call("deep_telegram_web", uname)
+        cached = None if force_refresh else vault.get_cached_call("deep_telegram_web", uname, inv_id=inv_id or None)
         if cached is not None:
             info = cached
         else:
             res = _http_get(f"https://t.me/s/{urllib.parse.quote(uname)}")
             info = parse_telegram_html(res.get("text", ""), uname) if res.get("ok") else {"exists": False}
-            vault.put_cached_call("deep_telegram_web", info, 1 if info.get("exists") else 0, uname)
+            vault.put_cached_call("deep_telegram_web", info, 1 if info.get("exists") else 0, uname, inv_id=inv_id or None)
 
         if info.get("exists"):
             found.append(info)
@@ -686,7 +686,7 @@ def query_paste_mirrors(query, inv_id="", target="", force_refresh=False):
         return {"ok": False, "error": "Requête paste vide", "pastes": [], "findings_added": 0}
 
     if not force_refresh:
-        cached = vault.get_cached_call("deep_pastes", q)
+        cached = vault.get_cached_call("deep_pastes", q, inv_id=inv_id or None)
         if cached and cached.get("ok"):
             return cached
 
@@ -759,7 +759,7 @@ def query_paste_mirrors(query, inv_id="", target="", force_refresh=False):
     added = vault.store_findings(inv_id, target or q, items) if (items and inv_id) else 0
     out = {"ok": True, "query": q, "pastes": pastes[:15], "findings_added": added, "items": items}
     if pastes:
-        vault.put_cached_call("deep_pastes", out, len(pastes), q)
+        vault.put_cached_call("deep_pastes", out, len(pastes), q, inv_id=inv_id or None)
     return out
 
 

@@ -41,7 +41,9 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
         q = qs.get("q", [""])[0]
         inv_id = qs.get("inv_id", [""])[0]
         kind = qs.get("kind", [""])[0]
-        if inv_id:
+        if inv_id and q:
+            handler._send_json({"ok": True, "inv_id": inv_id, "terms": vault.search_terms(q, limit=14, inv_id=inv_id)})
+        elif inv_id:
             res = vault.get_terms_for_inv(inv_id=inv_id)
             groups = res.get("groups") or {}
             if kind:
@@ -142,7 +144,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             source="user_confirm",
             inv_id=inv_id,
         )
-        row = vault.get_term(term)
+        row = vault.get_term(term, inv_id=inv_id)
         A.log_activity("terms", f"Terme confirmé par l'opérateur : '{term}' (preuve {row['evidence'] if row else 0})")
         handler._send_json({"ok": ok, "term": row})
         return True
@@ -214,10 +216,43 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         handler._send_json({"ok": False, "error": "Dossier introuvable"}, status=404)
         return True
     if parsed.path == "/api/investigations/delete":
-        inv_id = str(body.get("id", ""))
-        items = [i for i in A.load_investigations() if i.get("id") != inv_id]
-        A.save_investigations(items)
-        handler._send_json({"ok": True})
+        inv_id = str(body.get("id", "")).strip()
+        if not inv_id:
+            handler._send_json({"ok": False, "error": "Paramètre 'id' requis."}, status=400)
+            return True
+        if body.get("human_confirmed") is not True:
+            handler._send_json({"ok": False, "error": "Confirmation humaine requise.", "human_confirmation_required": True}, status=400)
+            return True
+        items = A.load_investigations()
+        if not any(i.get("id") == inv_id for i in items):
+            handler._send_json({"ok": False, "error": "Dossier introuvable."}, status=404)
+            return True
+        try:
+            purge = vault.purge_investigation_data(inv_id)
+        except Exception as exc:
+            handler._send_json({"ok": False, "error": f"Purge du dossier impossible : {exc}", "inv_id": inv_id}, status=500)
+            return True
+        if not isinstance(purge, dict):
+            handler._send_json({"ok": False, "error": "Résultat de purge invalide; dossier conservé.", "inv_id": inv_id}, status=500)
+            return True
+        if not purge.get("ok"):
+            handler._send_json({
+                "ok": False,
+                "error": "Purge incomplète; le dossier est conservé pour permettre une nouvelle tentative.",
+                "inv_id": inv_id,
+                "purge": purge,
+                "errors": list(purge.get("errors") or []),
+            }, status=500)
+            return True
+        A.save_investigations([i for i in items if i.get("id") != inv_id])
+        from control_service import delete_purge_summary
+        handler._send_json({
+            "ok": True,
+            "deleted": inv_id,
+            **delete_purge_summary(purge),
+            "purge": purge,
+            "errors": list(purge.get("errors") or []),
+        }, status=200)
         return True
     return False
 

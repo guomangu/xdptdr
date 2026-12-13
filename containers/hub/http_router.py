@@ -5,7 +5,11 @@ Utilitaires de routage HTTP/REST, SSE et livraison d'actifs statiques (Lot 5).
 """
 
 import re
+import os
+import hmac
+import ipaddress
 from pathlib import Path
+import urllib.parse
 
 import export_service
 import sse_bus
@@ -19,6 +23,237 @@ _STATIC_MIME = {
     ".png": "image/png",
     ".json": "application/json; charset=utf-8",
 }
+
+MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
+
+
+class RequestBodyError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def _origin_tuple(value):
+    """Return a canonical HTTP(S) origin, rejecting credentials and paths."""
+    try:
+        parts = urllib.parse.urlsplit(str(value or ""))
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    if parts.username is not None or parts.password is not None or parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    try:
+        hostname = parts.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return None
+    effective_port = port if port is not None else (443 if parts.scheme.lower() == "https" else 80)
+    if not 1 <= effective_port <= 65535:
+        return None
+    return parts.scheme.lower(), hostname, effective_port
+
+
+def _allowed_origins():
+    """Use explicit configured origins; defaults match the local-only stack."""
+    raw = os.environ.get("HUB_ALLOWED_ORIGINS", "").strip()
+    if raw:
+        return {value for value in (_origin_tuple(item.strip()) for item in raw.split(",")) if value}
+    try:
+        port = int(os.environ.get("HUB_PORT", "8090"))
+    except ValueError:
+        port = 8090
+    port_suffix = f":{port}"
+    defaults = (
+        f"http://localhost{port_suffix}",
+        f"http://127.0.0.1{port_suffix}",
+        f"http://[::1]{port_suffix}",
+    )
+    return {value for value in (_origin_tuple(item) for item in defaults) if value}
+
+
+def request_origin_allowed(handler):
+    """Accept only an explicit local/configured Origin or Referer origin.
+
+    Host is intentionally not an allowlist input: a hostile DNS-rebinding Host
+    header must not make its own Origin trusted.
+    """
+    return _request_trusted_origin(handler) is not None
+
+
+def _request_trusted_origin(handler):
+    origin = handler.headers.get("Origin")
+    if origin is not None:
+        candidate = origin.strip()
+    else:
+        referer = handler.headers.get("Referer")
+        try:
+            parts = urllib.parse.urlsplit(referer) if referer else None
+            candidate = parts.scheme + "://" + parts.netloc if parts else ""
+        except ValueError:
+            candidate = ""
+    parsed = _origin_tuple(candidate)
+    return parsed if parsed is not None and parsed in _allowed_origins() else None
+
+
+def request_host_allowed(handler):
+    """Reject Host values outside the same explicit host allowlist."""
+    raw_host = str(handler.headers.get("Host", "")).strip()
+    if not raw_host or any(ch.isspace() for ch in raw_host):
+        return False
+    try:
+        parts = urllib.parse.urlsplit("//" + raw_host)
+        port = parts.port
+    except ValueError:
+        return False
+    if not parts.hostname or parts.username is not None or parts.password is not None or parts.path:
+        return False
+    try:
+        hostname = parts.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return False
+    configured = _allowed_origins()
+    allowed_ports = {allowed_port for _, allowed_host, allowed_port in configured if allowed_host == hostname}
+    if not allowed_ports:
+        return False
+    if port is not None:
+        return port in allowed_ports
+    trusted_origin = _request_trusted_origin(handler)
+    if not trusted_origin or trusted_origin[1] != hostname:
+        return False
+    default_port = 443 if trusted_origin[0] == "https" else 80
+    return trusted_origin[2] == default_port and default_port in allowed_ports
+
+
+def request_host_matches_origin(handler):
+    trusted_origin = _request_trusted_origin(handler)
+    if trusted_origin is None:
+        return False
+    raw_host = str(handler.headers.get("Host", "")).strip()
+    try:
+        parts = urllib.parse.urlsplit("//" + raw_host)
+        port = parts.port
+        hostname = parts.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    except (AttributeError, UnicodeError, ValueError):
+        return False
+    if hostname != trusted_origin[1]:
+        return False
+    request_port = port or (443 if trusted_origin[0] == "https" else 80)
+    return request_port == trusted_origin[2]
+
+
+def validate_request_host(handler):
+    if not request_host_allowed(handler):
+        raise RequestBodyError(403, "Host absent ou non autorisé.")
+
+
+def validate_read_request(handler, path):
+    """Protect API reads from cross-site probing and hostile Host rebinding."""
+    validate_request_host(handler)
+    if str(path).startswith("/api/v1/control/"):
+        _validate_control_request_auth(handler, "GET", str(path))
+    elif str(path).startswith("/api/"):
+        if not request_origin_allowed(handler) or not request_host_matches_origin(handler):
+            raise RequestBodyError(403, "Origine de lecture absente ou non autorisée.")
+
+
+def _control_scope_for_request(method, path):
+    """Return the minimum scope required before reading a control request body."""
+    method = str(method).upper()
+    path = str(path).partition("?")[0]
+    if method == "GET":
+        if path == "/api/v1/control/agents/tokens":
+            return "admin_opsec"
+        if path in {
+            "/api/v1/control/investigations", "/api/v1/control/connectors",
+            "/api/v1/control/system/health", "/api/v1/control/ui/state",
+            "/api/v1/control/approvals",
+        } or re.fullmatch(r"/api/v1/control/jobs/[^/]+", path) or re.fullmatch(r"/api/v1/control/vault/[^/]+/state", path):
+            return "read_only"
+        return "read_only"  # Unknown control paths still require an authenticated principal.
+    if method != "POST":
+        return None
+    if path == "/api/v1/control/investigations" or path == "/api/v1/control/jobs/run":
+        return "analyst"
+    if re.fullmatch(r"/api/v1/control/investigations/[^/]+/(activate|export)", path):
+        return "analyst"
+    if re.fullmatch(r"/api/v1/control/jobs/[^/]+/cancel", path):
+        return "analyst"
+    if re.fullmatch(r"/api/v1/control/vault/[^/]+/(entities|pivot|correlate)", path):
+        return "analyst"
+    if path in {"/api/v1/control/ui/command", "/api/v1/control/ui/ack"}:
+        return "ui_pilot"
+    if path in {
+        "/api/v1/control/investigations/delete", "/api/v1/control/opsec/rotate-tor",
+        "/api/v1/control/opsec/policy", "/api/v1/control/agents/tokens",
+        "/api/v1/control/agents/tokens/revoke",
+    } or re.fullmatch(r"/api/v1/control/investigations/[^/]+/delete", path):
+        return "admin_opsec"
+    return "read_only"
+
+
+def _validate_control_request_auth(handler, method, path):
+    scope = _control_scope_for_request(method, path)
+    if scope is None:
+        raise RequestBodyError(405, "Méthode non autorisée.")
+    try:
+        from control_service import authorize
+        result = authorize(handler.headers, scope)
+    except Exception:
+        result = {"ok": False}
+    if not result.get("ok") or not result.get("token_id"):
+        raise RequestBodyError(403, "Token agent absent, invalide ou scope insuffisant.")
+
+
+def _validate_socmint_callback_auth(handler):
+    """Authenticate the loopback SOCMINT capability before reading its body."""
+    try:
+        peer = ipaddress.ip_address(handler.client_address[0])
+        if peer.ipv4_mapped:
+            peer = peer.ipv4_mapped
+    except (ValueError, IndexError, TypeError):
+        peer = None
+    try:
+        from app import SOCMINT_CALLBACK_TOKEN
+        expected = str(SOCMINT_CALLBACK_TOKEN)
+    except Exception:
+        expected = ""
+    supplied = str(handler.headers.get("X-SOCMINT-Callback-Token", ""))
+    if not peer or not peer.is_loopback or not expected or not hmac.compare_digest(supplied, expected):
+        raise RequestBodyError(403, "Callback SOCMINT non autorisé.")
+
+
+def validate_post_request(handler, *, allow_socmint_callback=False):
+    """Validate media type, origin and size before reading a POST body."""
+    validate_request_host(handler)
+    content_type = handler.headers.get("Content-Type", "")
+    if content_type.split(";", 1)[0].strip().lower() != "application/json":
+        raise RequestBodyError(415, "Content-Type application/json requis.")
+
+    path = handler.path.partition("?")[0]
+    is_control_api = path.startswith("/api/v1/control/")
+    is_socmint_callback = allow_socmint_callback and path == "/api/socmint/callback"
+    if is_control_api:
+        _validate_control_request_auth(handler, "POST", path)
+    elif is_socmint_callback:
+        _validate_socmint_callback_auth(handler)
+    else:
+        if not request_origin_allowed(handler) or not request_host_matches_origin(handler):
+            raise RequestBodyError(403, "Origine de requête absente ou non autorisée.")
+
+    if handler.headers.get("Transfer-Encoding"):
+        raise RequestBodyError(400, "Transfer-Encoding non pris en charge.")
+    raw_length = handler.headers.get("Content-Length")
+    if raw_length is None:
+        raise RequestBodyError(411, "Content-Length requis.")
+    if not raw_length.isascii() or not raw_length.isdecimal():
+        raise RequestBodyError(400, "Content-Length invalide.")
+    if len(raw_length) > 10:
+        raise RequestBodyError(413, "Corps JSON trop volumineux.")
+    length = int(raw_length)
+    if length > MAX_JSON_BODY_BYTES:
+        raise RequestBodyError(413, "Corps JSON trop volumineux.")
+    return length
 
 
 def serve_static_asset(handler, raw_path: str, hub_dir: Path) -> bool:
@@ -104,11 +339,14 @@ def handle_get_safe(handler):
     try:
         parsed = urllib.parse.urlparse(handler.path)
         qs = urllib.parse.parse_qs(parsed.query)
+        validate_read_request(handler, parsed.path)
         if dispatch_get(handler, parsed, qs):
             return
         _safe_send_json(handler, {"error": "Not found"}, 404)
     except (BrokenPipeError, ConnectionResetError):
         pass
+    except RequestBodyError as exc:
+        _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
     except Exception as exc:
         _log_http_error("GET", handler.path, exc)
         _safe_send_json(handler, {"ok": False, "error": f"Erreur interne : {exc}"}, 500)
@@ -120,11 +358,15 @@ def handle_post_safe(handler):
     try:
         parsed = urllib.parse.urlparse(handler.path)
         body = handler._read_json_body()
+        if body is None:
+            return
         if dispatch_post(handler, parsed, body):
             return
         _safe_send_json(handler, {"error": "Not found"}, 404)
     except (BrokenPipeError, ConnectionResetError):
         pass
+    except RequestBodyError as exc:
+        _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
     except Exception as exc:
         _log_http_error("POST", handler.path, exc)
         _safe_send_json(handler, {"ok": False, "error": f"Erreur interne : {exc}"}, 500)

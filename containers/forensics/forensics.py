@@ -22,10 +22,15 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+_CONTAINERS_ROOT = str(Path(__file__).resolve().parents[1])
+if _CONTAINERS_ROOT not in sys.path:
+    sys.path.insert(0, _CONTAINERS_ROOT)
+from common import url_security
+
 PORT = int(os.environ.get("FORENSICS_PORT", "8093"))
 FORENSICS_DATA_DIR = os.environ.get("FORENSICS_DATA_DIR", "/data")
 SNAPSHOTS_DIR = Path(FORENSICS_DATA_DIR) / "snapshots"
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_DIRECT_OPENER = url_security.build_safe_opener()
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp", ".gif"}
 _USEFUL_META_KEYS = (
     "Author", "Creator", "Producer", "LastModifiedBy", "Title", "Subject", "Keywords",
@@ -100,9 +105,10 @@ def inspect_snapshot_local(path):
 
 
 def inspect_document(url, max_bytes=15728640):
-    url = (url or "").strip()
-    if not url.startswith(("http://", "https://")):
-        return {"ok": False, "error": "URL invalide (http:// ou https:// requis)."}
+    try:
+        url = url_security.validate_url(url).url
+    except url_security.UnsafeURL as exc:
+        return {"ok": False, "error": str(exc)}
     cap = max(1024, min(15728640, int(max_bytes or 15728640)))
 
     with tempfile.TemporaryDirectory(prefix="forensics_") as tmpdir:
@@ -216,9 +222,10 @@ def compute_avatar_dhash(url):
     P4 — Calcule l'empreinte perceptuelle dHash 64-bit (gradient horizontal 9x8) d'un avatar.
     Téléchargement plafonné à 2 Mo via le tunnel VPN (timeout 8s).
     """
-    u = (url or "").strip()
-    if not u.startswith(("http://", "https://")):
-        return {"ok": False, "error": "URL d'avatar invalide."}
+    try:
+        u = url_security.validate_url(url).url
+    except url_security.UnsafeURL as exc:
+        return {"ok": False, "error": str(exc)}
     try:
         from PIL import Image
     except ImportError:
@@ -258,13 +265,26 @@ class ForensicsHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0:
-            return {}
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return None, 415, "Content-Type application/json requis."
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or not raw_length.isascii() or not raw_length.isdecimal():
+            return None, 400, "Content-Length requis et valide."
+        if len(raw_length) > 10 or int(raw_length) > 1024 * 1024:
+            return None, 413, "Corps JSON trop volumineux."
+        length = int(raw_length)
+        if length == 0:
+            return {}, 0, ""
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8", errors="replace"))
-        except json.JSONDecodeError:
-            return {}
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                return None, 400, "Corps JSON incomplet."
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, 400, "JSON invalide."
+        if not isinstance(body, dict):
+            return None, 400, "Le corps JSON doit être un objet."
+        return body, 0, ""
 
     def do_GET(self):
         if self.path == "/health":
@@ -273,7 +293,10 @@ class ForensicsHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, status=404)
 
     def do_POST(self):
-        body = self._read_json()
+        body, status, error = self._read_json()
+        if status:
+            self._send_json({"ok": False, "error": error}, status=status)
+            return
         if self.path == "/inspect":
             res = inspect_document(body.get("url", ""), max_bytes=body.get("max_bytes", 15728640))
             self._send_json(res)

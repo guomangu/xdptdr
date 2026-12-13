@@ -6,6 +6,8 @@
 
 # Environnement hôte généré dynamiquement par ./osint-stack.sh
 .env
+/.secrets/searxng.env
+/.secrets/.searxng.env.*
 
 # Données runtime & secrets du Hub Central (conserver .gitkeep)
 hub-data/*

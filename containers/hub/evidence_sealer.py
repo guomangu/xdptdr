@@ -13,13 +13,16 @@ Orchestre `renderer` (snapshot SingleFile gzip+SHA-256), `forensics`
 100 % bibliothèque standard Python 3.11.
 """
 
+import gzip
 import hashlib
 import hmac
 import json
 import os
+import stat
 import threading
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 
 import export_service
@@ -34,6 +37,11 @@ FORENSICS_URL = os.environ.get("FORENSICS_INTERNAL_URL", "http://127.0.0.1:8093"
 GENESIS_HASH = "0" * 64
 
 _CHAIN_LOCK = threading.Lock()
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def utc_now_iso() -> str:
@@ -89,7 +97,10 @@ def _http_json(url, method="GET", data=None, timeout=30):
         body = json.dumps(data).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+    )
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(1 << 20)
@@ -122,6 +133,42 @@ def append_custody_entry(inv_id: str, entry: dict) -> dict:
         return entry
 
 
+def _checked_snapshot_path(raw_path) -> Path:
+    """Resolve only regular snapshot files below DATA_DIR/snapshots, without symlinks."""
+    if not str(raw_path or "").strip():
+        raise FileNotFoundError("chemin du snapshot absent")
+    data_root = Path(os.path.abspath(os.fspath(DATA_DIR)))
+    snapshots_root = data_root / "snapshots"
+    if data_root.is_symlink() or data_root.resolve(strict=False) != data_root:
+        raise ValueError("DATA_DIR contient un lien symbolique")
+    if snapshots_root.is_symlink() or snapshots_root.resolve(strict=False) != snapshots_root:
+        raise ValueError("racine snapshots non sûre")
+
+    requested = Path(str(raw_path))
+    if ".." in requested.parts:
+        raise ValueError("chemin snapshot avec traversée de répertoire")
+    if not requested.is_absolute():
+        requested = data_root / requested
+    requested = Path(os.path.abspath(os.fspath(requested)))
+    try:
+        relative = requested.relative_to(snapshots_root)
+    except ValueError as exc:
+        raise ValueError("snapshot hors de DATA_DIR/snapshots") from exc
+    if not relative.parts or any(part in ("", ".", "..") for part in relative.parts):
+        raise ValueError("chemin snapshot invalide")
+
+    current = snapshots_root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("lien symbolique interdit dans le chemin snapshot")
+    if not stat.S_ISREG(current.lstat().st_mode):
+        raise FileNotFoundError("snapshot absent ou non régulier")
+    if current.resolve(strict=True) != current:
+        raise ValueError("chemin snapshot non canonique")
+    return current
+
+
 def seal_page_evidence(inv_id: str, url: str, target: str = "", use_tor: bool = False,
                        vpn_ip: str = "", http_json_fn=None) -> dict:
     """
@@ -147,6 +194,7 @@ def seal_page_evidence(inv_id: str, url: str, target: str = "", use_tor: bool = 
     ts = utc_now_iso()
     seal = vault.compute_hmac_seal(sha256, ts, vpn_ip or "Inconnue", target)
 
+    file_sha256 = str(meta.get("file_sha256", ""))
     entry = append_custody_entry(inv_id, {
         "ts": ts,
         "type": "page_snapshot",
@@ -154,6 +202,7 @@ def seal_page_evidence(inv_id: str, url: str, target: str = "", use_tor: bool = 
         "url": url,
         "target": target,
         "sha256": sha256,
+        **({"file_sha256": file_sha256} if file_sha256 else {}),
         "snapshot_path": str(meta.get("path", "")),
         "size_bytes": int(meta.get("size_bytes", 0) or 0),
         "use_tor": bool(use_tor),
@@ -196,16 +245,29 @@ def verify_custody_entry(inv_id: str, entry: dict, prev_hash: str) -> list:
             # l'IP VPN peut différer : on vérifie juste que le sceau est un HMAC-SHA256 hex valide de 64 car.
             if len(stored_seal) != 64 or any(c not in "0123456789abcdef" for c in stored_seal):
                 errors.append(f"seq {entry.get('seq')}: sceau HMAC invalide")
-    snap_path = entry.get("snapshot_path")
-    if snap_path:
-        p = Path(snap_path)
-        if p.exists():
-            try:
-                digest = hashlib.sha256(p.read_bytes()).hexdigest()
-                if digest != sha:
-                    errors.append(f"seq {entry.get('seq')}: SHA-256 du snapshot sur disque ne correspond pas")
-            except OSError as exc:
-                errors.append(f"seq {entry.get('seq')}: lecture snapshot impossible ({exc})")
+    if entry.get("type") == "page_snapshot" or entry.get("snapshot_path") or sha:
+        try:
+            p = _checked_snapshot_path(entry.get("snapshot_path"))
+            blob = p.read_bytes()
+            file_sha = hashlib.sha256(blob).hexdigest()
+            expected_file_sha = str(entry.get("file_sha256", ""))
+            if expected_file_sha and not hmac.compare_digest(file_sha, expected_file_sha):
+                errors.append(f"seq {entry.get('seq')}: SHA-256 du fichier snapshot ne correspond pas")
+            if blob.startswith(b"\x1f\x8b"):
+                try:
+                    raw = gzip.decompress(blob)
+                except (OSError, EOFError, zlib.error) as exc:
+                    errors.append(f"seq {entry.get('seq')}: gzip snapshot invalide ({exc})")
+                else:
+                    raw_sha = hashlib.sha256(raw).hexdigest()
+                    if not hmac.compare_digest(raw_sha, sha):
+                        errors.append(f"seq {entry.get('seq')}: SHA-256 du contenu snapshot ne correspond pas")
+            elif not hmac.compare_digest(file_sha, sha):
+                errors.append(f"seq {entry.get('seq')}: SHA-256 du snapshot sur disque ne correspond pas")
+        except FileNotFoundError as exc:
+            errors.append(f"seq {entry.get('seq')}: snapshot manquant ({exc})")
+        except (OSError, ValueError) as exc:
+            errors.append(f"seq {entry.get('seq')}: chemin snapshot non sûr ou illisible ({exc})")
     return errors
 
 

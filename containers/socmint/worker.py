@@ -5,6 +5,7 @@ Serveur HTTP en bibliothèque standard Python 3.11.
 """
 
 import asyncio
+import ipaddress
 import json
 import os
 import re
@@ -24,6 +25,17 @@ PORT = int(os.environ.get("SOCMINT_PORT", "8091"))
 RENDERER_URL = os.environ.get("RENDERER_INTERNAL_URL", "http://127.0.0.1:8092")
 WMN_TMP_PATH = Path("/tmp/wmn-data.json")
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_CALLBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{2,64}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _WMN_ALLOWED_CATS = {"social", "coding", "tech", "business"}
@@ -286,17 +298,38 @@ def lookup_username(username, top_sites=150):
         return {"ok": True, "username": u, "count": len(hits), "results": hits[:120]}
 
 
-def _make_http_callback(callback_url):
+def _make_http_callback(callback_url, callback_token=""):
     """LOT 4 — stream chaque découverte positive vers le Hub (callback HTTP POST)."""
+    try:
+        parts = urllib.parse.urlsplit(str(callback_url or ""))
+        host_ip = ipaddress.ip_address(parts.hostname or "")
+        if (
+            parts.scheme.lower() != "http"
+            or not host_ip.is_loopback
+            or parts.username is not None
+            or parts.password is not None
+            or parts.path != "/api/socmint/callback"
+            or parts.fragment
+            or not callback_token
+            or parts.port is None
+        ):
+            return None
+    except (ValueError, TypeError):
+        return None
+
     def _cb(result):
         try:
             payload = json.dumps({"results": [result]}, ensure_ascii=False).encode("utf-8")
             req = urllib.request.Request(
                 callback_url, data=payload,
-                headers={"Content-Type": "application/json", "User-Agent": "OSINT-Socmint/1.0"},
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": "OSINT-Socmint/1.0",
+                    **({"X-SOCMINT-Callback-Token": str(callback_token)} if callback_token else {}),
+                },
                 method="POST",
             )
-            with _DIRECT_OPENER.open(req, timeout=5) as resp:
+            with _CALLBACK_OPENER.open(req, timeout=5) as resp:
                 resp.read(1024)
         except Exception:
             pass
@@ -381,7 +414,7 @@ class SocmintHandler(BaseHTTPRequestHandler):
             username = str(body.get("username", "")).strip()
             use_tor = bool(body.get("use_tor", False))
             cb_url = str(body.get("callback_url", "")).strip()
-            cb = _make_http_callback(cb_url) if cb_url else None
+            cb = _make_http_callback(cb_url, str(body.get("callback_token", ""))) if cb_url else None
             res = asyncio.run(sig_engine.enum_username(username, use_tor=use_tor, callback=cb))
             self._send_json({"ok": True, "mode": "enum_username", "username": username, "use_tor": use_tor, "count": len(res), "results": res})
             return
@@ -389,7 +422,7 @@ class SocmintHandler(BaseHTTPRequestHandler):
             email = str(body.get("email", "")).strip()
             use_tor = bool(body.get("use_tor", False))
             cb_url = str(body.get("callback_url", "")).strip()
-            cb = _make_http_callback(cb_url) if cb_url else None
+            cb = _make_http_callback(cb_url, str(body.get("callback_token", ""))) if cb_url else None
             res = asyncio.run(sig_engine.enum_email(email, use_tor=use_tor, callback=cb))
             self._send_json({"ok": True, "mode": "enum_email", "email": email, "use_tor": use_tor, "count": len(res), "results": res})
             return

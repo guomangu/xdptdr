@@ -22,6 +22,18 @@ Le Hub est intégralement pilotable par un agent IA via une couche de services u
 - **SSE** : événements `control.ui.*` (`11-events-init.js`) pilotent l'interface en direct (navigation, focus nœud, bannière, insight IA) avec acquittement `control.state.sync` ; `connector.*` et `job.*` suivent les collectes.
 - **MCP** : `/api/mcp` expose désormais **17 outils** (9 historiques + `list_connectors`, `run_investigation_job`, `pivot_on_entity`, `add_vault_evidence`, `control_ui_view`, `highlight_graph_node`, `rotate_tor_circuit`, `seal_and_export_dossier`) et **4 resources** `xdptdr://ui/state`, `xdptdr://investigations/active`, `xdptdr://vault/active/graph`, `xdptdr://system/health`.
 
+### Accès API et suppression des dossiers
+
+L’interface utilise les routes historiques depuis une origine locale. Les appels JSON sans `Origin`/`Referer` same-origin sont refusés; les clients machine doivent utiliser `/api/v1/control/*` avec un token provisionné et le scope requis. Le premier token se crée hors bande dans le conteneur Hub, puis s’affiche une seule fois :
+
+```bash
+podman exec -it osint-hub python3 /opt/osint-hub/apikeys.py issue-token --name local-operator --scopes admin_opsec
+```
+
+Les origines d’interface supplémentaires doivent être déclarées dans `HUB_ALLOWED_ORIGINS` sous forme de liste séparée par des virgules. Les mutations historiques exigent `Content-Type: application/json` et un corps limité à 2 Mio. Le script crée le secret SearXNG dans le fichier ignoré `.secrets/searxng.env`; Compose l’injecte comme variable obligatoire `SEARXNG_SECRET`. Les requêtes vers des URL externes sont limitées à HTTP(S) et refusent les destinations IP locales ou privées; le rendu Chromium applique aussi ce filtrage aux sous-ressources.
+
+La suppression d’un dossier exige `human_confirmed: true` et purge ses données locales avant de retirer son entrée. Les archives envoyées au service ArchiveBox partagé ne sont pas supprimées à distance, car leur attribution et leur compteur de références ne sont pas vérifiables; aucune suppression par URL partagée n’est tentée. Dans ce cas la réponse reste `ok: true`, mais contient `complete: false`, `partial: true`, `retained_external_archives` et un avertissement.
+
 Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree_engine.py` restent des façades de ré-exportation ; la logique est éclatée dans `routes/`, `vault_entities.py` / `vault_timeline.py` / `vault_graph.py`, `tree_scoring.py` / `tree_builder.py` et `data/taxonomy_rules.json`. Pivots récursifs bornés par entropie (`pivot_engine.py`, τ_H=0.65, profondeur/budget/single-flight), preuve forensique scellée en chaîne de garde (`evidence_sealer.py`, `custody_chain.jsonl`), routeur OPSEC centralisé (`opsec_router.py`, fail-closed `.onion`, auto-NEWNYM sur 403/429) et 5 adaptateurs `BaseConnector` pour les micro-services workers.
 
 ## Améliorations V2 — collecte passive zero-key, triage binaire & corrélation déterministe
@@ -80,7 +92,7 @@ Toutes les données persistantes vivent dans ce dossier :
 - `archivebox-data/` : base et snapshots ArchiveBox.
 - `sentinel-data/` : configuration et clés locales Sentinel dVPN.
 - `spiderfoot-data/` : base SQLite (`spiderfoot.db`), logs et cache SpiderFoot.
-- `searxng-data/` : configuration `settings.yml` (JSON activé, clé secrète auto-générée).
+- `searxng-data/` : configuration `settings.yml` (JSON activé); `.secrets/searxng.env` contient le secret local généré pour SearXNG.
 - `portainer-data/` : configuration Portainer CE.
 
 ```bash

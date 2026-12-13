@@ -14,10 +14,12 @@ Bibliothèque standard Python 3.11 uniquement.
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import urllib.parse
 import urllib.request
@@ -33,6 +35,10 @@ import vault_crypto
 import vault_schema
 import vault_storage
 import webcheck
+_CONTAINERS_ROOT = str(Path(__file__).resolve().parents[1])
+if _CONTAINERS_ROOT not in sys.path:
+    sys.path.insert(0, _CONTAINERS_ROOT)
+from common import url_security
 
 DATA_DIR = Path(os.environ.get("HUB_DATA_DIR", "/data"))
 DB_PATH = DATA_DIR / "osint_vault.db"
@@ -41,7 +47,47 @@ SECRET_KEY_PATH = DATA_DIR / "vault_secret.key"
 ARCHIVEBOX_URL = os.environ.get("ARCHIVEBOX_INTERNAL_URL", "http://127.0.0.1:8000")
 RENDERER_URL = os.environ.get("RENDERER_INTERNAL_URL", "http://127.0.0.1:8092")
 
-_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_PLAIN_INTERNAL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+class _VaultSafeOpener:
+    """Pin public archive fetches; allow only the configured loopback renderer."""
+
+    def __init__(self):
+        self._public = url_security.build_safe_opener()
+
+    def _is_renderer_request(self, request):
+        try:
+            target = urllib.parse.urlsplit(request.full_url)
+            renderer = urllib.parse.urlsplit(RENDERER_URL)
+            target_host = ipaddress.ip_address(target.hostname or "")
+            renderer_host = ipaddress.ip_address(renderer.hostname or "")
+            return (
+                target.scheme == renderer.scheme == "http"
+                and target_host.is_loopback and renderer_host.is_loopback
+                and target.port == renderer.port
+                and target.hostname == renderer.hostname
+                and target.path == "/render" and not target.query
+                and request.get_method().upper() == "POST"
+            )
+        except (ValueError, TypeError):
+            return False
+
+    def open(self, request, timeout=None):
+        if self._is_renderer_request(request):
+            return _PLAIN_INTERNAL_OPENER.open(request, timeout=timeout)
+        return self._public.open(request, timeout=timeout)
+
+
+_DIRECT_OPENER = _VaultSafeOpener()
 _DB_LOCK = threading.RLock()  # RLock : term_lookup/learn_term peuvent être appelés depuis search_vault (même thread)
 
 CATEGORIES = {
@@ -434,6 +480,15 @@ _MOVED = {
 for _n, _m in _MOVED.items():
     if hasattr(_m, _n):
         globals()[_n] = getattr(_m, _n)
+
+
+def archive_url(url, *args, **kwargs):
+    """Reject unsafe targets at the public façade before any archive work starts."""
+    try:
+        validated = url_security.validate_url(url).url
+    except url_security.UnsafeURL as exc:
+        return {"ok": False, "error": str(exc)}
+    return _vault_timeline.archive_url(validated, *args, **kwargs)
 
 
 def __getattr__(name):

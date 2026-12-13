@@ -8,6 +8,8 @@ Gestionnaire centralisé de clés API OSINT (`hub-data/api_keys.json`, permissio
 
 import json
 import os
+import stat
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -29,27 +31,56 @@ _SF_MODULE_HINTS = {
 }
 
 
+def _secure_data_dir():
+    lexical = Path(os.path.abspath(os.fspath(DATA_DIR)))
+    resolved = DATA_DIR.resolve(strict=False)
+    if resolved != lexical:
+        raise RuntimeError("HUB_DATA_DIR contient un lien symbolique; écriture refusée.")
+    DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if DATA_DIR.is_symlink() or not DATA_DIR.is_dir():
+        raise RuntimeError("HUB_DATA_DIR doit être un répertoire réel.")
+    os.chmod(DATA_DIR, 0o700)
+
+
 def _load_raw():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _secure_data_dir()
     if not API_KEYS_FILE.exists():
         return {}
     try:
+        if not stat.S_ISREG(API_KEYS_FILE.lstat().st_mode):
+            return None
+        try:
+            os.chmod(API_KEYS_FILE, 0o600)
+        except OSError:
+            pass
         data = json.loads(API_KEYS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return None
+        return data
     except Exception:
-        return {}
+        return None
 
 
 def _save_raw(data):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = API_KEYS_FILE.with_suffix(".json.tmp")
+    _secure_data_dir()
     with _KEYS_LOCK:
-        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".api_keys.", suffix=".tmp", dir=DATA_DIR)
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, API_KEYS_FILE)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(json.dumps(data, ensure_ascii=False, indent=2))
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_name, API_KEYS_FILE)
+            try:
+                os.chmod(API_KEYS_FILE, 0o600)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
 
 
 def mask_key(val):
@@ -62,11 +93,12 @@ def mask_key(val):
 
 
 def get_raw_key(provider):
-    return str(_load_raw().get(provider, "") or "").strip()
+    raw = _load_raw()
+    return str((raw or {}).get(provider, "") or "").strip()
 
 
 def get_masked_keys():
-    raw = _load_raw()
+    raw = _load_raw() or {}
     masked = {}
     configured = {}
     for p in PROVIDERS:
@@ -80,6 +112,8 @@ def save_keys(payload):
     if not isinstance(payload, dict):
         return {"ok": False, "error": "Payload invalide."}
     raw = _load_raw()
+    if raw is None:
+        return {"ok": False, "error": "Le fichier de clés est invalide; il a été conservé sans modification."}
     changed = []
     for p in PROVIDERS:
         if p not in payload:
@@ -117,26 +151,44 @@ def _hash_token(token: str) -> str:
 
 
 def _load_tokens():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _secure_data_dir()
     if not AGENT_TOKENS_FILE.exists():
         return {}
     try:
+        if not stat.S_ISREG(AGENT_TOKENS_FILE.lstat().st_mode):
+            return None
+        try:
+            os.chmod(AGENT_TOKENS_FILE, 0o600)
+        except OSError:
+            pass
         data = json.loads(AGENT_TOKENS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return None
+        return data
     except Exception:
-        return {}
+        return None
 
 
 def _save_tokens(data):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = AGENT_TOKENS_FILE.with_suffix(".json.tmp")
+    _secure_data_dir()
     with _TOKENS_LOCK:
-        tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=".agent_tokens.", suffix=".tmp", dir=DATA_DIR)
         try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, AGENT_TOKENS_FILE)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(json.dumps(data, ensure_ascii=False, indent=2))
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_name, AGENT_TOKENS_FILE)
+            try:
+                os.chmod(AGENT_TOKENS_FILE, 0o600)
+            except OSError:
+                pass
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
 
 
 def issue_agent_token(name: str, scopes=None) -> dict:
@@ -146,6 +198,8 @@ def issue_agent_token(name: str, scopes=None) -> dict:
     token = "xdptdr_" + secrets.token_urlsafe(24)
     token_id = _hash_token(token)[:16]
     tokens = _load_tokens()
+    if tokens is None:
+        return {"ok": False, "error": "Le fichier de jetons est invalide; il a été conservé sans modification."}
     tokens[token_id] = {
         "name": str(name or "agent")[:80],
         "scopes": clean_scopes,
@@ -157,6 +211,8 @@ def issue_agent_token(name: str, scopes=None) -> dict:
 
 def revoke_agent_token(token_id: str) -> dict:
     tokens = _load_tokens()
+    if tokens is None:
+        return {"ok": False, "error": "Le fichier de jetons est invalide; il a été conservé sans modification."}
     existed = str(token_id) in tokens
     if existed:
         del tokens[str(token_id)]
@@ -166,6 +222,8 @@ def revoke_agent_token(token_id: str) -> dict:
 
 def list_agent_tokens() -> dict:
     tokens = _load_tokens()
+    if tokens is None:
+        return {"ok": False, "scopes": list(SCOPES), "tokens": [], "error": "Le fichier de jetons est invalide."}
     return {
         "ok": True,
         "scopes": list(SCOPES),
@@ -185,15 +243,15 @@ def has_scope(granted, required: str) -> bool:
 
 def authorize_token(token: str, required_scope: str = "read_only") -> dict:
     """
-    Autorise un token d'agent pour un scope requis. Si aucun token n'est
-    configuré (instance locale 127.0.0.1), autorise l'opérateur local avec le
-    scope maximal (rétrocompatibilité) ; sinon vérifie le hash du token.
+    Autorise uniquement un token d'agent provisionné et valide pour le scope.
+    Le premier token doit être créé hors bande, depuis la machine qui héberge
+    le Hub; une API HTTP anonyme ne peut pas amorcer l'accès privilégié.
     """
     tokens = _load_tokens()
-    if not tokens:
-        return {"ok": True, "actor": "local_operator", "scope": "admin_opsec", "token_id": "", "note": "no_agent_tokens_configured"}
+    if tokens is None:
+        return {"ok": False, "error": "Le fichier de jetons est invalide.", "scope": required_scope}
     if not token:
-        return {"ok": False, "error": "Token agent requis (header X-Agent-Token).", "scope": required_scope}
+        return {"ok": False, "error": "Token agent provisionné requis (header X-Agent-Token).", "scope": required_scope}
     token_id = _hash_token(token)[:16]
     entry = tokens.get(token_id)
     if not entry:
@@ -247,3 +305,14 @@ def sync_keys_to_spiderfoot(sf_url, http_json_fn):
         "synced_keys": updated,
         "message": f"{len(updated)} option(s) SpiderFoot synchronisée(s) : {', '.join(updated[:6])}",
     }
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Provisionner un token d’agent Hub hors bande.")
+    parser.add_argument("command", choices=("issue-token",))
+    parser.add_argument("--name", default="local-operator")
+    parser.add_argument("--scopes", nargs="+", choices=SCOPES, default=["admin_opsec"])
+    args = parser.parse_args()
+    print(json.dumps(issue_agent_token(args.name, args.scopes), ensure_ascii=False))
