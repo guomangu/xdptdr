@@ -3,7 +3,7 @@
 # strictement par le tunnel dVPN (IP réelle jamais exposée, même au garde d'entrée Tor).
 FROM docker.io/library/alpine:3.20
 
-RUN apk add --no-cache tor && \
+RUN apk add --no-cache tor netcat-openbsd && \
     mkdir -p /etc/tor /var/lib/tor && \
     printf "SocksPort 0.0.0.0:9050\nControlPort 0.0.0.0:9051\nCookieAuthentication 0\nMaxCircuitDirtiness 60\nDataDirectory /tmp/tor-data\nAvoidDiskWrites 1\nClientOnly 1\nLog notice stdout\n" > /etc/tor/torrc && \
     chown -R tor:tor /var/lib/tor /etc/tor/torrc
@@ -13,5 +13,8 @@ USER tor
 # 9050 (SOCKS5h) et 9051 (ControlPort ; CookieAuthentication 0 acceptable
 # uniquement car le conteneur reste confiné au namespace interne du stack).
 EXPOSE 9050 9051
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=5 \
+    CMD nc -z -w 2 127.0.0.1 9050 || exit 1
 
 ENTRYPOINT ["/bin/sh", "-c", "mkdir -p /tmp/tor-data && chmod 700 /tmp/tor-data && exec tor -f /etc/tor/torrc"]

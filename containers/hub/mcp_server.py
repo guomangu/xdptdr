@@ -14,6 +14,42 @@ import json
 
 PROTOCOL_VERSION = "2024-11-05"
 
+MCP_PUBLIC_METHODS = frozenset({"initialize", "tools/list", "resources/list"})
+MCP_TOOL_SCOPES = {
+    "osint_search_vault": "read_only",
+    "osint_get_tree": "read_only",
+    "osint_investigate": "analyst",
+    "osint_archive_url": "analyst",
+    "osint_get_correlations": "read_only",
+    "osint_vpn_rotate": "admin_opsec",
+    "osint_explain_investigation": "read_only",
+    "osint_parse_entropy": "read_only",
+    "osint_get_portrait": "read_only",
+    "list_connectors": "read_only",
+    "run_investigation_job": "analyst",
+    "pivot_on_entity": "analyst",
+    "add_vault_evidence": "analyst",
+    "control_ui_view": "ui_pilot",
+    "highlight_graph_node": "ui_pilot",
+    "rotate_tor_circuit": "admin_opsec",
+    "seal_and_export_dossier": "analyst",
+}
+
+
+def required_scope_for_request(payload):
+    """Return None for same-origin protocol metadata, otherwise the minimum token scope."""
+    if not isinstance(payload, dict):
+        return "read_only"
+    method = str(payload.get("method", "")).strip()
+    if method in MCP_PUBLIC_METHODS:
+        return None
+    params = payload.get("params")
+    if method == "tools/call" and isinstance(params, dict):
+        tool_name = str(params.get("name", "")).strip()
+        return MCP_TOOL_SCOPES.get(tool_name, "read_only")
+    # Resource contents and non-metadata protocol methods are private by default.
+    return "read_only"
+
 # Plan d'amélioration §1.5 : MCP Resources (lecture d'état consommable par un LLM)
 MCP_RESOURCES = [
     {"uri": "xdptdr://ui/state", "name": "UI state", "description": "État exact de l'interface centrale (vue active, nœud sélectionné, filtres, annotations agent).", "mimeType": "application/json"},

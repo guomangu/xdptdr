@@ -12,4 +12,9 @@ COPY webui.py /opt/sentinel-webui/webui.py
 
 EXPOSE 3845
 
+# Checks the local Web UI process only. VPN connectivity is reported separately
+# by /api/status and must not prevent the rest of the protected stack from starting.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS --max-time 3 http://127.0.0.1:3845/health >/dev/null || exit 1
+
 ENTRYPOINT ["/bin/sh", "/entrypoint.sh"]

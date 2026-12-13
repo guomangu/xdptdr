@@ -108,7 +108,8 @@ def already_executed(connector: str, value_norm: str, inv_id: str = "") -> bool:
     key = single_flight_key(connector, value_norm)
     try:
         cache = keyless_cache.get_cache()
-        if cache.get("pivot", key) is not None:
+        hit = cache.get("pivot", key, inv_id=inv_id or None)
+        if hit is not None:
             return True
     except Exception:
         pass
@@ -122,17 +123,19 @@ def already_executed(connector: str, value_norm: str, inv_id: str = "") -> bool:
     return False
 
 
-def mark_executed(connector: str, value_norm: str) -> None:
+def mark_executed(connector: str, value_norm: str, inv_id: str = "") -> None:
     key = single_flight_key(connector, value_norm)
     try:
-        keyless_cache.get_cache().set("pivot", key, {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, ttl=86400)
+        cache = keyless_cache.get_cache()
+        payload = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        cache.set("pivot", key, payload, ttl=86400, inv_id=inv_id or None)
     except Exception:
         pass
 
 
 def should_pivot(entity_type: str, value: str, depth: int = 1, budget_used: int = 0,
                  max_budget: int = DEFAULT_MAX_BUDGET, max_depth: int = DEFAULT_MAX_DEPTH,
-                 tau: float = TAU_H, connector: str = "pivot") -> dict:
+                 tau: float = TAU_H, connector: str = "pivot", inv_id: str = "") -> dict:
     """
     Décision de rebond (§4.2) : entropie >= tau ET profondeur < max_depth ET
     budget restant ET pas déjà exécuté/en vol (single-flight).
@@ -161,7 +164,7 @@ def should_pivot(entity_type: str, value: str, depth: int = 1, budget_used: int 
         reasons["fail"] = "budget_exhausted"
         return {"pivot": False, "reasons": reasons}
     key = single_flight_key(connector, value)
-    if is_in_flight(key) or already_executed(connector, value, ""):
+    if is_in_flight(key) or already_executed(connector, value, inv_id):
         reasons["fail"] = "single_flight_duplicate"
         return {"pivot": False, "reasons": reasons}
     return {"pivot": True, "reasons": reasons}
@@ -206,7 +209,7 @@ def expand_recursive(inv_id: str, entity_type: str, entity_value: str,
             continue
         seen.add((etype, norm))
         decision = should_pivot(etype, value, depth=depth, budget_used=budget_used,
-                                max_budget=max_budget, max_depth=max_depth, tau=tau)
+                                max_budget=max_budget, max_depth=max_depth, tau=tau, inv_id=inv_id)
         if not decision["pivot"]:
             summary["skipped"] += 1
             pub(inv_id, "pivot.progress", {"entity": value[:120], "depth": depth, "skipped": True, "reason": decision["reasons"].get("fail", "")})
@@ -222,7 +225,7 @@ def expand_recursive(inv_id: str, entity_type: str, entity_value: str,
             summary["run"] += 1
             summary["findings"] += len(results)
             summary["depth_max"] = max(summary["depth_max"], depth)
-            mark_executed("pivot", norm)
+            mark_executed("pivot", norm, inv_id=inv_id)
             try:
                 vault.enqueue_pivot(inv_id, etype, value, entity_norm=norm, priority_score=decision["reasons"]["entropy"], depth=depth)
             except Exception:
@@ -255,7 +258,10 @@ def run_bounded_playbook(inv_id: str, plan: dict, connectors: list = None, max_b
     pub = sse_publish or (lambda i, e, d: sse_bus.publish(i, e, d))
     if not plan or plan.get("skipped"):
         return {"ok": False, "skipped": True, "reason": (plan or {}).get("skip_reason", "invalid_plan"), "connectors_run": [], "findings_produced": 0}
-    decision = should_pivot(plan.get("entity_type", ""), plan.get("entity_norm") or plan.get("entity_raw", ""), depth=1, budget_used=0, max_budget=max_budget)
+    decision = should_pivot(
+        plan.get("entity_type", ""), plan.get("entity_norm") or plan.get("entity_raw", ""),
+        depth=1, budget_used=0, max_budget=max_budget, inv_id=inv_id,
+    )
     if not decision["pivot"]:
         pub(inv_id, "pivot.progress", {"entity": str(plan.get("entity_raw", ""))[:120], "skipped": True, "reason": decision["reasons"].get("fail", "")})
         return {"ok": False, "skipped": True, "reason": decision["reasons"].get("fail", "not_pivotable"), "connectors_run": [], "findings_produced": 0}

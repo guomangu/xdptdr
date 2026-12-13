@@ -30,6 +30,9 @@ COMPOSE_FILE="${SCRIPT_DIR}/compose.yml"
 ENV_FILE="${SCRIPT_DIR}/.env"
 IMAGES_DIR="${SCRIPT_DIR}/images"
 
+# This helper is sourceable in isolated shell tests and has no startup effects.
+source "${SCRIPT_DIR}/compose_compat.sh"
+
 IMG_SENTINEL="localhost/osint-sentinel-dvpn:local"
 IMG_SPIDERFOOT="localhost/osint-spiderfoot:local"
 IMG_HUB="localhost/osint-hub:local"
@@ -95,17 +98,9 @@ install_host_dependencies() {
     ok "Dépendances système installées avec succès."
 }
 
-# Sélection de la commande compose disponible
 get_compose_cmd() {
+    select_compose_cmd "${1:-false}" "${COMPOSE_FILE}" || { err "${COMPOSE_ERROR}"; exit 1; }
     prepare_searxng_secret || exit 1
-    if command -v podman-compose >/dev/null 2>&1; then
-        COMPOSE_CMD=(podman-compose -f "${COMPOSE_FILE}")
-    elif podman compose version >/dev/null 2>&1; then
-        COMPOSE_CMD=(podman compose -f "${COMPOSE_FILE}")
-    else
-        err "Ni 'podman-compose' ni 'podman compose' n'est disponible."
-        exit 1
-    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -308,28 +303,46 @@ load_local_image_archives() {
     return "${loaded}"
 }
 
-# Vrai si un fichier du contexte de build (Containerfile inclus) est plus récent que la
-# création de l'image → l'image locale est obsolète après un `git pull` (rebuild requis).
-sources_newer_than_image() {
-    local img="$1" ctx="$2"
-    if ! podman image exists "${img}"; then return 0; fi
-    local img_created img_epoch newest_src
-    img_created="$(podman image inspect "${img}" --format '{{.Created}}' 2>/dev/null || true)"
-    [ -n "${img_created}" ] || return 0
-    img_epoch="$(date -d "${img_created}" +%s 2>/dev/null || echo 0)"
-    [ "${img_epoch}" -gt 0 ] || return 0
-    newest_src="$(find "${ctx}" -type f -printf '%T@\n' 2>/dev/null | sort -nr | head -1 | cut -d. -f1)"
-    [ -n "${newest_src}" ] || return 1
-    [ "${newest_src}" -gt "${img_epoch}" ]
+# Stable content fingerprint for local build inputs. File mtimes can move backwards
+# after checkout/copy. Include all paths (also .dockerignore and directories) rather
+# than trying to reimplement Docker's context filtering; ignored inputs can cause a
+# conservative extra rebuild but cannot leave a stale image behind.
+build_context_fingerprint() {
+    local ctx="$1"
+    local path mode digest kind
+    [ -d "${ctx}" ] || return 1
+    (
+        cd "${ctx}" || exit 1
+        find . \( -type d -o -type f -o -type l \) -print0 | LC_ALL=C sort -z |
+            while IFS= read -r -d '' path; do
+                if [ -L "${path}" ]; then
+                    printf '%s\0link\0%s\0' "${path}" "$(readlink -- "${path}")"
+                else
+                    mode="$(stat -c '%a' -- "${path}")" || exit 1
+                    if [ -d "${path}" ]; then
+                        kind="directory"
+                        digest="-"
+                    else
+                        kind="file"
+                        digest="$(sha256sum -- "${path}" | cut -d' ' -f1)" || exit 1
+                    fi
+                    printf '%s\0%s\0%s\0%s\0' "${path}" "${kind}" "${mode}" "${digest}"
+                fi
+            done
+    ) | sha256sum | cut -d' ' -f1
 }
 
 # Décide s'il faut (re)construire une image locale (jamais en mode archives hors-ligne).
 should_build_local() {
     local img="$1" ctx="$2" force="$3" offline="$4"
+    BUILD_CONTEXT_FINGERPRINT="$(build_context_fingerprint "${ctx}")" || return 0
     if [ "${force}" = "true" ]; then return 0; fi
     if ! podman image exists "${img}"; then return 0; fi
     if [ "${offline}" = "true" ]; then return 1; fi
-    sources_newer_than_image "${img}" "${ctx}"
+    local image_fingerprint
+    image_fingerprint="$(podman image inspect "${img}" \
+        --format '{{ index .Config.Labels "io.xdptdr.build-context-sha256" }}' 2>/dev/null || true)"
+    [ "${image_fingerprint}" != "${BUILD_CONTEXT_FINGERPRINT}" ]
 }
 
 # Si le conteneur tourne encore sur une ancienne version de l'image, on le supprime :
@@ -402,6 +415,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_SENTINEL}" \
             -f "${SCRIPT_DIR}/containers/sentinel/Containerfile" \
             "${SCRIPT_DIR}/containers/sentinel"
@@ -415,6 +429,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_SPIDERFOOT}" \
             -f "${SCRIPT_DIR}/containers/spiderfoot/Containerfile" \
             "${SCRIPT_DIR}/containers/spiderfoot"
@@ -428,6 +443,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_HUB}" \
             -f "${SCRIPT_DIR}/containers/hub/Containerfile" \
             "${SCRIPT_DIR}/containers"
@@ -441,6 +457,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_SOCMINT}" \
             -f "${SCRIPT_DIR}/containers/socmint/Containerfile" \
             "${SCRIPT_DIR}/containers/socmint"
@@ -454,6 +471,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_RENDERER}" \
             -f "${SCRIPT_DIR}/containers/renderer/Containerfile" \
             "${SCRIPT_DIR}/containers"
@@ -467,6 +485,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_FORENSICS}" \
             -f "${SCRIPT_DIR}/containers/forensics/Containerfile" \
             "${SCRIPT_DIR}/containers"
@@ -480,6 +499,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_TOR}" \
             -f "${SCRIPT_DIR}/containers/tor/Containerfile" \
             "${SCRIPT_DIR}/containers/tor"
@@ -493,6 +513,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_DARKWEB}" \
             -f "${SCRIPT_DIR}/containers/darkweb/Containerfile" \
             "${SCRIPT_DIR}/containers/darkweb"
@@ -506,6 +527,7 @@ provision_containers() {
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
+            --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_NETRECON}" \
             -f "${SCRIPT_DIR}/containers/netrecon/Containerfile" \
             "${SCRIPT_DIR}/containers/netrecon"
@@ -564,8 +586,8 @@ cmd_up() {
     install_host_dependencies
     setup_podman_runtime
     prepare_workspace
+    get_compose_cmd true
     provision_containers "false"
-    get_compose_cmd
 
     if [ "${STACK_PROFILE}" = "full" ]; then
         info "Démarrage des conteneurs (profil FULL : cœur léger + SpiderFoot + ArchiveBox + Portainer)..."
@@ -611,8 +633,8 @@ cmd_update() {
     install_host_dependencies
     setup_podman_runtime
     prepare_workspace
+    get_compose_cmd true
     provision_containers "true"
-    get_compose_cmd
     info "Recréation des conteneurs avec les nouvelles images (profil ${STACK_PROFILE})..."
     "${COMPOSE_CMD[@]}" down || true
     if [ "${STACK_PROFILE}" = "full" ]; then

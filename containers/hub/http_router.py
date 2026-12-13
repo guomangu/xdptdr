@@ -233,10 +233,16 @@ def validate_post_request(handler, *, allow_socmint_callback=False):
     path = handler.path.partition("?")[0]
     is_control_api = path.startswith("/api/v1/control/")
     is_socmint_callback = allow_socmint_callback and path == "/api/socmint/callback"
+    is_mcp = path == "/api/mcp"
     if is_control_api:
         _validate_control_request_auth(handler, "POST", path)
     elif is_socmint_callback:
         _validate_socmint_callback_auth(handler)
+    elif is_mcp:
+        # MCP authorization depends on the JSON-RPC method and (for tools/call)
+        # tool name, so the dispatcher validates Origin or token scope after this
+        # bounded JSON body has been parsed. Host is still checked above.
+        pass
     else:
         if not request_origin_allowed(handler) or not request_host_matches_origin(handler):
             raise RequestBodyError(403, "Origine de requête absente ou non autorisée.")
