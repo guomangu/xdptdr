@@ -317,18 +317,40 @@ class ReproducibleBuildInputTests(unittest.TestCase):
     def test_spiderfoot_is_checked_out_at_an_exact_commit(self):
         path = CONTAINERS_ROOT / "spiderfoot" / "Containerfile"
         text = path.read_text(encoding="utf-8")
+        normalized = re.sub(r"\\\s*\n", " ", text)
         commit_match = re.search(
             r"(?m)^ARG\s+SPIDERFOOT_COMMIT=(?:['\"])?([0-9a-f]{40})(?:['\"])?\s*$",
             text,
         )
         self.assertIsNotNone(commit_match, "SpiderFoot must declare an exact 40-hex commit")
-        commit = commit_match.group(1)
-        self.assertRegex(text, r"(?m)^\s*RUN\s+.*git\s+clone\b")
+        self.assertRegex(normalized, r"\bgit\s+init\b")
         self.assertRegex(
-            text,
-            rf"(?m)^\s*RUN\s+.*git\s+(?:-C\s+\S+\s+)?checkout\s+(?:--detach\s+)?(?:\"?\$\{{?SPIDERFOOT_COMMIT\}}?\"?|{commit})(?=\s|$)",
-            "SpiderFoot checkout must use the exact pinned commit",
+            normalized,
+            r"\bgit\s+remote\s+add\s+origin\s+https://github\.com/smicallef/spiderfoot\.git\b",
+            "SpiderFoot must use the official GitHub origin",
         )
+        self.assertRegex(
+            normalized,
+            r"\bgit\s+fetch\s+--depth(?:=|\s+)1\s+origin\s+\"?\$\{?SPIDERFOOT_COMMIT\}?\"?",
+            "SpiderFoot must fetch the exact commit argument from origin",
+        )
+        self.assertRegex(
+            normalized,
+            r"\bgit\s+checkout\s+--detach\s+FETCH_HEAD\b",
+            "SpiderFoot must check out the fetched commit detached",
+        )
+        self.assertRegex(text, r"(?m)^COPY\s+requirements\.lock\s+/opt/spiderfoot/requirements\.lock\s*$")
+        lock_path = path.parent / "requirements.lock"
+        self.assertTrue(lock_path.is_file(), "SpiderFoot requirements lock must be in build context")
+        pip_commands = [
+            line for line in _logical_lines(text)
+            if re.match(r"^\s*RUN\s+", line) and re.search(r"\bpip\s+install\b", line)
+        ]
+        self.assertTrue(
+            any("--require-hashes" in line and "/opt/spiderfoot/requirements.lock" in line for line in pip_commands),
+            "SpiderFoot pip install must consume the copied hashed lock",
+        )
+        _assert_hashed_requirements(self, lock_path)
 
     def test_netrecon_go_modules_are_versioned_and_sum_locked(self):
         context = CONTAINERS_ROOT / "netrecon"
