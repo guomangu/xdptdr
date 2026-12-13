@@ -34,7 +34,8 @@ COPY requirements.lock /tmp/requirements.lock
 RUN git init /opt/spiderfoot && \
     git -C /opt/spiderfoot remote add origin https://github.com/smicallef/spiderfoot.git && \
     git -C /opt/spiderfoot fetch --depth 1 origin 0f815a203afebf05c98b605dba5cf0475a0ee5fd && \
-    git -C /opt/spiderfoot checkout --detach FETCH_HEAD
+    git -C /opt/spiderfoot checkout --detach FETCH_HEAD && \
+    rm -rf /opt/spiderfoot/.git
 
 RUN printf '%s\n' \
     '--index-url https://pypi.org/simple' \
