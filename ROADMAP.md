@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T13:22:20+01:00_
+_Dernière mise à jour : 2026-12-13T14:02:00+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -22,3 +22,5 @@ _Dernière mise à jour : 2026-12-13T13:22:20+01:00_
   - Intégré via helpers: build_osint_queries en mode général DOB-bound conserve les ancres rôle, lieu et code postal dans les requêtes contact/emploi, avec limites de longueur/termes; toutes les requêtes gardent nom complet + DOB et aucun fallback bare-name. Les marqueurs génériques ‘née/le’ sont exclus. Le plan DOB seul reste identique. Validation synthétique: module ciblé 25/25, CI synthétique 161/161, compileall et diff-check passent. Aucun appel réseau, API réel ou runtime; Phase 2 reste IN_PROGRESS en attente de l’unique essai live strict réservé à root.
 - [x] **Phase 2e — Sécurité et pagination des nœuds Sentinel** (`DONE` — 2026-12-13T13:14:44+01:00)
   - Intégré via helpers backend/tests/docs. `query_nodes` exige un tarif explicite lisible et zéro sur tous les tableaux gigabyte/hourly; tarifs horaires affichés, absence/valeur invalide classées inconnues. `free=1` ne montre jamais payants/inconnus et parcourt au plus 100 actifs en pages de 10 avec `--page.offset`; erreur de page et absence de gratuit ont des statuts explicites. `free=0` reste une liste distincte avec tarifs complets. Validation synthétique: 11/11 ciblés, CI 172/172, py_compile et diff-check passent; aide du CLI épinglé vérifiée offline. Aucun runtime, connexion ou recherche live. Pas de markup/style/JS, BrowserOS non nécessaire. Phase 2 globale reste IN_PROGRESS en attente d'une tentative de scan sous tunnel validé.
+- [ ] **Phase 2f — Diagnostic de l’annuaire Sentinel et des erreurs RPC** (`IN_PROGRESS` — 2026-12-13T14:02:00+01:00)
+  - Le code free-node fail-closed est intégré, mais le dernier GET `/api/nodes?free=1` a rendu `page_error` avec 0 nœud vérifié. Le run précédent `dvpncli --page.limit 100` a échoué code 1 sans JSON exploitable; le CLI annonce pourtant `--page.offset`. Le présent jalon isole sans données identité si la cause est RPC/DNS/CLI/règles kill switch ou wrapper, par lectures publiques limitées et temporaires; si une régression code est confirmée, la corriger et tester via workers. Ne pas connecter de nœud et ne pas lancer SearX/Hub/recherche pendant le diagnostic.
