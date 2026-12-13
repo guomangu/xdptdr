@@ -128,7 +128,9 @@ function fluxDelegatedClick(e) {
   const action = el.getAttribute('data-action');
   const reg = el.getAttribute('data-reg');
   const data = reg ? _actionStore.get(reg) : null;
-  if (action === 'cycle-token') {
+  if (action === 'review-contact') {
+    reviewContactCandidate(el.getAttribute('data-candidate-id'), el.getAttribute('data-review-decision'), el);
+  } else if (action === 'cycle-token') {
     fluxCycleToken(el.getAttribute('data-id'));
   } else if (action === 'refuse-chip') {
     fluxRefuseToken(el.getAttribute('data-id'));

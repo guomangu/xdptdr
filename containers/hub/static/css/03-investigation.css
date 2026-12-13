@@ -67,6 +67,12 @@
   .contact-result-value strong { font-size: 0.9rem; }
   .contact-match-note { margin: 5px 0; color: var(--warn); font-size: 0.78rem; font-weight: 700; }
   .contact-provenance { margin: 4px 0; font-size: 0.78rem; }
+  .contact-review-status { margin: 8px 0 3px; font-size: 0.8rem; }
+  .contact-review-scope, .contact-review-unavailable { margin: 3px 0 7px; color: var(--muted); font-size: 0.75rem; }
+  .contact-review-unavailable { color: var(--warn); }
+  .contact-review-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+  .contact-review-actions button { min-height: 40px; }
+  .contact-review-actions button:disabled { cursor: not-allowed; }
   .contact-result-card blockquote { margin: 6px 0; padding-left: 9px; border-left: 2px solid var(--border); color: var(--muted); font-size: 0.78rem; }
   .contact-source-link { display: inline-block; margin-top: 4px; font-size: 0.78rem; overflow-wrap: anywhere; }
 
@@ -290,5 +296,6 @@
   .inv-search-bar > button { min-height: 44px; }
   #flux-input { min-width: 100%; min-height: 42px; }
   .search-contact-results { padding: 10px; }
+  .contact-review-actions button { min-height: 44px; flex: 1 1 145px; }
   .engine-status-list li > span:first-child { min-width: 0; }
 }
