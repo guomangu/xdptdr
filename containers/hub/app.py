@@ -2826,13 +2826,16 @@ def perform_investigation(
         step_errors.append(f"correlations: {exc}")
         correlations = []
 
-    pending_enrichments = list(dict.fromkeys(pending_enrichments))
-    search_degraded = isinstance(searx_res, dict) and searx_res.get("enrichment_incomplete")
-    enrichment_status = "degraded" if step_errors or search_degraded else ("pending" if pending_enrichments else "complete")
-    incomplete_enrichments = list(step_errors)
-    if isinstance(searx_res, dict):
-        incomplete_enrichments.extend(searx_res.get("incomplete_enrichments") or [])
-    incomplete_enrichments.extend({"name": label, "status": "pending"} for label in pending_enrichments)
+    enrichment_summary = investigation_service.summarize_enrichment_status(
+        pending_enrichments=pending_enrichments,
+        errors=step_errors,
+        upstream_incomplete=(
+            searx_res.get("incomplete_enrichments") or [] if isinstance(searx_res, dict) else []
+        ),
+        upstream_degraded=(
+            bool(searx_res.get("enrichment_incomplete")) if isinstance(searx_res, dict) else False
+        ),
+    )
 
     return {
         "ok": True,
@@ -2847,10 +2850,7 @@ def perform_investigation(
             searx_res.get("identity_status", "not_run") if isinstance(searx_res, dict)
             else ("degraded" if run_searx and ttype in ("person", "username") else "not_run")
         ),
-        "enrichment_incomplete": enrichment_status != "complete",
-        "enrichment_status": enrichment_status,
-        "pending_enrichments": pending_enrichments,
-        "incomplete_enrichments": incomplete_enrichments,
+        **enrichment_summary,
         "spiderfoot": sf_res,
         "correlations": correlations,
         "tree": tree_res,
