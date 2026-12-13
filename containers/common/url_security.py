@@ -187,12 +187,55 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def build_safe_opener(*handlers):
-    """Build a no-environment-proxy opener with validation on every redirect."""
+    """Build an HTTP(S)-only opener with URL validation before every redirect."""
+    redirect_observers = []
+    extra_handlers = []
+    for handler in handlers:
+        if isinstance(handler, urllib.request.HTTPRedirectHandler):
+            redirect_observers.append(handler)
+        else:
+            extra_handlers.append(handler)
+
+    safe_redirect = urllib.request.HTTPRedirectHandler()
+
+    def redirect_request(req, fp, code, msg, response_headers, newurl):
+        try:
+            safe_url = validate_url(newurl).url
+        except UnsafeURL as exc:
+            raise urllib.error.URLError("Redirection vers une destination refusée.") from exc
+        for observer in redirect_observers:
+            observed = observer.redirect_request(req, fp, code, msg, response_headers, safe_url)
+            if observed is not None:
+                return observed
+        return urllib.request.HTTPRedirectHandler.redirect_request(
+            safe_redirect, req, fp, code, msg, response_headers, safe_url
+        )
+
+    # An exact HTTPRedirectHandler instance suppresses urllib's permissive default.
+    safe_redirect.redirect_request = redirect_request
+
+    def reject_non_http(request):
+        raise urllib.error.URLError("Seules les URL HTTP(S) sont autorisées.")
+
+    blocked_ftp = urllib.request.FTPHandler()
+    blocked_ftp.ftp_open = reject_non_http
+    blocked_file = urllib.request.FileHandler()
+    blocked_file.file_open = reject_non_http
+    blocked_data = urllib.request.DataHandler()
+    blocked_data.data_open = reject_non_http
+    blocked_unknown = urllib.request.UnknownHandler()
+    blocked_unknown.unknown_open = reject_non_http
+
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _SafeHTTPHandler(),
         _SafeHTTPSHandler(context=ssl.create_default_context()),
-        *handlers,
+        safe_redirect,
+        blocked_ftp,
+        blocked_file,
+        blocked_data,
+        blocked_unknown,
+        *extra_handlers,
     )
 
 
