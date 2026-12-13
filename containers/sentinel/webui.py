@@ -20,9 +20,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit
 
 CLI_BIN = os.environ.get("SENTINEL_CLI_BIN", "dvpncli")
 SENTINEL_HOME = os.environ.get("SENTINEL_HOME", "/root/.sentinelcli")
@@ -31,7 +32,79 @@ AUTO_CONNECT_VPN = os.environ.get("AUTO_CONNECT_VPN", "true").lower() == "true"
 RPC_HOSTS = ["sentinel-rpc.polkachu.com", "fullrpc-sentinel.busurnode.com", "rpc.sentinel.co", "www.vpngate.net"]
 RPC_ADDRS = ",".join(f"https://{h}:443" for h in RPC_HOSTS[:3])
 VPNGATE_API = "https://www.vpngate.net/api/iphone/"
-DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# These public LCD providers and the official redirect target are listed in
+# Sentinel's endpoint documentation. Keep them static: a request parameter or
+# environment variable must never choose an arbitrary outbound URL.
+SENTINEL_LCD_BASE_URLS = (
+    "https://lcd.sentinel.co",
+    "https://api-sentinel.busurnode.com",
+    "https://api.sentinel.validatus.com",
+    "https://sentinel-rest.publicnode.com",
+    "https://sentinel-api.polkachu.com",
+    "https://api.sentineldao.com",
+)
+SENTINEL_LCD_ALLOWED_HOSTS = frozenset({
+    "lcd.sentinel.co",
+    "api-sentinel.busurnode.com",
+    "api.sentinel.validatus.com",
+    "sentinel-rest.publicnode.com",
+    "sentinel-api.polkachu.com",
+    "api.sentineldao.com",
+    # lcd.sentinel.co documents this HTTPS redirect target.
+    "fullapi-sentinel.busurnode.com",
+})
+SENTINEL_NODE_LIST_PATH = "/sentinel/node/v3/nodes"
+SENTINEL_LCD_TIMEOUT_SECONDS = 5
+MAX_SENTINEL_PAGE_BYTES = 1_000_000
+
+
+class _SentinelLCDRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep Sentinel list redirects on the documented HTTPS LCD allowlist."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            source = urlsplit(req.full_url)
+            target = urlsplit(newurl)
+            target_port = target.port
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+        # Preserve normal redirect behavior for the unrelated VPN Gate feed.
+        if source.path != SENTINEL_NODE_LIST_PATH:
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        if (
+            source.scheme.lower() != "https"
+            or source.hostname is None
+            or source.hostname.lower() not in SENTINEL_LCD_ALLOWED_HOSTS
+            or target.scheme.lower() != "https"
+            or target.hostname is None
+            or target.hostname.lower() not in SENTINEL_LCD_ALLOWED_HOSTS
+            or target_port not in (None, 443)
+            or target.username is not None
+            or target.password is not None
+            or target.path != SENTINEL_NODE_LIST_PATH
+            or target.query != source.query
+            or target.fragment
+        ):
+            return None
+        source_host = source.hostname.lower()
+        target_host = target.hostname.lower()
+        same_host_redirect = source_host == target_host
+        documented_lcd_redirect = (
+            source_host == "lcd.sentinel.co"
+            and target_host == "fullapi-sentinel.busurnode.com"
+        )
+        if not (same_host_redirect or documented_lcd_redirect):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+DIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _SentinelLCDRedirectHandler(),
+)
 
 VPN_PROC = None
 ACTIVE_OVPN_RULE = None  # tuple (ip, proto, port)
@@ -108,7 +181,7 @@ NODE_PAGE_SIZE = 10
 MAX_FREE_NODE_SCAN = 100
 
 NODE_PAGE_ERROR_MESSAGES = {
-    "command_failed": "La commande Sentinel a échoué.",
+    "command_failed": "Les points de données Sentinel sont indisponibles.",
     "json_missing": "Sentinel n’a pas émis de JSON exploitable.",
     "json_invalid": "Sentinel a émis un JSON invalide.",
     "schema_invalid": "Le JSON de Sentinel ne contient pas la liste de nœuds attendue.",
@@ -172,51 +245,156 @@ def _read_node_prices(node):
     return "paid", "; ".join(display_groups)
 
 
-def _query_nodes_page(limit, offset):
-    args = [
-        CLI_BIN, "query", "nodes",
-        "--home", SENTINEL_HOME,
-        "--rpc.addrs", RPC_ADDRS,
-        "--rpc.timeout", "12s",
-        "--query.retry-attempts", "2",
-        "--status", "active",
-        "--page.limit", str(limit),
-        "--page.offset", str(offset),
-        "--output-format", "json",
-    ]
-    res = run_cmd(args, timeout=45)
-    if not res.get("ok"):
-        return None, "command_failed"
-
-    raw = str(res.get("stdout") or "")
-    # dvpncli may prefix JSON with a log line (for example, configuration validation).
-    stripped = raw.strip()
-    if stripped.startswith("["):
-        first_value = stripped[1:].lstrip()
-        # Bracketed log labels such as [INFO] are plain CLI output, not JSON
-        # arrays. Only try decoding when the next character can start a JSON
-        # value; this still classifies malformed array-shaped payloads safely.
-        if not first_value or first_value[0] in '{["0123456789tfn-':
-            try:
-                json.loads(stripped)
-            except (json.JSONDecodeError, TypeError):
-                return None, "json_invalid"
-            return None, "schema_invalid"
-    json_start = raw.find("{")
-    if json_start < 0:
-        # A valid JSON value with another top-level shape is a schema error;
-        # arbitrary CLI text/logs are not parsed or returned to the caller.
-        try:
-            json.loads(stripped)
-        except (json.JSONDecodeError, TypeError):
-            return None, "json_missing"
-        return None, "schema_invalid"
+def _normalize_lcd_endpoint(endpoint):
+    """Return a canonical allowlisted HTTPS origin, or None for any other URL."""
     try:
-        parsed = json.loads(raw[json_start:])
-    except (json.JSONDecodeError, TypeError):
-        return None, "json_invalid"
-    items = parsed.get("items") if isinstance(parsed, dict) else None
-    return (items, None) if isinstance(items, list) else (None, "schema_invalid")
+        parsed = urlsplit(str(endpoint))
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.hostname is None
+        or parsed.hostname.lower() not in SENTINEL_LCD_ALLOWED_HOSTS
+        or port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return f"https://{parsed.hostname.lower()}"
+
+
+def _response_lcd_endpoint(response, request_url):
+    """Validate the final response URL and return only its allowlisted origin."""
+    try:
+        geturl = getattr(response, "geturl", None)
+        final_url = geturl() if callable(geturl) else request_url
+        parsed = urlsplit(final_url)
+        requested = urlsplit(request_url)
+        port = parsed.port
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.hostname is None
+        or parsed.hostname.lower() not in SENTINEL_LCD_ALLOWED_HOSTS
+        or port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path != SENTINEL_NODE_LIST_PATH
+        or parsed.query != requested.query
+        or parsed.fragment
+    ):
+        return None
+    return f"https://{parsed.hostname.lower()}"
+
+
+def _query_nodes_page(limit, offset, page_key=None, endpoint=None):
+    """Read one bounded LCD page; return its selected allowlisted origin."""
+    try:
+        page_limit = int(limit)
+        page_offset = int(offset)
+    except (TypeError, ValueError):
+        return None, None, "schema_invalid", None
+    if page_limit < 1 or page_limit > NODE_PAGE_SIZE or page_offset < 0:
+        return None, None, "schema_invalid", None
+    if page_key is not None and (
+        not isinstance(page_key, str)
+        or len(page_key) > 8192
+        or any(ord(char) < 0x20 for char in page_key)
+    ):
+        return None, None, "schema_invalid", None
+
+    pinned_endpoint = _normalize_lcd_endpoint(endpoint) if endpoint is not None else None
+    if endpoint is not None and pinned_endpoint is None:
+        return None, None, "schema_invalid", None
+    candidate_endpoints = (pinned_endpoint,) if pinned_endpoint else SENTINEL_LCD_BASE_URLS
+
+    query = {
+        "status": "1",
+        "pagination.limit": str(page_limit),
+    }
+    if page_key:
+        # Cosmos REST recommends passing pagination.next_key back as key.
+        query["pagination.key"] = page_key
+    else:
+        query["pagination.offset"] = str(page_offset)
+
+    last_error_kind = "command_failed"
+    last_schema_error = None
+    for base_url in candidate_endpoints:
+        request_url = f"{base_url}{SENTINEL_NODE_LIST_PATH}?{urlencode(query)}"
+        request = urllib.request.Request(
+            request_url,
+            headers={"Accept": "application/json"},
+        )
+        try:
+            with DIRECT_OPENER.open(request, timeout=SENTINEL_LCD_TIMEOUT_SECONDS) as response:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                content_type = str(response.headers.get("Content-Type", "")).split(";", 1)[0].strip().lower()
+                response_endpoint = _response_lcd_endpoint(response, request_url)
+                raw = response.read(MAX_SENTINEL_PAGE_BYTES + 1)
+        except urllib.error.HTTPError:
+            last_error_kind = "command_failed"
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError):
+            last_error_kind = "command_failed"
+            continue
+        except Exception:
+            # Provider/transport implementation details are not user-facing.
+            last_error_kind = "command_failed"
+            continue
+
+        if not isinstance(status, int) or status < 200 or status >= 300:
+            last_error_kind = "command_failed"
+            continue
+        if response_endpoint is None:
+            last_error_kind = "schema_invalid"
+            last_schema_error = last_error_kind
+            continue
+        if content_type != "application/json" and not content_type.endswith("+json"):
+            last_error_kind = "json_missing"
+            last_schema_error = last_error_kind
+            continue
+        if len(raw) > MAX_SENTINEL_PAGE_BYTES:
+            last_error_kind = "json_invalid"
+            last_schema_error = last_error_kind
+            continue
+        try:
+            payload = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+            last_error_kind = "json_invalid"
+            last_schema_error = last_error_kind
+            continue
+
+        nodes = payload.get("nodes") if isinstance(payload, dict) else None
+        pagination = payload.get("pagination") if isinstance(payload, dict) else None
+        next_key = pagination.get("next_key") if isinstance(pagination, dict) else None
+        if (
+            not isinstance(nodes, list)
+            or not isinstance(pagination, dict)
+            or len(nodes) > page_limit
+            or any(not isinstance(node, dict) for node in nodes)
+            or (next_key is not None and not isinstance(next_key, str))
+        ):
+            last_error_kind = "schema_invalid"
+            last_schema_error = last_error_kind
+            continue
+        if next_key and (
+            len(next_key) > 8192
+            or any(ord(char) < 0x20 for char in next_key)
+        ):
+            last_error_kind = "schema_invalid"
+            last_schema_error = last_error_kind
+            continue
+        return nodes, next_key or None, None, response_endpoint
+
+    return None, None, last_schema_error or last_error_kind, None
 
 
 def _node_table(rows):
@@ -230,22 +408,26 @@ def _node_table(rows):
 
 
 def query_nodes(free_only=True, limit=10):
-    """Query active nodes; strict free mode scans at most 100 records in 10-record pages."""
+    """Query active nodes over public LCD endpoints with a strict 100-node cap."""
     try:
         requested_limit = int(limit)
     except (TypeError, ValueError):
         requested_limit = NODE_PAGE_SIZE
     page_size = min(max(requested_limit, 1), NODE_PAGE_SIZE)
     max_nodes = MAX_FREE_NODE_SCAN if free_only else page_size
-    offsets = range(0, max_nodes, NODE_PAGE_SIZE) if free_only else (0,)
-
     rows = []
     checked = 0
     unknown_prices = 0
     last_page_size = 0
-    for offset in offsets:
-        request_size = min(NODE_PAGE_SIZE, max_nodes - offset)
-        items, error_kind = _query_nodes_page(request_size, offset)
+    offset = 0
+    page_key = None
+    endpoint = None
+    seen_page_keys = set()
+    while checked < max_nodes:
+        request_size = min(NODE_PAGE_SIZE, max_nodes - checked)
+        items, next_key, error_kind, selected_endpoint = _query_nodes_page(
+            request_size, offset, page_key, endpoint
+        )
         if items is None:
             return {
                 "ok": False,
@@ -257,15 +439,23 @@ def query_nodes(free_only=True, limit=10):
                 ),
                 "nodes_checked": checked,
             }
+        if endpoint is None:
+            endpoint = selected_endpoint
+        elif selected_endpoint != endpoint:
+            return {
+                "ok": False,
+                "status": "page_error",
+                "error_kind": "schema_invalid",
+                "output": (
+                    f"Erreur de lecture de la page à l’offset {offset}: "
+                    f"{NODE_PAGE_ERROR_MESSAGES['schema_invalid']} Aucun nœud affiché."
+                ),
+                "nodes_checked": 0,
+            }
         last_page_size = len(items)
         checked += len(items)
         for item in items:
-            node = item.get("node") if isinstance(item, dict) else None
-            if not isinstance(node, dict):
-                if free_only:
-                    unknown_prices += 1
-                    continue
-                node = {}
+            node = item
             price_state, price_display = _read_node_prices(node)
             if free_only:
                 if price_state == "unknown":
@@ -278,6 +468,23 @@ def query_nodes(free_only=True, limit=10):
 
         if not free_only or len(items) < request_size:
             break
+        if next_key:
+            if next_key in seen_page_keys:
+                return {
+                    "ok": False,
+                    "status": "page_error",
+                    "error_kind": "schema_invalid",
+                    "output": (
+                        f"Erreur de lecture de la page à l’offset {checked}: "
+                        f"{NODE_PAGE_ERROR_MESSAGES['schema_invalid']} Aucun nœud affiché."
+                    ),
+                    "nodes_checked": 0,
+                }
+            seen_page_keys.add(next_key)
+            page_key = next_key
+        else:
+            page_key = None
+        offset = checked
 
     if free_only and not rows:
         truncated = bool(checked >= MAX_FREE_NODE_SCAN and last_page_size == NODE_PAGE_SIZE)
