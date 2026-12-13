@@ -19,6 +19,7 @@ SAFE_MODULES = (
     "test_contact_review_journey",
     "test_drawer_focus_runtime",
     "test_build_context_fingerprint",
+    "test_build_input_pins",
     "test_identity_search_reliability",
     "test_keyless_cache_security",
     "test_mobile_overflow_runtime",
