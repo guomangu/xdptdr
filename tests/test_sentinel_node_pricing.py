@@ -6,7 +6,7 @@ import gzip
 import io
 import json
 from email.message import Message
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import os
 from pathlib import Path
 import re
@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
@@ -1916,23 +1917,245 @@ class VPNGateProfileSanitizerTests(unittest.TestCase):
         popen.assert_not_called()
 
 
+class BoundedDNSResolutionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.resolver = importlib.import_module("dns_resolver")
+
+    @staticmethod
+    def groups():
+        return {
+            "rpc": ("rpc-a.synthetic.invalid", "rpc-b.synthetic.invalid"),
+            "vpngate": ("vpn.synthetic.invalid",),
+            "lcd": ("lcd.synthetic.invalid",),
+        }
+
+    @classmethod
+    def empty_groups(cls):
+        return {name: [] for name in cls.groups()}
+
+    @staticmethod
+    def addrinfo(ip, port):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))]
+
+    def test_worker_resolves_only_global_ipv4_and_deduplicates(self):
+        by_host = {
+            "rpc-a.synthetic.invalid": "8.8.8.8",
+            "rpc-b.synthetic.invalid": "8.8.8.8",
+            "vpn.synthetic.invalid": "1.1.1.1",
+            "lcd.synthetic.invalid": "9.9.9.9",
+        }
+        calls = []
+
+        def fake_getaddrinfo(host, port, family, socktype):
+            calls.append((host, port, family, socktype))
+            return self.addrinfo(by_host[host], port)
+
+        with mock.patch.object(self.resolver.socket, "getaddrinfo", side_effect=fake_getaddrinfo):
+            result = self.resolver._resolve_groups_in_worker(self.groups(), 443, 128)
+
+        self.assertEqual(result, {
+            "rpc": ["8.8.8.8"],
+            "vpngate": ["1.1.1.1"],
+            "lcd": ["9.9.9.9"],
+        })
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(call[1:] == (443, socket.AF_INET, socket.SOCK_STREAM) for call in calls))
+
+    def test_worker_discards_all_groups_if_one_result_is_not_global(self):
+        by_host = {
+            "rpc-a.synthetic.invalid": "8.8.8.8",
+            "rpc-b.synthetic.invalid": "10.20.30.40",
+            "vpn.synthetic.invalid": "1.1.1.1",
+            "lcd.synthetic.invalid": "9.9.9.9",
+        }
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        def fake_getaddrinfo(host, port, family, socktype):
+            return self.addrinfo(by_host[host], port)
+
+        with mock.patch.object(self.resolver.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+             redirect_stdout(output), redirect_stderr(errors):
+            with self.assertRaises(Exception) as caught:
+                self.resolver._resolve_groups_in_worker(self.groups(), 443, 128)
+
+        self.assertNotIn("rpc-b.synthetic.invalid", str(caught.exception))
+        self.assertNotIn("10.20.30.40", str(caught.exception))
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_worker_lookup_error_is_generic_and_all_or_nothing(self):
+        marker = "synthetic-private-dns-error-detail"
+
+        def fake_getaddrinfo(host, port, family, socktype):
+            if host == "rpc-b.synthetic.invalid":
+                raise OSError(marker)
+            return self.addrinfo("8.8.8.8", port)
+
+        with mock.patch.object(self.resolver.socket, "getaddrinfo", side_effect=fake_getaddrinfo):
+            with self.assertRaises(Exception) as caught:
+                self.resolver._resolve_groups_in_worker(self.groups(), 443, 128)
+
+        self.assertNotIn(marker, str(caught.exception))
+        self.assertNotIn("rpc-b.synthetic.invalid", str(caught.exception))
+
+    def test_parser_accepts_only_bounded_well_formed_global_ipv4_output(self):
+        groups = self.groups()
+        parsed = self.resolver._parse_worker_output(
+            b"rpc 8.8.8.8\nvpngate 1.1.1.1\nlcd 9.9.9.9\n",
+            groups,
+            4,
+        )
+        self.assertEqual(parsed, {
+            "rpc": ["8.8.8.8"],
+            "vpngate": ["1.1.1.1"],
+            "lcd": ["9.9.9.9"],
+        })
+
+        invalid_outputs = (
+            b"rpc 10.20.30.40\n",
+            b"rpc not-an-ip\n",
+            b"other 8.8.8.8\n",
+            b"rpc 8.8.8.8\nbroken-line\n",
+            b"rpc 8.8.8.8\nrpc 1.1.1.1\n",
+        )
+        for data in invalid_outputs:
+            with self.subTest(data_length=len(data)):
+                self.assertIsNone(self.resolver._parse_worker_output(data, groups, 1))
+
+    def test_parent_api_returns_empty_groups_and_hides_nonzero_child_output(self):
+        marker = "synthetic-private-dns-error-detail"
+        process = mock.Mock()
+        process.poll.return_value = 7
+        process.wait.return_value = 7
+        command = [sys.executable, "-c", "pass"]
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        with mock.patch.object(self.resolver, "_worker_command", return_value=command), \
+             mock.patch.object(self.resolver.subprocess, "Popen", return_value=process) as popen, \
+             mock.patch.object(self.resolver, "_read_bounded_output", return_value=f"rpc 8.8.8.8\n{marker}\n".encode()), \
+             redirect_stdout(output), redirect_stderr(errors):
+            result = self.resolver.resolve_ipv4_host_groups(self.groups(), 443)
+
+        self.assertEqual(result, self.empty_groups())
+        process.wait.assert_called()
+        self.assertEqual(popen.call_args.kwargs.get("stderr"), subprocess.DEVNULL)
+        self.assertNotIn(marker, output.getvalue())
+        self.assertNotIn(marker, errors.getvalue())
+        self.assertNotIn("8.8.8.8", output.getvalue())
+        self.assertNotIn("8.8.8.8", errors.getvalue())
+
+    def test_parent_api_kills_and_waits_for_child_on_timeout(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = -9
+        with mock.patch.object(self.resolver, "_worker_command", return_value=[sys.executable, "-c", "pass"]), \
+             mock.patch.object(self.resolver.subprocess, "Popen", return_value=process), \
+             mock.patch.object(self.resolver, "_read_bounded_output", return_value=None):
+            result = self.resolver.resolve_ipv4_host_groups(self.groups(), 443, timeout=0.1)
+
+        self.assertEqual(result, self.empty_groups())
+        self.assertTrue(process.kill.called or process.terminate.called)
+        process.wait.assert_called()
+
+    def test_parent_api_kills_and_reaps_child_when_bounded_reader_rejects_overflow(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = -9
+        with mock.patch.object(self.resolver, "_worker_command", return_value=[sys.executable, "-c", "pass"]), \
+             mock.patch.object(self.resolver.subprocess, "Popen", return_value=process), \
+             mock.patch.object(self.resolver, "_read_bounded_output", return_value=None) as reader:
+            result = self.resolver.resolve_ipv4_host_groups(self.groups(), 443)
+
+        self.assertEqual(result, self.empty_groups())
+        self.assertEqual(
+            reader.call_args.args[2],
+            self.resolver.MAX_DNS_IPS * (self.resolver.MAX_DNS_GROUP_NAME_LENGTH + 1 + 15 + 1),
+        )
+        self.assertTrue(process.kill.called or process.terminate.called)
+        process.wait.assert_called()
+
+    def test_parent_api_kills_child_and_discards_all_groups_on_malformed_private_output(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.return_value = -9
+        malformed = b"rpc 8.8.8.8\nrpc 127.0.0.1\n"
+        output = io.StringIO()
+        errors = io.StringIO()
+        with mock.patch.object(self.resolver, "_worker_command", return_value=[sys.executable, "-c", "pass"]), \
+             mock.patch.object(self.resolver.subprocess, "Popen", return_value=process), \
+             mock.patch.object(self.resolver, "_read_bounded_output", return_value=malformed), \
+             redirect_stdout(output), redirect_stderr(errors):
+            result = self.resolver.resolve_ipv4_host_groups(self.groups(), 443)
+
+        self.assertEqual(result, self.empty_groups())
+        self.assertTrue(process.kill.called or process.terminate.called)
+        process.wait.assert_called()
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "")
+
+    def test_read_bounded_output_rejects_excess_bytes_before_buffer_growth(self):
+        process = mock.Mock()
+        process.stdout.fileno.return_value = 123
+        process.stdout.close.return_value = None
+        process.poll.return_value = None
+        process.wait.return_value = -9
+        requested_sizes = []
+
+        class FakeSelector:
+            def register(self, fileobj, _events):
+                self.fileobj = fileobj
+
+            def select(self, _timeout):
+                return [(mock.Mock(fileobj=self.fileobj), 1)]
+
+            def close(self):
+                return None
+
+        def fake_read(fd, size):
+            self.assertEqual(fd, 123)
+            requested_sizes.append(size)
+            return b"x" * (size)
+
+        with mock.patch.object(self.resolver.selectors, "DefaultSelector", return_value=FakeSelector()), \
+             mock.patch.object(self.resolver.os, "set_blocking"), \
+             mock.patch.object(self.resolver.os, "read", side_effect=fake_read):
+            result = self.resolver._read_bounded_output(process, time.monotonic() + 1, 8)
+
+        self.assertIsNone(result)
+        self.assertEqual(requested_sizes, [9])
+
+
 class SentinelLCDKillSwitchTests(unittest.TestCase):
-    def run_killswitch_with_fakes(self, *, fail_hosts=()):
+    def run_killswitch_with_fakes(
+        self, *, fail_hosts=(), resolver_result=None, resolver_exception=None
+    ):
         rpc_hosts = tuple(webui.SENTINEL_RPC_HOSTS)
         vpngate_hosts = tuple(webui.VPNGATE_HOSTS)
         lcd_hosts = tuple(webui.SENTINEL_LCD_HOSTS)
         hosts = list(dict.fromkeys((*rpc_hosts, *vpngate_hosts, *lcd_hosts)))
-        ip_by_host = {host: f"192.0.2.{index}" for index, host in enumerate(hosts, start=1)}
+        ip_by_host = {host: f"8.8.8.{index}" for index, host in enumerate(hosts, start=1)}
         dns_calls = []
         commands = []
         events = []
 
-        def fake_getaddrinfo(host, port, family, *args):
-            dns_calls.append((host, port, family, args))
-            events.append(("dns", host))
-            if host in fail_hosts:
-                raise OSError("synthetic DNS failure")
-            return [(family, args[0] if args else socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip_by_host[host], port))]
+        def fake_resolve_ipv4_host_groups(groups, port, **kwargs):
+            dns_calls.append((groups, port, kwargs))
+            for hosts_for_group in groups.values():
+                for host in hosts_for_group:
+                    events.append(("dns", host))
+            if resolver_exception is not None:
+                raise resolver_exception
+            if resolver_result is not None:
+                return resolver_result
+            if set(fail_hosts).intersection(hosts):
+                return {group: [] for group in groups}
+            return {
+                group: sorted({ip_by_host[host] for host in hosts_for_group})
+                for group, hosts_for_group in groups.items()
+            }
 
         def fake_run_cmd(args, timeout=15):
             command = list(args)
@@ -1942,7 +2165,7 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
                 return {"ok": True, "stdout": "-P OUTPUT DROP", "stderr": ""}
             return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
 
-        with mock.patch.object(webui.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+        with mock.patch.object(webui, "resolve_ipv4_host_groups", side_effect=fake_resolve_ipv4_host_groups), \
              mock.patch.object(webui, "run_cmd", side_effect=fake_run_cmd):
             result = webui.set_killswitch(True)
         return result, dns_calls, commands, ip_by_host, events
@@ -1964,15 +2187,16 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         result, dns_calls, commands, ip_by_host, events = self.run_killswitch_with_fakes()
 
         self.assertTrue(result["active"])
+        self.assertEqual(len(dns_calls), 1)
+        groups, port, _kwargs = dns_calls[0]
+        self.assertEqual(port, 443)
         rpc_hosts = set(webui.SENTINEL_RPC_HOSTS)
         vpngate_hosts = set(webui.VPNGATE_HOSTS)
         lcd_hosts = set(webui.SENTINEL_LCD_HOSTS)
-        host_classes = (rpc_hosts, vpngate_hosts, lcd_hosts)
-        for host_class in host_classes:
-            class_dns_calls = [call for call in dns_calls if call[0] in host_class]
-            self.assertEqual({call[0] for call in class_dns_calls}, host_class)
-            for host, port, family, args in class_dns_calls:
-                self.assertEqual((port, family, args), (443, socket.AF_INET, (socket.SOCK_STREAM,)))
+        self.assertEqual(set(groups), {"rpc", "vpngate", "lcd"})
+        self.assertEqual(set(groups["rpc"]), rpc_hosts)
+        self.assertEqual(set(groups["vpngate"]), vpngate_hosts)
+        self.assertEqual(set(groups["lcd"]), lcd_hosts)
 
         drop = ["iptables", "-P", "OUTPUT", "DROP"]
         self.assertIn(drop, commands)
@@ -2020,16 +2244,80 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
             webui.VPNGATE_HOSTS[0],
             webui.SENTINEL_LCD_HOSTS[0],
         }
-        result, _dns_calls, commands, ip_by_host, _events = self.run_killswitch_with_fakes(fail_hosts=failed_hosts)
+        result, _dns_calls, commands, _ip_by_host, _events = self.run_killswitch_with_fakes(fail_hosts=failed_hosts)
 
         self.assertTrue(result["active"])
         rules = [command for command in commands if command[:3] == ["iptables", "-A", "OUTPUT"]]
         destination_rules = [command for command in rules if "-d" in command and "--dport" in command]
-        allowed_destinations = {ip_by_host[host] for host in ip_by_host if host not in failed_hosts}
-        self.assertTrue(all(command[command.index("-d") + 1] in allowed_destinations for command in destination_rules))
-        for host in failed_hosts:
-            self.assertNotIn(ip_by_host[host], {command[command.index("-d") + 1] for command in destination_rules})
+        self.assertEqual(destination_rules, [])
         self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
+
+    def test_resolver_exception_still_applies_drop_with_no_destination_rules(self):
+        marker = "synthetic-private-dns-error-detail"
+        output = io.StringIO()
+        errors = io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            result, _dns_calls, commands, _ip_by_host, _events = self.run_killswitch_with_fakes(
+                resolver_exception=RuntimeError(marker)
+            )
+
+        self.assertTrue(result["active"])
+        self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
+        destination_rules = [
+            command for command in commands
+            if command[:3] == ["iptables", "-A", "OUTPUT"]
+            and "-d" in command
+            and "--dport" in command
+        ]
+        self.assertEqual(destination_rules, [])
+        self.assertNotIn(marker, json.dumps(result))
+        self.assertNotIn(marker, output.getvalue())
+        self.assertNotIn(marker, errors.getvalue())
+
+    def test_malformed_resolver_result_discards_every_destination_class(self):
+        valid = {
+            "rpc": ["8.8.8.8"],
+            "vpngate": ["1.1.1.1"],
+            "lcd": ["9.9.9.9"],
+        }
+        invalid_addresses = (
+            ("rpc", "127.0.0.1"),
+            ("vpngate", "2001:4860:4860::8888"),
+            ("lcd", "not-an-ip"),
+        )
+        for group, invalid_address in invalid_addresses:
+            with self.subTest(group=group):
+                result_map = {name: list(addresses) for name, addresses in valid.items()}
+                result_map[group].append(invalid_address)
+                result, _dns_calls, commands, _ip_by_host, _events = self.run_killswitch_with_fakes(
+                    resolver_result=result_map
+                )
+
+                self.assertTrue(result["active"])
+                self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
+                destination_rules = [
+                    command for command in commands
+                    if command[:3] == ["iptables", "-A", "OUTPUT"]
+                    and "-d" in command
+                    and "--dport" in command
+                ]
+                self.assertEqual(destination_rules, [])
+
+        over_limit = {
+            "rpc": [f"8.8.{third}.{fourth}" for third in range(1, 3) for fourth in range(1, 66)],
+            "vpngate": ["1.1.1.1"],
+            "lcd": ["9.9.9.9"],
+        }
+        result, _dns_calls, commands, _ip_by_host, _events = self.run_killswitch_with_fakes(
+            resolver_result=over_limit
+        )
+        self.assertTrue(result["active"])
+        self.assertIn(["iptables", "-P", "OUTPUT", "DROP"], commands)
+        self.assertFalse(any(
+            command[:3] == ["iptables", "-A", "OUTPUT"]
+            and "-d" in command and "--dport" in command
+            for command in commands
+        ))
 
     def run_killswitch_with_iptables_failure(
         self,
@@ -2038,18 +2326,24 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         observed_active=True,
         status_query_ok=True,
     ):
+        hosts = tuple(dict.fromkeys((*webui.SENTINEL_RPC_HOSTS, *webui.VPNGATE_HOSTS, *webui.SENTINEL_LCD_HOSTS)))
         ip_by_host = {
-            host: f"192.0.2.{index}"
+            host: f"8.8.8.{index}"
             for index, host in enumerate(
-                (*webui.SENTINEL_RPC_HOSTS, *webui.VPNGATE_HOSTS, *webui.SENTINEL_LCD_HOSTS),
+                hosts,
                 start=1,
             )
         }
         events = []
 
-        def fake_getaddrinfo(host, port, family, *args):
-            events.append(("dns", host))
-            return [(family, args[0] if args else socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip_by_host[host], port))]
+        def fake_resolve_ipv4_host_groups(groups, port, **kwargs):
+            for hosts_for_group in groups.values():
+                for host in hosts_for_group:
+                    events.append(("dns", host))
+            return {
+                group: sorted({ip_by_host[host] for host in hosts_for_group})
+                for group, hosts_for_group in groups.items()
+            }
 
         def fake_run_cmd(args, timeout=15):
             command = list(args)
@@ -2063,7 +2357,7 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
                 return {"ok": True, "stdout": f"-P OUTPUT {policy}", "stderr": ""}
             return {"ok": True, "code": 0, "stdout": "", "stderr": ""}
 
-        with mock.patch.object(webui.socket, "getaddrinfo", side_effect=fake_getaddrinfo), \
+        with mock.patch.object(webui, "resolve_ipv4_host_groups", side_effect=fake_resolve_ipv4_host_groups), \
              mock.patch.object(webui, "run_cmd", side_effect=fake_run_cmd):
             result = webui.set_killswitch(True)
         return result, events, ip_by_host
@@ -2116,7 +2410,7 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
 
-    def run_shell_killswitch_with_iptables_failure(self, failure_stage):
+    def run_shell_killswitch_with_iptables_failure(self, failure_stage, *, dns_mode="success"):
         script_path = Path(__file__).resolve().parent.parent / "sentinel-entrypoint.sh"
         with tempfile.TemporaryDirectory(prefix="sentinel-killswitch-test-") as temporary_directory:
             root = Path(temporary_directory)
@@ -2131,7 +2425,14 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
             self.write_executable(
                 bin_dir / "python3",
                 "#!/bin/sh\n"
-                'if [ "$1" = "-c" ]; then printf "192.0.2.10\\n"; exit 0; fi\n'
+                'if [ "${1##*/}" = "dns_resolver.py" ]; then printf "dns\\n" >> "$EVENT_LOG"; '
+                'case "$DNS_MODE" in '
+                'nonzero) printf "rpc 8.8.8.10\\n"; printf "synthetic-private-dns-error\\n" >&2; exit 31 ;; '
+                'malformed) printf "rpc 8.8.8.10\\nunknown not-an-ip\\n"; exit 0 ;; '
+                'overflow) i=0; while [ "$i" -lt 129 ]; do printf "rpc 8.8.8.10\\n"; i=$((i + 1)); done; exit 0 ;; '
+                '*) printf "rpc 8.8.8.10\\nvpngate 8.8.8.10\\nlcd 8.8.8.10\\n"; exit 0 ;; '
+                'esac; fi\n'
+                'if [ "$1" = "-c" ]; then exit 0; fi\n'
                 'printf "webui\\n" >> "$EVENT_LOG"\n'
                 "exit 0\n",
             )
@@ -2150,6 +2451,7 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
                 "PATH": f"{bin_dir}{os.pathsep}{environment.get('PATH', '')}",
                 "EVENT_LOG": str(event_log),
                 "FAIL_STAGE": failure_stage,
+                "DNS_MODE": dns_mode,
                 "SENTINEL_HOME": str(home),
                 "KILLSWITCH_ENABLED": "true",
             })
@@ -2167,9 +2469,9 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
 
     def test_shell_entrypoint_aborts_on_policy_flush_and_allow_failures(self):
         for failure_stage, expected_prefix in (
-            ("policy", ["-P OUTPUT DROP"]),
-            ("flush", ["-P OUTPUT DROP", "-F OUTPUT"]),
-            ("allow", ["-P OUTPUT DROP", "-F OUTPUT", "-A OUTPUT -o lo -j ACCEPT"]),
+            ("policy", ["dns", "-P OUTPUT DROP"]),
+            ("flush", ["dns", "-P OUTPUT DROP", "-F OUTPUT"]),
+            ("allow", ["dns", "-P OUTPUT DROP", "-F OUTPUT", "-A OUTPUT -o lo -j ACCEPT"]),
         ):
             with self.subTest(failure_stage=failure_stage):
                 completed, events = self.run_shell_killswitch_with_iptables_failure(failure_stage)
@@ -2181,6 +2483,49 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
                     self.assertFalse(any(event.startswith(("-F ", "-A ")) for event in events))
                 elif failure_stage == "flush":
                     self.assertFalse(any(event.startswith("-A ") for event in events))
+
+    def test_shell_dns_failure_still_sets_drop_and_discards_partial_output(self):
+        completed, events = self.run_shell_killswitch_with_iptables_failure(
+            "none", dns_mode="nonzero"
+        )
+
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(events[0], "dns")
+        self.assertEqual(events[1], "-P OUTPUT DROP")
+        self.assertIn("-F OUTPUT", events)
+        self.assertIn("-A OUTPUT -o lo -j ACCEPT", events)
+        self.assertTrue(any(event == "webui" for event in events))
+        self.assertFalse(any("--dport" in event and "-d " in event for event in events))
+        self.assertFalse(any(event == "-P OUTPUT ACCEPT" for event in events))
+        self.assertNotIn("synthetic-private-dns-error", completed.stdout)
+        self.assertNotIn("synthetic-private-dns-error", completed.stderr)
+        self.assertNotIn("8.8.8.10", completed.stdout)
+        self.assertNotIn("8.8.8.10", completed.stderr)
+
+    def test_shell_dns_nonzero_and_malformed_outputs_fail_closed_before_startup(self):
+        for dns_mode in ("nonzero", "malformed", "overflow"):
+            with self.subTest(dns_mode=dns_mode):
+                completed, events = self.run_shell_killswitch_with_iptables_failure(
+                    "allow", dns_mode=dns_mode
+                )
+
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertEqual(
+                    events,
+                    [
+                        "dns",
+                        "-P OUTPUT DROP",
+                        "-F OUTPUT",
+                        "-A OUTPUT -o lo -j ACCEPT",
+                    ],
+                )
+                self.assertNotIn("webui", events)
+                self.assertFalse(any("--dport" in event and "-d " in event for event in events))
+                self.assertNotIn("-P OUTPUT ACCEPT", events)
+                self.assertNotIn("synthetic-private-dns-error", completed.stdout)
+                self.assertNotIn("synthetic-private-dns-error", completed.stderr)
+                self.assertNotIn("8.8.8.10", completed.stdout)
+                self.assertNotIn("8.8.8.10", completed.stderr)
 
     @staticmethod
     def shell_host_lists(source):
@@ -2204,19 +2549,13 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
 
         drop_index = source.index("iptables_checked -P OUTPUT DROP")
         before_drop = source[:drop_index]
-        self.assertIn("resolve_ipv4_hosts()", before_drop)
-        for variable, hosts_variable in (
-            ("RPC_IPS", "SENTINEL_RPC_HOSTS"),
-            ("VPNGATE_IPS", "VPNGATE_HOSTS"),
-            ("LCD_IPS", "SENTINEL_LCD_HOSTS"),
-        ):
-            assignment = f'{variable}="$(resolve_ipv4_hosts "${{{hosts_variable}}}")"'
-            self.assertIn(assignment, before_drop)
-
-        resolver = before_drop[before_drop.index("resolve_ipv4_hosts()") :]
-        self.assertIn("socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)", resolver)
-        self.assertIn("socket.AF_INET", resolver)
-        self.assertIn("socket.SOCK_STREAM", resolver)
+        self.assertIn("/opt/sentinel-webui/dns_resolver.py --resolve 443 128", before_drop)
+        self.assertEqual(before_drop.count("dns_resolver.py --resolve"), 1)
+        self.assertIn('RPC_IPS=""', before_drop)
+        self.assertIn('VPNGATE_IPS=""', before_drop)
+        self.assertIn('LCD_IPS=""', before_drop)
+        self.assertNotIn("resolve_ipv4_hosts()", source)
+        self.assertNotIn("socket.getaddrinfo", source)
 
     def test_entrypoint_rules_scope_rpc_ports_and_https_to_their_host_classes(self):
         script_path = Path(__file__).resolve().parent.parent / "sentinel-entrypoint.sh"
