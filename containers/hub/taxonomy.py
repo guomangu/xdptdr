@@ -123,6 +123,51 @@ def postal_to_department(cp):
     return DEPARTMENTS.get(prefix, "")
 
 
+def _candidate_name_match(result, core_tokens):
+    """Match des tokens entiers dans le texte visible et les segments du chemin URL."""
+    text_surfaces = []
+    path_surfaces = []
+    for field in (result.get("title", ""), result.get("content", "")):
+        clean = EMAIL_RE.sub(" ", str(field or ""))
+        tokens = [token for token in re.split(r"[^a-z0-9]+", normalize_text(clean)) if token]
+        if tokens:
+            text_surfaces.append(tokens)
+
+    raw_url = EMAIL_RE.sub(" ", str(result.get("url") or ""))
+    try:
+        path = urllib.parse.unquote(urllib.parse.urlsplit(raw_url).path)
+    except ValueError:
+        path = ""
+    for segment in path.split("/"):
+        clean_segment = EMAIL_RE.sub(" ", segment)
+        tokens = [token for token in re.split(r"[^a-z0-9]+", normalize_text(clean_segment)) if token]
+        if tokens:
+            path_surfaces.append(tokens)
+
+    surfaces = text_surfaces + path_surfaces
+    present = [token for token in core_tokens if any(token in surface for surface in surfaces)]
+    ordered_phrases = [core_tokens, list(reversed(core_tokens))]
+
+    def contains_sequence(surface, phrase):
+        width = len(phrase)
+        return width > 0 and any(surface[index:index + width] == phrase for index in range(len(surface) - width + 1))
+
+    phrase_hit = any(contains_sequence(surface, phrase) for surface in surfaces for phrase in ordered_phrases)
+    compact_phrases = {
+        "".join(phrase)
+        for phrase in ordered_phrases
+        if phrase
+    }
+    # Les slugs parfois collent les deux mots (`asterexample`). Ne considérer
+    # ces formes que comme un token de chemin complet, jamais une sous-chaîne.
+    phrase_hit = phrase_hit or any(
+        token in compact_phrases
+        for surface in path_surfaces
+        for token in surface
+    )
+    return present, phrase_hit
+
+
 def filter_name_collisions(results, target_spec, keep_ambiguous=False):
     """
     Anti-faux-positifs nominatifs : pour une cible personne à noyau multi-mots (ex. « anguenot guillaume »),
@@ -142,10 +187,8 @@ def filter_name_collisions(results, target_spec, keep_ambiguous=False):
         kept = []
         for result in results or []:
             candidate = dict(result)
-            blob = f"{result.get('title', '')} {result.get('content', '')} {result.get('url', '')} {result.get('value', '')}"
-            blob = EMAIL_RE.sub(" ", blob)
-            compact = re.sub(r"[^a-z0-9]", "", normalize_text(blob))
-            if core_tokens and core_tokens[0] in compact:
+            present, _ = _candidate_name_match(result, core_tokens)
+            if core_tokens and present:
                 candidate["identity_match"] = "ambiguous"
                 candidate["identity_match_reason"] = "single_name_token_visible"
             else:
@@ -160,6 +203,24 @@ def filter_name_collisions(results, target_spec, keep_ambiguous=False):
     kept = []
     dropped = 0
     for r in results or []:
+        if keep_ambiguous:
+            present, phrase_hit = _candidate_name_match(r, core_tokens)
+            if not phrase_hit and present:
+                candidate = dict(r)
+                candidate["identity_match"] = "ambiguous"
+                candidate["identity_match_reason"] = "full_name_not_visible"
+                kept.append(candidate)
+                continue
+            candidate = dict(r)
+            if phrase_hit:
+                candidate["identity_match"] = "name_match"
+                candidate["identity_match_reason"] = "full_name_visible"
+            else:
+                candidate["identity_match"] = "unanchored"
+                candidate["identity_match_reason"] = "no_name_token_visible"
+            kept.append(candidate)
+            continue
+
         blob = f"{r.get('title', '')} {r.get('content', '')} {r.get('url', '')} {r.get('value', '')}"
         # Une adresse peut porter un nom dans son local-part sans prouver que
         # la page concerne cette personne (ex. aster.example@domaine).
@@ -178,15 +239,7 @@ def filter_name_collisions(results, target_spec, keep_ambiguous=False):
             else:
                 dropped += 1
             continue
-        candidate = dict(r) if keep_ambiguous else r
-        if keep_ambiguous:
-            if phrase_hit:
-                candidate["identity_match"] = "name_match"
-                candidate["identity_match_reason"] = "full_name_visible"
-            else:
-                candidate["identity_match"] = "unanchored"
-                candidate["identity_match_reason"] = "no_name_token_visible"
-        kept.append(candidate)
+        kept.append(r)
     return kept, dropped
 
 
