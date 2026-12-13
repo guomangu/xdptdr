@@ -104,6 +104,17 @@ def price(value, denom="udvpn"):
     return {"base_value": str(value), "denom": denom, "quote_value": str(value)}
 
 
+def gateway_error_envelope():
+    return {
+        "cloudflare_error": True,
+        "error_code": 524,
+        "error_category": "origin",
+        "error_name": "synthetic origin timeout",
+        "ray_id": "synthetic-gateway-ray-id",
+        "retryable": True,
+    }
+
+
 class SentinelNodePricingTests(unittest.TestCase):
     def setUp(self):
         self.fake_opener = FakeOpener()
@@ -333,6 +344,121 @@ class SentinelNodePricingTests(unittest.TestCase):
         _, second_query = self.assert_bounded_request(calls[1])
         self.assertEqual(second_query.get("pagination.key"), [cursor])
         self.assertNotIn("pagination.offset", second_query)
+
+    def test_expected_nodes_and_pagination_schema_succeeds(self):
+        calls = self.use_responses({
+            "nodes": [node("direct-rest-node.synthetic.invalid", [price("0")], [price("0")])],
+            "pagination": {"next_key": "", "total": "1"},
+        })
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "free_found")
+        self.assertEqual(result["verified_free_node_count"], 1)
+        self.assertIn("direct-rest-node.synthetic.invalid", result["output"])
+        self.assertEqual(len(calls), 1)
+
+    def test_known_gateway_json_envelope_maps_to_redacted_upstream_error(self):
+        raw_body = "synthetic gateway raw response body"
+        private_values = (
+            "synthetic-gateway-ray-id",
+            "synthetic origin timeout",
+            "origin-private.synthetic.invalid",
+            "synthetic-gateway-cursor",
+            raw_body,
+            "524",
+        )
+        payloads = [gateway_error_envelope()]
+        payloads[0].update({
+            "origin": "origin-private.synthetic.invalid",
+            "next_cursor": "synthetic-gateway-cursor",
+            "debug": raw_body,
+        })
+        payloads.extend(
+            {"error": f"synthetic arbitrary provider error {index}"}
+            for index in range(len(DOCUMENTED_LCD_HOSTS) - 1)
+        )
+        calls = self.use_responses(*(FakeResponse(payload) for payload in payloads))
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assert_page_error(
+            result,
+            error_kind="upstream_error",
+            sensitive_values=private_values,
+        )
+        self.assertEqual(len(calls), len(DOCUMENTED_LCD_HOSTS))
+
+    def test_generic_error_or_error_code_alone_remains_schema_invalid(self):
+        private_values = (
+            "synthetic arbitrary error marker",
+            "synthetic error-code-only marker",
+            "synthetic-private-address.invalid",
+            "synthetic-private-cursor",
+        )
+        payload_cases = (
+            {"error": private_values[0], "address": private_values[2], "next_cursor": private_values[3]},
+            {"error_code": 524, "debug": private_values[1], "address": private_values[2]},
+            {
+                "cloudflare_error": 1,
+                "error_code": 524,
+                "error_category": "origin",
+                "error_name": "synthetic malformed marker",
+            },
+            {
+                "cloudflare_error": True,
+                "error_code": "524\nsynthetic-control",
+                "error_category": "origin",
+                "error_name": "synthetic malformed marker",
+            },
+            {
+                "cloudflare_error": True,
+                "error_code": 524,
+                "error_category": "origin",
+                "ray_id": "synthetic-control\nray",
+            },
+        )
+        for payload in payload_cases:
+            with self.subTest(payload_keys=tuple(sorted(payload))):
+                self.fake_opener.calls.clear()
+                responses = [FakeResponse(payload)]
+                responses.extend(
+                    self.http_error(403, "synthetic provider unavailable")
+                    for _ in range(len(DOCUMENTED_LCD_HOSTS) - 1)
+                )
+                calls = self.use_responses(*responses)
+
+                result = webui.query_nodes(free_only=True)
+
+                self.assert_page_error(
+                    result,
+                    error_kind="schema_invalid",
+                    sensitive_values=private_values + ("synthetic provider unavailable",),
+                )
+                self.assertEqual(len(calls), len(DOCUMENTED_LCD_HOSTS))
+
+    def test_valid_provider_response_after_gateway_envelope_returns_success(self):
+        raw_body = "synthetic gateway raw response body"
+        envelope = gateway_error_envelope()
+        envelope["debug"] = raw_body
+        calls = self.use_responses(
+            FakeResponse(envelope),
+            self.page([node("valid-fallback.synthetic.invalid", [price("0")], [price("0")])]),
+        )
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["status"], "free_found")
+        self.assertIn("valid-fallback.synthetic.invalid", result["output"])
+        self.assertNotIn("synthetic-gateway-ray-id", result["output"])
+        self.assertNotIn("synthetic origin timeout", result["output"])
+        self.assertNotIn(raw_body, result["output"])
+        self.assertEqual(
+            [self.request_info(call)[0].hostname for call in calls],
+            list(DOCUMENTED_LCD_HOSTS[:2]),
+        )
 
     def test_uses_offset_when_next_key_is_absent(self):
         paid = [node(f"paid-{i:02d}.synthetic.invalid", [price("1")], []) for i in range(10)]
@@ -718,6 +844,25 @@ class SentinelNodePricingTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual([self.request_info(call)[0].hostname for call in calls], list(DOCUMENTED_LCD_HOSTS[:2]))
         self.assertNotIn("synthetic-secret-marker", result["output"])
+
+    def test_http_403_is_classified_as_redacted_command_failure(self):
+        marker = "synthetic 403 private response body"
+        calls = self.use_responses(*(
+            self.http_error(403, marker) for _ in DOCUMENTED_LCD_HOSTS
+        ))
+
+        result = webui.query_nodes(free_only=True)
+
+        self.assert_page_error(
+            result,
+            error_kind="command_failed",
+            sensitive_values=(marker,),
+        )
+        self.assertEqual(len(calls), len(DOCUMENTED_LCD_HOSTS))
+        self.assertEqual(
+            [self.request_info(call)[0].hostname for call in calls],
+            list(DOCUMENTED_LCD_HOSTS),
+        )
 
     def test_invalid_schema_fails_over_without_echoing_bad_payload(self):
         calls = self.use_responses(
