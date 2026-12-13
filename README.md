@@ -1,6 +1,6 @@
-# Stack OSINT Isolée & Portable : Hub Central (8090) + Auto-VPN/Sentinel + SpiderFoot + SearXNG + ArchiveBox + 4 Micro-Services (dont Tor-over-VPN) + Portainer
+# Stack OSINT locale : Hub central, Sentinel dVPN et services d’analyse
 
-Ce dossier contient **l'intégralité de la plateforme OSINT V2** (**10 conteneurs** en symbiose : 6 services cœur + 4 micro-services légers `socmint-worker`, `headless-renderer`, `doc-forensics`, `osint-tor`, connecteurs Deep Web sans clé API, moteur Chrono-OSINT, coffre SQLite FTS5 + Graphe relationnel, archives scellées HMAC-SHA256 et passerelle MCP 7 outils). Il est **exportable et importable à la volée** par simple copier-coller sur n'importe quelle machine Linux.
+`compose.yml` déclare **12 services** : le profil `light` en démarre 9, et le profil `full` ajoute SpiderFoot, ArchiveBox et Portainer. Neuf images sont construites depuis les Containerfiles du projet; SearXNG, ArchiveBox et Portainer utilisent des images amont. Le Hub fournit l’interface et l’API, le coffre SQLite FTS5, les connecteurs d’analyse, les archives scellées HMAC-SHA256 et une passerelle MCP.
 
 ---
 
@@ -10,29 +10,30 @@ La stack fonctionne **sans aucune clé API** : les collecteurs publics sans auth
 
 - **Profil `light` (par défaut)** : cœur ultra-léger — `sentinel-dvpn`, `osint-hub`, `searxng`, `darkweb` (8094 interne), `socmint-worker` (8091), `headless-renderer` (8092), `doc-forensics` (8093), `osint-tor` (9050 SOCKS5 + 9051 ControlPort), `netrecon` (8095 interne). **Aucun port interne n'est publié sur l'hôte.**
 - **Profil `full`** : `./osint-stack.sh up full` (ou `STACK_PROFILE=full`) ajoute les services lourds SpiderFoot (5001), ArchiveBox (8000) et Portainer (9000).
-- **Rotation Tor NEWNYM** : `containers/hub/tor_control.py` pilote le ControlPort 9051 (`AUTHENTICATE ""` + `SIGNAL NEWNYM`, cooldown 10 s) et déclenche automatiquement une rotation sur HTTP 403/429, avec backoff exponentiel `min(30, 2^n + jitter)` et cache SQLite WAL `hub-data/keyless_cache.db` (TTL par source : 3600 s InternetDB, 86400 s crt.sh, 1800 s Dark Web…).
+- **Cache réseau keyless** : `hub-data/keyless_cache.db` conserve les réponses JSON avec un TTL par source et une attribution par dossier. La requête normalisée n’est pas stockée comme clé : son identifiant est un HMAC calculé avec la clé locale. Le payload de réponse reste en clair dans SQLite, protégé par les permissions POSIX `0600` du fichier et de ses sidecars (`-wal`/`-shm`) ainsi que `0700` du dossier parent. Il n’y a pas de chiffrement au repos; la purge/expiration et la suppression du fichier ne garantissent pas l’effacement physique des blocs du support.
+- **Rotation Tor NEWNYM** : `containers/hub/tor_control.py` pilote le ControlPort 9051 (`AUTHENTICATE ""` + `SIGNAL NEWNYM`, cooldown 10 s) et déclenche automatiquement une rotation sur HTTP 403/429, avec backoff exponentiel `min(30, 2^n + jitter)`.
 - **Snapshots forensiques SingleFile** : `POST /api/archive/snapshot` capture une page en **HTML autonome compressé (gzip) + SHA-256** dans `hub-data/snapshots/`, analysée par `doc-forensics` et scellée **HMAC-SHA256** dans le Coffre.
 - **Connecteurs auto-découverts** : `containers/hub/connectors/` (registre `registry.py`, bonus de priorité aux connecteurs zero-key), contrat JSON unifié `ConnectorResult` ingéré nativement par le Coffre et le bus SSE.
 
 ## Plan de contrôle total pour agent IA autonome (REST + SSE + MCP)
 
-Le Hub est intégralement pilotable par un agent IA via une couche de services unifiée (`containers/hub/control_service.py`) exposée en trois façades synchronisées :
+Le Hub est pilotable par un agent IA via une couche de services unifiée (`containers/hub/control_service.py`), exposée en REST, SSE et MCP avec des contrôles d’accès adaptés à chaque interface :
 
-- **REST** : `/api/v1/control/*` (création/activation/export de dossiers, catalogue des connecteurs, jobs asynchrones suivis en SSE, état du coffre consommable par un LLM, ajout de preuves attribuées `ai_agent`, pivots, corrélation, pilotage UI `ui/command`, santé des 9 conteneurs, rotation Tor) — protégé par scopes (`X-Agent-Token` : `read_only` / `analyst` / `ui_pilot` / `admin_opsec`) et audité dans `hub-data/agent_audit.jsonl` ; les suppressions et la bascule `clearnet` exigent `human_confirmed=true` (sinon `pending_approval` notifié dans l'UI).
+- **REST de contrôle** : `/api/v1/control/*` (dossiers, connecteurs, jobs suivis en SSE, coffre, pivots, corrélation, pilotage UI et état système) exige un token provisionné dans `X-Agent-Token` et le scope requis (`read_only`, `analyst`, `ui_pilot` ou `admin_opsec`). Les appels sont audités dans `hub-data/agent_audit.jsonl`; une suppression requiert aussi `human_confirmed=true`.
 - **SSE** : événements `control.ui.*` (`11-events-init.js`) pilotent l'interface en direct (navigation, focus nœud, bannière, insight IA) avec acquittement `control.state.sync` ; `connector.*` et `job.*` suivent les collectes.
-- **MCP** : `/api/mcp` expose désormais **17 outils** (9 historiques + `list_connectors`, `run_investigation_job`, `pivot_on_entity`, `add_vault_evidence`, `control_ui_view`, `highlight_graph_node`, `rotate_tor_circuit`, `seal_and_export_dossier`) et **4 resources** `xdptdr://ui/state`, `xdptdr://investigations/active`, `xdptdr://vault/active/graph`, `xdptdr://system/health`.
+- **MCP** : `/api/mcp` expose 17 outils et 4 resources (`xdptdr://ui/state`, `xdptdr://investigations/active`, `xdptdr://vault/active/graph`, `xdptdr://system/health`). La découverte (`initialize`, `tools/list`, `resources/list`) exige une requête locale same-origin avec `Origin` ou `Referer`; `tools/call` et `resources/read` exigent toujours un `X-Agent-Token` et le scope du rôle. Les appels machines sans provenance doivent également fournir le token.
 
 ### Accès API et suppression des dossiers
 
-L’interface utilise les routes historiques depuis une origine locale. Les appels JSON sans `Origin`/`Referer` same-origin sont refusés; les clients machine doivent utiliser `/api/v1/control/*` avec un token provisionné et le scope requis. Le premier token se crée hors bande dans le conteneur Hub, puis s’affiche une seule fois :
+Les routes historiques utilisées par l’interface et la découverte MCP exigent un `Host` correspondant à une origine locale autorisée et un `Origin` ou `Referer` same-origin. Les appels MCP exécutant une action ou lisant une resource, ainsi que les clients machines sans ces en-têtes, exigent `X-Agent-Token`; aucun accès anonyme n’est prévu pour ces opérations. Les scopes sont `read_only` pour les lectures, `analyst` pour les dossiers/jobs/pivots, `ui_pilot` pour les commandes d’interface et `admin_opsec` pour les actions OPSEC et la rotation VPN/Tor. MCP les applique par outil; la gestion des tokens demande `admin_opsec`. Le premier token se crée hors bande dans le conteneur Hub, puis s’affiche une seule fois :
 
 ```bash
 podman exec -it osint-hub python3 /opt/osint-hub/apikeys.py issue-token --name local-operator --scopes admin_opsec
 ```
 
-Les origines d’interface supplémentaires doivent être déclarées dans `HUB_ALLOWED_ORIGINS` sous forme de liste séparée par des virgules. Les mutations historiques exigent `Content-Type: application/json` et un corps limité à 2 Mio. Le script crée le secret SearXNG dans le fichier ignoré `.secrets/searxng.env`; Compose l’injecte comme variable obligatoire `SEARXNG_SECRET`. Les requêtes vers des URL externes sont limitées à HTTP(S) et refusent les destinations IP locales ou privées; le rendu Chromium applique aussi ce filtrage aux sous-ressources.
+Le token d’agent est affiché une seule fois à sa création; le Hub n’en conserve que le hash SHA-256. Les origines d’interface supplémentaires doivent être déclarées dans `HUB_ALLOWED_ORIGINS` sous forme de liste séparée par des virgules. Les mutations historiques exigent `Content-Type: application/json` et un corps limité à 2 Mio. `osint-stack.sh` génère un secret local dans `.secrets/searxng.env` (répertoire `0700`, fichier `0600`); Compose l’injecte comme variable obligatoire `SEARXNG_SECRET`. Ne commitez pas ce fichier et conservez-le lors d’un transfert sécurisé. Les requêtes sortantes du Hub, de Renderer et de Forensics n’acceptent que HTTP(S) et refusent les destinations privées; Chromium applique la politique aux navigations et sous-ressources.
 
-La suppression d’un dossier exige `human_confirmed: true` et purge ses données locales avant de retirer son entrée. Les archives envoyées au service ArchiveBox partagé ne sont pas supprimées à distance, car leur attribution et leur compteur de références ne sont pas vérifiables; aucune suppression par URL partagée n’est tentée. Dans ce cas la réponse reste `ok: true`, mais contient `complete: false`, `partial: true`, `retained_external_archives` et un avertissement.
+La suppression d’un dossier exige `human_confirmed: true`. Les fichiers et données possédés localement sont purgés; une archive du service ArchiveBox partagé est conservée lorsque son attribution ou son compteur de références ne peuvent pas être vérifiés. La réponse l’indique avec `complete: false`, `partial: true`, `retained_external_archives` et un avertissement. Le succès local ne signifie donc pas que l’archive distante a été effacée.
 
 Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree_engine.py` restent des façades de ré-exportation ; la logique est éclatée dans `routes/`, `vault_entities.py` / `vault_timeline.py` / `vault_graph.py`, `tree_scoring.py` / `tree_builder.py` et `data/taxonomy_rules.json`. Pivots récursifs bornés par entropie (`pivot_engine.py`, τ_H=0.65, profondeur/budget/single-flight), preuve forensique scellée en chaîne de garde (`evidence_sealer.py`, `custody_chain.jsonl`), routeur OPSEC centralisé (`opsec_router.py`, fail-closed `.onion`, auto-NEWNYM sur 403/429) et 5 adaptateurs `BaseConnector` pour les micro-services workers.
 
@@ -52,7 +53,7 @@ Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree
 - **Refus persistés** : termes/domaines refusés (`rejected_items`) réappliqués à chaque relance (insert direct en `rejected`) ; la synchro auto de l'UI ne réintègre jamais un refus sans clic explicite.
 - **Pause / reprise / arrêt** de l'Auto-Pivot (`/api/investigate/autopivot/pause|resume|stop`, boutons ⏸️/▶️/⏹️) ; le bouton d'arrêt affiche désormais « ⏹️ Aucune recherche active » quand rien ne tourne.
 - **Dossier à la volée** : bouton **💾 Dossier** → `POST /api/investigations/save-now` (sauvegarde reprenable à tout moment).
-- **Pastille « Stack x/N » profil-aware** : `STACK_PROFILE` exposé par `/api/health` ; en profil `light`, SpiderFoot/ArchiveBox arrêtés ne comptent plus comme une erreur (`Stack 1/1 (light)`).
+- **Pastille « Stack x/N » profil-aware** : `STACK_PROFILE` exposé par `/api/health` ; en profil `light`, les services du profil `full` arrêtés ne sont pas comptés comme des erreurs attendues.
 
 ## Démarrage rapide (1 seule commande)
 
@@ -60,9 +61,11 @@ Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree
 ./osint-stack.sh
 ```
 
-Ce script unique installe les dépendances système (`podman`, `podman-compose`, `curl`), active `podman.socket`, détecte votre UID/SELinux, charge ou construit les 9 conteneurs et démarre toute la stack — avec **connexion automatique au tunnel VPN gratuit le plus performant (7 essais en cascade)** dès le démarrage.
+Le script installe les dépendances système manquantes (`podman`, un fournisseur Compose compatible et `curl`), prépare le runtime local, puis charge ou construit les 9 services du profil `light`. Sentinel tente de démarrer le tunnel dVPN; la disponibilité d’un fournisseur VPN dépend du réseau et des nœuds disponibles.
 
-> **Mise à jour après un `git pull`** : relancez simplement `./osint-stack.sh`. Les images locales dont les sources sont plus récentes que l'image sont **reconstruites automatiquement**, les conteneurs concernés **recréés sur la nouvelle image**, et le front-end modulaire (`containers/hub/index.html` + `containers/hub/static/`, orienté composants ≤ 500 lignes/fichier) est **monté en lecture seule** dans le conteneur hub — `app.py` relit `/` et `/static/*` à la volée (`Cache-Control: no-store`), donc l'UI affichée est toujours la dernière version du dépôt.
+Pour lancer les 12 services, utilisez `./osint-stack.sh up full`. `./osint-stack.sh update` vérifie les sources locales, provisionne les images requises et recrée les services concernés. Ces commandes sont des opérations de déploiement : elles peuvent télécharger des images et démarrer les services.
+
+> **Mise à jour après un `git pull`** : relancez `./osint-stack.sh`. Le script compare l’empreinte SHA-256 du contexte (chemins, types, contenus et modes) avec le label de l’image locale; une empreinte différente déclenche sa reconstruction et le renouvellement du conteneur concerné. Les assets du front (`containers/hub/index.html` et `static/`) sont aussi montés en lecture seule et servis à la demande. Les images amont restent référencées par tags Compose, dont `latest` pour SearXNG, ArchiveBox et Portainer; aucun digest ne garantit que ces téléchargements futurs contiendront les mêmes octets.
 
 ---
 
@@ -81,18 +84,19 @@ Ce script unique installe les dépendances système (`podman`, `podman-compose`,
 | **🕸️ darkweb-worker** | `127.0.0.1:8094` *(interne)* | Moteurs `.onion` 100 % sans clé (Ahmia/Torch/Haystak/Tor66 via Tor) + mini-crawler v3 — piloté par le Hub (`128m` RAM) |
 | **🌐 netrecon-worker** | `127.0.0.1:8095` *(interne)* | `subfinder` + `httpx` (binaires Go statiques, sources passives keyless) — piloté par le Hub (`96m` RAM) |
 | **🧅 osint-tor** | `127.0.0.1:9050` *(interne)* | Démon Tor SOCKS5h confiné `Tor-over-VPN` pour recherche & archivage `.onion` v3 (`96m` RAM, read-only) |
-| **🐳 Portainer CE** | `http://127.0.0.1:9000` | Administration visuelle des 10 conteneurs, logs et ressources |
+| **🐳 Portainer CE** | `http://127.0.0.1:9000` | Administration visuelle des conteneurs (profil `full`) |
 
 ---
 
 ## Exporter / Importer par copier-coller
 
 Toutes les données persistantes vivent dans ce dossier :
-- `hub-data/` : coffre SQLite FTS5 + Graphe (`osint_vault.db`), clé HMAC (`vault_secret.key`), clés API (`api_keys.json`), dossiers (`investigations.json`) et pages archivées hors-ligne (`archives/<cible>/` avec `.html`, `.txt`, `.png`).
+- `hub-data/` : coffre SQLite FTS5 + Graphe (`osint_vault.db`), cache réseau keyless (`keyless_cache.db`), clé HMAC (`vault_secret.key`), clés API (`api_keys.json`), dossiers (`investigations.json`) et pages archivées hors-ligne (`archives/<cible>/` avec `.html`, `.txt`, `.png`). Le cache est scoped par dossier et purgé à sa suppression; ses réponses ne sont pas chiffrées au repos.
 - `archivebox-data/` : base et snapshots ArchiveBox.
 - `sentinel-data/` : configuration et clés locales Sentinel dVPN.
 - `spiderfoot-data/` : base SQLite (`spiderfoot.db`), logs et cache SpiderFoot.
-- `searxng-data/` : configuration `settings.yml` (JSON activé); `.secrets/searxng.env` contient le secret local généré pour SearXNG.
+- `searxng-data/` : configuration `settings.yml` (format JSON activé).
+- `.secrets/searxng.env` : secret local requis par Compose, généré par `osint-stack.sh`, non suivi par Git.
 - `portainer-data/` : configuration Portainer CE.
 
 ```bash
@@ -100,7 +104,9 @@ Toutes les données persistantes vivent dans ce dossier :
 ./osint-stack.sh stop
 # -> Copiez-collez le dossier, puis lancez ./osint-stack.sh
 
-# Mode 100 % hors-ligne (inclut les 9 images conteneurs dans ./images/)
+# Export hors-ligne : exporter les images présentes localement dans ./images/.
+# Pour disposer des 12 images, provisionnez d’abord le profil full.
+./osint-stack.sh up full
 ./osint-stack.sh export-images
 ./osint-stack.sh stop
 # -> Copiez-collez le dossier, puis lancez ./osint-stack.sh
@@ -114,3 +120,15 @@ Retrouvez la documentation détaillée dans [`docs/`](docs/README.md) :
 - [`docs/01_SOMMAIRE_FICHIERS_ET_DOSSIERS.md`](docs/01_SOMMAIRE_FICHIERS_ET_DOSSIERS.md) : inventaire exhaustif de tous les fichiers, dossiers, ports et volumes.
 - [`docs/02_GUIDE_FORMATION_HUMAINS.md`](docs/02_GUIDE_FORMATION_HUMAINS.md) : guide pédagogique complet (méthodologie OSINT, classement auto, archives hors-ligne, OpSec, dépannage).
 - [`docs/03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md`](docs/03_CONTEXTE_POUR_IA_DEVELOPPEMENT.md) : spécification technique, invariants, contrats d'API et guide d'extension pour les IA de développement.
+- [`docs/04_MOTEUR_TAXONOMIE_ARBRE_ET_SCORING.md`](docs/04_MOTEUR_TAXONOMIE_ARBRE_ET_SCORING.md) : taxonomie, scoring et construction des arbres.
+- [`docs/05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md`](docs/05_INFRASTRUCTURE_SECURITE_MICROSERVICES_ET_INTEGRITE.md) : déploiement Podman, contrôles d’accès et intégrité des archives.
+
+## Tests et commandes de contrôle
+
+La commande reproductible de CI est :
+
+```bash
+python3 tests/run_ci.py
+```
+
+Elle exécute une allowlist de tests synthétiques avec résolution et connexions réseau limitées au loopback, et les bases SQLite limitées à un répertoire temporaire. Le test Chromium optionnel utilise un conteneur `--network=none`. Le runner ne requiert pas de dépendance Python externe. En local, Node.js peut être absent (le smoke test JavaScript est alors ignoré) et Podman reste optionnel (le smoke test conteneurisé est ignoré). La CI installe Node.js **22.24.0** et exécute les contrôles JavaScript; le test Chromium est exécuté si Podman est disponible. La découverte globale `python3 -m unittest discover` n’est pas le parcours CI : certains tests historiques restent hors allowlist jusqu’à revue de leurs fixtures.

@@ -6,11 +6,9 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 
 ## 1. Architecture système & topologie réseau
 
-- **10 conteneurs** orchestrés par `compose.yml` et `osint-stack.sh` :
-  - **Passerelle réseau unique** : `sentinel-dvpn` (`:3845`) porte `/dev/net/tun`, le Kill Switch `iptables` et publie sur `127.0.0.1` les ports opérateur (`8090`, `3845`, `5001`, `8080`, `8000`).
-  - **8 conteneurs en `network_mode: "service:sentinel-dvpn"`** : `spiderfoot-osint` (`:5001`), `searxng-osint` (`:8080`), `archivebox-osint` (`:8000`), `osint-hub` (`:8090`, `128m`), `osint-socmint` (`:8091`, `192m`), `osint-renderer` (`:8092`, `384m`), `osint-forensics` (`:8093`, `128m`), `osint-tor` (`:9050` SOCKS5h interne, `96m`, `read_only: true`).
-  - **LOT 1–8** : `osint-tor` expose aussi le **ControlPort `:9051`** (NEWNYM) ; deux nouveaux micro-services internes `osint-darkweb` (`:8094`, `128m`, zéro clé API) et `osint-netrecon` (`:8095`, `96m`, subfinder+httpx) ; `spiderfoot`/`archivebox`/`portainer` passent sous le **profil Compose `full`** (cœur `light` par défaut, `STACK_PROFILE=full` ou `./osint-stack.sh up full`).
-  - **1 conteneur d'administration isolé (bridge local)** : `osint-portainer` (`127.0.0.1:9000`).
+- **12 services** déclarés par `compose.yml` : le profil `light` en démarre 9 (`sentinel-dvpn`, `osint-hub`, SearXNG, SOCMINT, Renderer, Forensics, Tor, Darkweb et NetRecon). Le profil `full` ajoute SpiderFoot, ArchiveBox et Portainer.
+  - Dix services partagent le namespace réseau de `sentinel-dvpn`; Portainer utilise son propre réseau et son port opérateur est lié à `127.0.0.1:9000`.
+  - Neuf images sont construites depuis les Containerfiles du projet; SearXNG, ArchiveBox et Portainer utilisent trois images amont. Les ports opérateur publiés sont liés à `127.0.0.1`.
 - **Communication inter-services** :
   - Tous les services partageant `service:sentinel-dvpn` se parlent en **loopback `127.0.0.1:<port>`**.
   - Les variables `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `ALL_PROXY`, `all_proxy` sont vidées dans `compose.yml` et contournées côté Python via `urllib.request.build_opener(urllib.request.ProxyHandler({}))`.
@@ -42,7 +40,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
    - `HubHandler.do_GET/do_POST` délèguent à `http_router.handle_get_safe/handle_post_safe` : **toute exception de route renvoie un JSON 500 `{"ok": false, "error": ...}`** — jamais de connexion coupée sans réponse (sinon l'UI perdrait la recherche en cours). Les verrous (`_INVESTIGATE_LOCK`) sont toujours relâchés par les routes qui les prennent.
    - `perform_investigation` isole **chaque étape** (SearXNG, SpiderFoot, stockage, archives, forensics, webcheck, enrichissements, reclassification, arbre, auto-pivot) : une panne d'une étape n'abandonne plus la recherche — la réponse reste `ok: true` avec un champ `errors: [...]` et les résultats partiels sont stockés. Le **dossier est persisté immédiatement** à la création de l'`inv_id` (`_upsert_investigation`, jamais de doublon), donc une recherche interrompue se reprend sans perte via le mode incrémental (`inv_id` + `append_tokens`).
    - **Refus persistés à la relance** : `vault.store_findings` marque `triage_state/triage_status = 'rejected'` à l'insertion de tout item correspondant à un terme ou domaine de `rejected_items` (`is_rejected_value` sur url + valeur + titre) ; côté UI, `fluxAddToken(..., explicit=false)` (synchro auto de recherche) ne réintègre jamais un token `exclude` — seul un clic explicite de l'opérateur le fait.
-   - `get_global_health` sonde chaque service via `_safe_probe` (jamais d'exception globale) et expose `stack_profile` (env `STACK_PROFILE` passée au conteneur hub par `compose.yml`) : en profil `light`, SpiderFoot/ArchiveBox arrêtés ne comptent pas comme erreur (pastille `Stack 1/1 (light)`).
+   - `GET /api/health` isole les sondes par service et expose `stack_profile`; les clés de services sont `sentinel`, `spiderfoot`, `searxng`, `archivebox`, `socmint`, `renderer`, `forensics`, `tor`, `darkweb` et `netrecon`. Les composants du profil `full` peuvent être arrêtés quand le profil `light` est actif.
    - `routes/__init__._modules` journalise (`print`) tout échec d'import d'un module de routes au lieu d'un 404 silencieux ; la route `/api/darkweb/search` renvoie un JSON d'erreur propre (`ok:false, results:[]`) si le service darkweb plante.
 
 ---
@@ -54,7 +52,7 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | :--- | :--- | :--- | :--- |
 | `GET` | `/` | — | Sert `containers/hub/index.html` (coque HTML modulaire, `Cache-Control: no-store`). |
 | `GET` | `/static/<path>` | — | Sert les composants CSS/JS de `containers/hub/static/` (protégé contre la traversée de répertoire, `Cache-Control: no-store`). |
-| `GET` | `/api/health` | — | État des 9 services, ports publics, stats coffre (`findings`, `archives`, `relations`, `by_category`, `terms`, `term_evidence`) et tunnel VPN actif. |
+| `GET` | `/api/health` | — | Instantané des 10 entrées de services (`sentinel`, `spiderfoot`, `searxng`, `archivebox`, `socmint`, `renderer`, `forensics`, `tor`, `darkweb`, `netrecon`), profil Compose, ports, statistiques du coffre et état du tunnel. Les services `full` peuvent être arrêtés en profil `light`. |
 | `GET` | `/api/activity` | — | 40 derniers événements du journal temps réel unifié du Hub. |
 | `GET` | `/api/terms` | `q?` (autocomplétion globale) ou `inv_id` + `kind?` (catégories du dossier) | **Spec 06 — boucle d'auto-enrichissement des termes** : sans `inv_id`, suggestions `term_index` (preuve d'abord) + indices statiques (CP → département, villes connues) ; avec `inv_id`, termes du dossier regroupés par catégorie (`location`, `postal_code`, `role`, `year`…), enrichis et triés par fréquence puis preuve. |
 | `POST` | `/api/terms/confirm` | `{term, expansion?, kind?, label?, inv_id?}` | Confirmation opérateur d'un terme : **+1 preuve** dans `term_index` (`source=user_confirm`) — fiabilisation progressive. Retourne la ligne à jour. |
@@ -107,10 +105,21 @@ Document de référence conçu spécifiquement pour les **agents IA de développ
 | `POST` | `/api/investigations/notes` / `delete` | Mise à jour atomique des notes ou suppression d'un dossier. |
 | `POST` | `/api/investigations/save-now` | `{target?, inv_id?, name?}` | **Dossier à la volée** : crée (ou met à jour) un dossier immédiatement pendant une recherche en cours — sauvegarde reprenable plus tard même si la recherche plante ensuite. Réutilise `inv_id` si fourni, sinon crée un dossier + nœud racine Coffre. Réponse `{ok, created, investigation}`. |
 | `GET` / `POST` | `/api/settings/apikeys` | Gestion masquée (`••••1234`) de `hub-data/api_keys.json` (`0600`) + synchro automatique SpiderFoot. |
-| `GET`/`POST` | `/api/v1/control/*` | **Plan d'amélioration §1.3 (Sprint 2)** — API de contrôle total protégée par scopes (`X-Agent-Token`, `apikeys.py`) et auditée (`agent_audit.jsonl`) : `GET /investigations` (liste + métriques + hash d'intégrité), `POST /investigations` (créer/activer), `POST /investigations/{id}/activate|export|delete`, `GET /connectors` (catalogue + capacités + politique réseau + santé), `POST /jobs/run` + `GET /jobs/{id}` + `POST /jobs/{id}/cancel` (jobs SSE, budget, profondeur bornée), `GET /vault/{inv}/state`, `POST /vault/{inv}/entities|pivot|correlate`, `GET /ui/state`, `POST /ui/command` + `/ui/ack` (pilotage UI via SSE `control.*`), `GET /system/health` (9 conteneurs + Tor + cache), `POST /opsec/rotate-tor` + `/opsec/policy`. Logique dans `control_service.py`, routes dans `routes/control_api_routes.py`. |
+| `GET`/`POST` | `/api/v1/control/*` | API machine protégée par `X-Agent-Token` et scopes, sans exception anonyme : lectures `read_only`; actions d’investigation `analyst`; commandes d’interface `ui_pilot`; suppression, OPSEC et gestion des tokens `admin_opsec`. Appels audités dans `agent_audit.jsonl`; voir `routes/control_api_routes.py` et `http_router.py` pour le mapping exact des routes. |
 | `GET` / `POST` | `/api/cache/stats` / `/api/cache/clear` | Statistiques et purge optionnelle du cache persistant `external_call_cache` (SearXNG, SOCMINT, Web-Check, Forensics). |
 | `GET` / `POST` | `/api/spiderfoot/*` & `/api/sentinel/*` | Ponts transparents vers SpiderFoot (`:5001`) et Sentinel dVPN (`:3845`). |
-| `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **17 outils** (9 historiques + plan de contrôle §1.5 : `list_connectors`, `run_investigation_job`, `pivot_on_entity`, `add_vault_evidence`, `control_ui_view`, `highlight_graph_node`, `rotate_tor_circuit`, `seal_and_export_dossier`) + **4 resources** `xdptdr://ui/state`, `xdptdr://investigations/active`, `xdptdr://vault/active/graph`, `xdptdr://system/health` (`resources/list`, `resources/read`). Sans logique métier propre : délégation à `control_service.py` + audit `agent_audit.jsonl`. |
+| `POST` | `/api/mcp` | Passerelle **JSON-RPC 2.0 MCP** (`protocolVersion: 2024-11-05`) exposant **17 outils** (9 historiques + plan de contrôle §1.5 : `list_connectors`, `run_investigation_job`, `pivot_on_entity`, `add_vault_evidence`, `control_ui_view`, `highlight_graph_node`, `rotate_tor_circuit`, `seal_and_export_dossier`) + **4 resources** `xdptdr://ui/state`, `xdptdr://investigations/active`, `xdptdr://vault/active/graph`, `xdptdr://system/health`. `initialize`, `tools/list` et `resources/list` sont réservés au same-origin local; `tools/call` et `resources/read` exigent `X-Agent-Token` et scope. Les appels sans provenance navigateur exigent aussi un token. Délégation à `control_service.py` + audit `agent_audit.jsonl`; voir §1.5 et §3 pour les scopes. |
+
+Les scopes de `tools/call` sont appliqués par nom d’outil :
+
+| Scope | Outils MCP |
+| :--- | :--- |
+| `read_only` | `osint_search_vault`, `osint_get_tree`, `osint_get_correlations`, `osint_explain_investigation`, `osint_parse_entropy`, `osint_get_portrait`, `list_connectors` |
+| `analyst` | `osint_investigate`, `osint_archive_url`, `run_investigation_job`, `pivot_on_entity`, `add_vault_evidence`, `seal_and_export_dossier` |
+| `ui_pilot` | `control_ui_view`, `highlight_graph_node` |
+| `admin_opsec` | `osint_vpn_rotate`, `rotate_tor_circuit` |
+
+`resources/read` exige `read_only`. Le bootstrap se fait hors bande dans le conteneur Hub, et le token n’est affiché qu’une fois : `podman exec -it osint-hub python3 /opt/osint-hub/apikeys.py issue-token --name local-operator --scopes admin_opsec`. La création et la révocation ultérieures passent par `/api/v1/control/agents/tokens` et `/api/v1/control/agents/tokens/revoke`, sous `admin_opsec`. Les appels MCP de méthode inconnue sont refusés avec le scope `read_only`.
 
 ---
 
@@ -210,6 +219,12 @@ term_index(
 
 -- LOT 1 : cache keyless persistant dans hub-data/keyless_cache.db (SQLite WAL, TTL par source,
 --   géré par keyless_cache.py ; rotation Tor NEWNYM sur 403/429 via tor_control.py)
+-- Cette base distincte est versionnée et scoped par inv_id. La clé de requête est un HMAC
+-- domain-separated; le payload JSON reste en clair. Le parent est 0700, la DB et ses
+-- sidecars 0600; la purge par dossier et le TTL suppriment les entrées logiques, sans
+-- chiffrement au repos ni garantie d'effacement physique des blocs du support.
+-- Au premier démarrage avec l'ancien schéma, la DB de cache dérivable et ses sidecars
+-- sont invalidés/supprimés puis recréés. Aucune base du coffre n'est affectée.
 -- Cache persistant des appels externes réussis (SearXNG, Maigret, Holehe, Web-Check, Forensics)
 external_call_cache(
   call_key TEXT PRIMARY KEY, engine TEXT NOT NULL, query_norm TEXT NOT NULL,
@@ -220,18 +235,31 @@ external_call_cache(
 
 ---
 
-## 5. Commandes de validation obligatoires pour les agents IA
+## 5. Tests CI, contrôles locaux et déploiement
+
+### Tests sans données runtime ni trafic externe
+
+La commande reproductible utilisée par la CI est :
 
 ```bash
-# 1. Contrôle syntaxique complet (shell + Python) + suite de tests unitaires
+python3 tests/run_ci.py
+```
+
+Le runner utilise une allowlist de tests synthétiques, installe sa garde réseau avant l’import des modules, autorise les sockets uniquement sur loopback et limite les connexions SQLite à son répertoire temporaire. Les tests Chromium utilisent `--network=none`. Le Hub et ses tests n’ont pas de dépendance Python externe. Pour une exécution locale, Node.js peut être absent (smoke test JavaScript ignoré) et Podman reste optionnel (smoke test conteneurisé ignoré); la CI installe Node.js **22.24.0** et exécute les contrôles JavaScript. Le smoke test Chromium est exécuté si Podman est disponible. Ne remplacez pas cette commande par une découverte globale des tests tant que les fixtures des modules historiques hors allowlist n’ont pas été revues.
+
+Contrôles statiques complémentaires (ne démarrent pas les services) :
+
+```bash
 bash -n osint-stack.sh
 sh -n sentinel-entrypoint.sh
-python3 -m py_compile containers/hub/*.py containers/hub/connectors/*.py containers/sentinel/webui.py containers/socmint/*.py containers/renderer/*.py containers/forensics/forensics.py containers/darkweb/*.py containers/netrecon/*.py
-python3 -m unittest discover -s tests -v
-find containers tests -name "__pycache__" -exec rm -rf {} +
-podman-compose -f compose.yml config >/dev/null
-
-# 2. Rebuild & redéploiement du Hub
-podman build -t localhost/osint-hub:local -f containers/hub/Containerfile containers/hub
-podman-compose -f compose.yml up -d --no-build --force-recreate osint-hub
+python3 -m compileall -q containers/hub containers/common containers/renderer containers/forensics containers/socmint containers/darkweb containers/netrecon containers/sentinel
+for f in containers/hub/static/js/*.js; do node --check "$f"; done
 ```
+
+### Déploiement
+
+`./osint-stack.sh` démarre le profil `light`; `./osint-stack.sh up full` démarre aussi SpiderFoot, ArchiveBox et Portainer. `./osint-stack.sh update` compare l’empreinte SHA-256 du contexte (chemins triés, types, modes et contenu, ou cible des liens symboliques) stockée sous le label `io.xdptdr.build-context-sha256`, reconstruit les images dont l’empreinte diffère, puis recrée les conteneurs concernés. Ces commandes peuvent télécharger des images et démarrer les services; elles ne font pas partie des tests CI. Pour construire les images hors-ligne, provisionnez-les à l’avance et utilisez `./osint-stack.sh export-images` puis `./osint-stack.sh import-images` sur la machine cible.
+
+Les contextes de build sont définis par `compose.yml` et `osint-stack.sh`. En particulier, Hub, Renderer et Forensics utilisent `containers/` comme contexte afin d’inclure les modules partagés; utilisez le script de déploiement pour éviter un contexte incomplet.
+
+La configuration Compose référence SearXNG, ArchiveBox et Portainer avec le tag amont `latest`, sans digest immuable. Le fingerprint vérifie les sources locales du projet; il ne verrouille ni les octets d’une image amont ni toutes les dépendances téléchargées pendant les builds. Pour une restauration hors-ligne, exportez et transférez les images déjà provisionnées plutôt que de les retélécharger.
