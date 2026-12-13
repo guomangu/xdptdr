@@ -86,26 +86,108 @@ def build_osint_queries(target: str, preset: str = "general") -> list:
     if ttype == "phone" and spec.get("phones"):
         return [spec["phones"][0]["boolean_query"] + tail]
     if q_clause and core.lower() != t.lower():
-        return [f"{core_q} {q_clause}{tail}", f"{core_q}{tail}"]
-    return [f"{core_q}{tail}" if (tail and core) else (core_q or t)]
+        queries = [f"{core_q} {q_clause}{tail}", f"{core_q}{tail}"]
+    else:
+        queries = [f"{core_q}{tail}" if (tail and core) else (core_q or t)]
+
+    # Une recherche nominative généraliste doit explorer les coordonnées et le
+    # parcours professionnel même quand la cible n'a pas de qualificateurs.
+    # Chaque requête garde le noyau complet pour limiter les faux homonymes.
+    if preset == "general" and ttype == "person" and core:
+        queries.extend((
+            f"{core_q} (contact OR email OR phone OR telephone OR address)",
+            f"{core_q} (employment OR work OR company OR profession OR job)",
+        ))
+
+    return list(dict.fromkeys(query for query in queries if query))
+
+
+def summarize_search_outcome(result_count, executed_count, errors=None, unresponsive_engines=None):
+    """Retourne un état stable pour une recherche absente, vide, réussie ou dégradée."""
+    try:
+        result_count = max(0, int(result_count or 0))
+    except (TypeError, ValueError):
+        result_count = 0
+    try:
+        executed_count = max(0, int(executed_count or 0))
+    except (TypeError, ValueError):
+        executed_count = 0
+
+    if executed_count == 0:
+        return "not_run"
+    if errors or unresponsive_engines:
+        return "degraded"
+    return "results" if result_count else "no_results"
 
 
 def extract_entities(results: list) -> dict:
     emails = set()
     domains = set()
     ips = set()
+    contacts = []
+    seen_contacts = set()
     email_re = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
     ip_re = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    phone_re = taxonomy._PHONE_CANDIDATE_RE
 
     for r in results or []:
-        blob = " ".join([str(r.get("title", "")), str(r.get("content", "")), str(r.get("url", ""))])
-        for m in email_re.findall(blob):
-            emails.add(m.lower())
+        if not isinstance(r, dict):
+            continue
+        title = str(r.get("title") or "")
+        snippet = str(r.get("content") or r.get("snippet") or "")
+        url = str(r.get("url") or "")
+        engines = r.get("engines") or []
+        if isinstance(engines, str):
+            engines = [engines]
+        engine = str(r.get("engine") or ", ".join(str(value) for value in engines))
+        identity_match = str(r.get("identity_match") or "unclassified")
+        blob = " ".join((title, snippet, url))
+
+        for raw_email in email_re.findall(blob):
+            email = raw_email.lower()
+            emails.add(email)
+            key = ("type:email", email, url, engine)
+            if key not in seen_contacts:
+                seen_contacts.add(key)
+                contacts.append({
+                    "entity_type": "type:email",
+                    "value_raw": raw_email,
+                    "value_norm": email,
+                    "source_url": url,
+                    "engine": engine,
+                    "source": "searxng",
+                    "title": title,
+                    "snippet_ctx": snippet[:240],
+                    "identity_match": identity_match,
+                })
+
+        for raw_phone in phone_re.findall(blob):
+            normalized = taxonomy.normalize_phone_e164(raw_phone)
+            if not normalized.get("ok"):
+                continue
+            phone = normalized["e164"]
+            key = ("type:phone", phone, url, engine)
+            if key not in seen_contacts:
+                seen_contacts.add(key)
+                contacts.append({
+                    "entity_type": "type:phone",
+                    "value_raw": raw_phone.strip(),
+                    "value_norm": phone,
+                    "source_url": url,
+                    "engine": engine,
+                    "source": "searxng",
+                    "title": title,
+                    "snippet_ctx": snippet[:240],
+                    "identity_match": identity_match,
+                })
+
         for m in ip_re.findall(blob):
             ips.add(m)
-        url = r.get("url", "")
         if url:
-            host = urllib.parse.urlparse(url).hostname
+            try:
+                host = urllib.parse.urlparse(url).hostname
+            except ValueError:
+                host = None
             if host:
                 domains.add(host.lower())
 
@@ -113,4 +195,5 @@ def extract_entities(results: list) -> dict:
         "emails": sorted(emails)[:100],
         "domains": sorted(domains)[:100],
         "ips": sorted(ips)[:50],
+        "contacts": contacts[:200],
     }

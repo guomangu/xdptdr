@@ -761,6 +761,48 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     merged = []
     errors = []
     executed = list(queries)
+    engine_status = {}
+    unresponsive_engines = []
+
+    def _record_engine(engine_name, status, detail="", result_count=0):
+        name = str(engine_name or "searxng").strip() or "searxng"
+        entry = engine_status.setdefault(name, {"status": "no_results", "queries": 0, "results": 0})
+        entry["queries"] += 1
+        entry["results"] += int(result_count or 0)
+        if status in ("unresponsive", "error"):
+            entry["status"] = "degraded"
+        elif entry["status"] != "degraded" and status == "results":
+            entry["status"] = "results"
+        elif entry["status"] != "degraded" and entry["status"] != "results":
+            entry["status"] = "no_results"
+        if detail:
+            entry.setdefault("details", [])
+            if detail not in entry["details"]:
+                entry["details"].append(str(detail)[:240])
+
+    def _unresponsive_items(value):
+        if isinstance(value, dict):
+            return list(value.items())
+        if not isinstance(value, (list, tuple)):
+            return []
+        normalized = []
+        for item in value:
+            if isinstance(item, dict):
+                name = item.get("engine") or item.get("name") or item.get("engine_name")
+                detail = item.get("error") or item.get("reason") or item.get("status") or "unresponsive"
+            elif isinstance(item, (list, tuple)) and item:
+                name = item[0]
+                detail = item[1] if len(item) > 1 else "unresponsive"
+            elif isinstance(item, str):
+                name, separator, detail = item.partition(":")
+                detail = detail.strip() if separator else "unresponsive"
+            else:
+                continue
+            if name:
+                normalized.append((str(name).strip(), str(detail).strip()))
+        return normalized
+
+    requested_engines = [item.strip() for item in str(engines or "").split(",") if item.strip()]
 
     def _run_batch(batch):
         if not batch:
@@ -784,8 +826,44 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
             sr = results_map.get(q) or {"ok": False, "error": "erreur inconnue", "results": []}
             if not sr.get("ok"):
                 errors.append(f"{q}: {sr.get('error')}")
+                for engine in requested_engines or ["searxng"]:
+                    _record_engine(engine, "error", sr.get("error") or "search request failed")
                 continue
             raw_items = sr.get("results") or []
+            failed_engines = _unresponsive_items(sr.get("unresponsive_engines") or [])
+            unresponsive_engines.extend(failed_engines)
+            observed_engines = set()
+            per_engine_counts = {}
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                names = item.get("engines") or []
+                if isinstance(names, str):
+                    names = [name.strip() for name in names.split(",") if name.strip()]
+                elif not isinstance(names, (list, tuple, set)):
+                    names = []
+                if item.get("engine"):
+                    names = list(names) + [item.get("engine")]
+                item_engines = set()
+                for name in names:
+                    name = str(name).strip()
+                    if name:
+                        observed_engines.add(name)
+                        item_engines.add(name)
+                for name in item_engines:
+                    per_engine_counts[name] = per_engine_counts.get(name, 0) + 1
+            for name in observed_engines:
+                _record_engine(name, "results", result_count=per_engine_counts[name])
+            for name, detail in failed_engines:
+                _record_engine(name, "unresponsive", detail=detail)
+            for name in requested_engines:
+                if name not in observed_engines and name not in {failed for failed, _ in failed_engines}:
+                    _record_engine(name, "no_results")
+            if raw_items and not observed_engines and not requested_engines:
+                _record_engine("searxng", "results", result_count=len(raw_items))
+            if not raw_items and not failed_engines:
+                if not requested_engines:
+                    _record_engine("searxng", "no_results")
             if inv_id and raw_items:
                 vault.record_executed_query(inv_id, "searxng", q, len(raw_items))
             for item in raw_items:
@@ -802,7 +880,8 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     # ou ordre Nom/Prénom inversé) renvoient 0 résultat sur une phrase strictement entre guillemets.
     # Vérifie `raw_queries` (pas seulement `queries`) pour déclencher aussi le repli lors d'une relance
     # dont les requêtes entre guillemets avaient déjà été exécutées avec 0 résultat.
-    # Le filtre `taxonomy.filter_name_collisions` reste appliqué ensuite pour bloquer les faux positifs.
+    # Les résultats sans nom complet restent visibles avec un statut d'identité
+    # explicite; seul le nom complet constitue un signal de correspondance.
     fallback_used = False
     if not merged and any('"' in q for q in raw_queries):
         fb_raw = []
@@ -822,7 +901,26 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
             executed.extend(fb_queries)
             _run_batch(fb_queries)
 
-    merged, dropped_names = taxonomy.filter_name_collisions(merged, spec)
+    merged, dropped_names = taxonomy.filter_name_collisions(merged, spec, keep_ambiguous=True)
+    search_status = investigation_service.summarize_search_outcome(
+        len(merged), len(executed), errors, unresponsive_engines,
+    )
+    identity_labels = {item.get("identity_match") for item in merged if isinstance(item, dict)}
+    if spec.get("kind") in ("person", "username"):
+        if "ambiguous" in identity_labels:
+            identity_status = "ambiguous"
+        elif "name_match" in identity_labels:
+            identity_status = "candidate_match"
+        elif "unanchored" in identity_labels:
+            identity_status = "unanchored"
+        else:
+            identity_status = (
+                search_status if search_status in ("not_run", "no_results", "degraded")
+                else "no_results"
+            )
+    else:
+        identity_status = "not_applicable"
+    enrichment_incomplete = search_status == "degraded"
     return {
         "ok": True if not executed else (len(errors) < len(executed)),
         "queries": executed,
@@ -833,6 +931,16 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
         "errors": errors,
         "dropped_name_collisions": dropped_names,
         "fallback_used": fallback_used,
+        "search_status": search_status,
+        "engine_status": engine_status,
+        "identity_status": identity_status,
+        "enrichment_incomplete": enrichment_incomplete,
+        "enrichment_status": "degraded" if enrichment_incomplete else "complete",
+        "incomplete_enrichments": [
+            {"engine": name, "status": details["status"], "details": details.get("details", [])}
+            for name, details in engine_status.items()
+            if details.get("status") == "degraded"
+        ],
     }
 
 
@@ -860,12 +968,61 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
     seen_urls = set()
     merged = []
     errors = []
+    engine_status = {}
+    unresponsive_engines = []
     for q in delta_queries:
-        sr = searxng_search(q, categories=categories)
+        try:
+            sr = searxng_search(q, categories=categories)
+        except Exception as exc:
+            sr = {"ok": False, "error": str(exc), "results": []}
         if not sr["ok"]:
             errors.append(f"{q}: {sr.get('error')}")
+            engine_status.setdefault("searxng", {"status": "degraded", "queries": 0, "results": 0})
+            engine_status["searxng"]["queries"] += 1
             continue
         raw_items = sr.get("results") or []
+        raw_unresponsive = sr.get("unresponsive_engines") or []
+        if raw_unresponsive:
+            unresponsive_engines.extend(raw_unresponsive if isinstance(raw_unresponsive, list) else [raw_unresponsive])
+            values = raw_unresponsive.items() if isinstance(raw_unresponsive, dict) else raw_unresponsive
+            for entry in values:
+                if isinstance(entry, dict):
+                    name = entry.get("engine") or entry.get("name") or "searxng"
+                    detail = entry.get("error") or entry.get("reason") or entry.get("status") or "unresponsive"
+                elif isinstance(entry, (list, tuple)) and entry:
+                    name = entry[0]
+                    detail = entry[1] if len(entry) > 1 else "unresponsive"
+                elif isinstance(entry, str):
+                    name, _, detail = entry.partition(":")
+                else:
+                    continue
+                status = engine_status.setdefault(str(name), {"status": "degraded", "queries": 0, "results": 0})
+                status["queries"] += 1
+                status.setdefault("details", []).append(str(detail)[:240])
+        observed_engines = set()
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            names = item.get("engines") or []
+            if isinstance(names, str):
+                names = [name.strip() for name in names.split(",") if name.strip()]
+            elif not isinstance(names, (list, tuple, set)):
+                names = []
+            if item.get("engine"):
+                names = list(names) + [item["engine"]]
+            observed_engines.update(str(name).strip() for name in names if str(name).strip())
+        for name in observed_engines:
+            status = engine_status.setdefault(name, {"status": "results", "queries": 0, "results": 0})
+            status["queries"] += 1
+            status["results"] += sum(
+                1 for item in raw_items if isinstance(item, dict)
+                and (item.get("engine") == name or name in (item.get("engines") or []))
+            )
+        if not raw_items and not raw_unresponsive:
+            status = engine_status.setdefault("searxng", {"status": "no_results", "queries": 0, "results": 0})
+            if status.get("status") != "degraded":
+                status["status"] = "no_results"
+            status["queries"] += 1
         if inv_id and raw_items:
             vault.record_executed_query(inv_id, "searxng", q, len(raw_items))
         for item in raw_items:
@@ -875,7 +1032,23 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
             if u:
                 seen_urls.add(u)
             merged.append(item)
-    merged, dropped_names = taxonomy.filter_name_collisions(merged, taxonomy.parse_target_spec(full_target))
+    spec = taxonomy.parse_target_spec(full_target)
+    merged, dropped_names = taxonomy.filter_name_collisions(merged, spec, keep_ambiguous=True)
+    search_status = investigation_service.summarize_search_outcome(
+        len(merged), len(delta_queries), errors, unresponsive_engines,
+    )
+    identity_labels = {item.get("identity_match") for item in merged if isinstance(item, dict)}
+    if spec.get("kind") in ("person", "username"):
+        if "ambiguous" in identity_labels:
+            identity_status = "ambiguous"
+        elif "name_match" in identity_labels:
+            identity_status = "candidate_match"
+        elif "unanchored" in identity_labels:
+            identity_status = "unanchored"
+        else:
+            identity_status = search_status
+    else:
+        identity_status = "not_applicable"
     return {
         "ok": True if not delta_queries else (len(errors) < max(1, len(delta_queries))),
         "queries": delta_queries,
@@ -886,6 +1059,16 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
         "entities": extract_entities(merged),
         "errors": errors,
         "dropped_name_collisions": dropped_names,
+        "search_status": search_status,
+        "engine_status": engine_status,
+        "identity_status": identity_status,
+        "enrichment_incomplete": search_status == "degraded",
+        "enrichment_status": "degraded" if search_status == "degraded" else "complete",
+        "incomplete_enrichments": [
+            {"engine": name, "status": details["status"], "details": details.get("details", [])}
+            for name, details in engine_status.items()
+            if details.get("status") == "degraded"
+        ],
     }
 
 
@@ -2337,6 +2520,7 @@ def perform_investigation(
     # Tolérance aux erreurs : chaque étape est isolée, une erreur n'abandonne plus
     # toute la recherche (les résultats partiels + le dossier restent sauvegardés).
     step_errors = []
+    pending_enrichments = []
 
     # Dossier persisté AVANT SearXNG/SpiderFoot : inv_id est disponible pour
     # l'historique executed_queries et un crash réseau ne perd jamais le dossier.
@@ -2394,6 +2578,8 @@ def perform_investigation(
         if fut_sf is not None:
             try:
                 sf_res = fut_sf.result()
+                if isinstance(sf_res, dict) and sf_res.get("ok") and sf_res.get("scan_id"):
+                    pending_enrichments.append("spiderfoot")
                 if isinstance(sf_res, dict) and not sf_res.get("ok"):
                     sf_err = str(sf_res.get("error") or "service indisponible (profil 'full' requis)")
                     step_errors.append(f"spiderfoot: {sf_err}")
@@ -2410,6 +2596,7 @@ def perform_investigation(
     vault.learn_name_pairing(target, inv_id=str(inv_id or ""))
     classified_results = []
     stored_new = 0
+    stored_source_keys = set()
     if searx_res and searx_res.get("results"):
         to_store = []
         for r in searx_res["results"][:150]:
@@ -2436,18 +2623,25 @@ def perform_investigation(
             if incremental:
                 r_copy["delta_new"] = True
             classified_results.append(r_copy)
+            result_engines = r.get("engines") or []
+            if isinstance(result_engines, str):
+                result_engines = [result_engines]
+            result_engine = str(r.get("engine") or ", ".join(str(value) for value in result_engines))
+            result_url = str(r.get("url") or "")
             item_to_store = {
                 "source": "searxng",
                 "title": r.get("title", ""),
-                "value": r.get("url", ""),
-                "url": r.get("url", ""),
+                "value": result_url,
+                "url": result_url,
                 "snippet": r.get("content", ""),
-                "engine": r.get("engine") or ", ".join(r.get("engines") or []),
+                "engine": result_engine,
                 "observed_at": r.get("publishedDate") or "",
             }
             if incremental:
                 item_to_store["tags"] = ["qual:delta_new"]
             to_store.append(item_to_store)
+            if result_url and result_engine:
+                stored_source_keys.add((result_url, result_engine))
         # Classement immédiat du plus probablement pertinent au moins pertinent
         classified_results.sort(
             key=lambda x: (-float(x.get("anchor_score") or 0.0), -len(x.get("matched_qualifiers") or ()))
@@ -2457,17 +2651,39 @@ def perform_investigation(
         except Exception as exc:
             step_errors.append(f"store_findings: {exc}")
             log_activity("vault", f"Erreur stockage isolée (poursuite) : {exc}", level="error")
+        if stored_source_keys and searx_res:
+            contact_facts = [
+                dict(contact)
+                for contact in ((searx_res.get("entities") or {}).get("contacts") or [])
+                if isinstance(contact, dict)
+                and contact.get("identity_match") == "name_match"
+                and contact.get("source_url")
+                and contact.get("engine")
+                and (str(contact["source_url"]), str(contact["engine"])) in stored_source_keys
+            ]
+            if contact_facts:
+                try:
+                    contact_write = vault.store_identity_contact_facts(inv_id, contact_facts)
+                    skipped_contacts = int(contact_write.get("skipped") or 0)
+                    if skipped_contacts:
+                        step_errors.append(f"contact_store: {skipped_contacts} contact(s) without a matching source finding")
+                except Exception as exc:
+                    step_errors.append(f"contact_store: {exc}")
         if auto_archive:
             # Anti-gaspillage d'archives scellées : seules les cibles directes (S_anchor >= 0.85) sont archivées
             try:
                 high_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.85]
-                vault.archive_batch_async(high_signal[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+                if high_signal:
+                    vault.archive_batch_async(high_signal[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+                    pending_enrichments.append("archive")
             except Exception as exc:
                 step_errors.append(f"archive: {exc}")
         if auto_forensics:
             try:
                 docs_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.70]
                 run_auto_forensics_async(docs_signal or classified_results, inv_id=inv_id, target=target)
+                if docs_signal or classified_results:
+                    pending_enrichments.append("forensics")
             except Exception as exc:
                 step_errors.append(f"forensics: {exc}")
 
@@ -2475,9 +2691,11 @@ def perform_investigation(
     try:
         if ttype == "domain":
             vault._run_webcheck_async(target_spec["core_entity"], inv_id, target)
+            pending_enrichments.append("webcheck")
             log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target_spec['core_entity']}")
         elif target_spec["domains"]:
             vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
+            pending_enrichments.append("webcheck")
     except Exception as exc:
         step_errors.append(f"webcheck: {exc}")
 
@@ -2485,6 +2703,7 @@ def perform_investigation(
     def _run_isolated(label, fn):
         try:
             fn()
+            pending_enrichments.append(label)
         except Exception as exc:
             step_errors.append(f"{label}: {exc}")
 
@@ -2595,6 +2814,8 @@ def perform_investigation(
                 min_confidence=0.55,
                 wait_for_enrichments=(not bool(classified_results)),
             )
+            if ap_res.get("started"):
+                pending_enrichments.append("autopivot")
             log_activity("autopivot", f"Auto-Pivot récursif automatique lancé ({ap_depth} niveaux) sur '{target_spec['core_entity']}'")
         except Exception as exc:
             step_errors.append(f"autopivot: {exc}")
@@ -2605,10 +2826,31 @@ def perform_investigation(
         step_errors.append(f"correlations: {exc}")
         correlations = []
 
+    pending_enrichments = list(dict.fromkeys(pending_enrichments))
+    search_degraded = isinstance(searx_res, dict) and searx_res.get("enrichment_incomplete")
+    enrichment_status = "degraded" if step_errors or search_degraded else ("pending" if pending_enrichments else "complete")
+    incomplete_enrichments = list(step_errors)
+    if isinstance(searx_res, dict):
+        incomplete_enrichments.extend(searx_res.get("incomplete_enrichments") or [])
+    incomplete_enrichments.extend({"name": label, "status": "pending"} for label in pending_enrichments)
+
     return {
         "ok": True,
         "investigation": inv,
         "searxng": searx_res,
+        "search_status": (
+            searx_res.get("search_status", "not_run") if isinstance(searx_res, dict)
+            else ("degraded" if run_searx else "not_run")
+        ),
+        "engine_status": searx_res.get("engine_status", {}) if isinstance(searx_res, dict) else {},
+        "identity_status": (
+            searx_res.get("identity_status", "not_run") if isinstance(searx_res, dict)
+            else ("degraded" if run_searx and ttype in ("person", "username") else "not_run")
+        ),
+        "enrichment_incomplete": enrichment_status != "complete",
+        "enrichment_status": enrichment_status,
+        "pending_enrichments": pending_enrichments,
+        "incomplete_enrichments": incomplete_enrichments,
         "spiderfoot": sf_res,
         "correlations": correlations,
         "tree": tree_res,
