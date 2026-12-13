@@ -123,19 +123,36 @@ def postal_to_department(cp):
     return DEPARTMENTS.get(prefix, "")
 
 
-def filter_name_collisions(results, target_spec):
+def filter_name_collisions(results, target_spec, keep_ambiguous=False):
     """
     Anti-faux-positifs nominatifs : pour une cible personne à noyau multi-mots (ex. « anguenot guillaume »),
     supprime tout résultat qui contient UN SEUL token du nom sans jamais la phrase complète (dans un
     sens ou l'autre, y compris en slug d'URL) — un « Guillaume » ou un « Anguenot » seul ne peut pas être
-    la personne recherchée. Les résultats sans aucun token du nom (pseudo, e-mail, UID, domaine) sont
-    conservés. Retourne `(kept, dropped_count)`.
+    la personne recherchée. En mode `keep_ambiguous`, les résultats sont conservés avec un signal
+    `identity_match` explicite au lieu d'être écartés. Retourne `(kept, dropped_count)`.
     """
     spec = target_spec or {}
     kind = spec.get("kind", "")
     core_tokens = [t for t in (spec.get("core_tokens") or []) if len(t) >= 3]
-    if kind not in ("person", "username") or len(core_tokens) < 2:
+    if kind not in ("person", "username"):
         return list(results or []), 0
+    if len(core_tokens) < 2:
+        if not keep_ambiguous:
+            return list(results or []), 0
+        kept = []
+        for result in results or []:
+            candidate = dict(result)
+            blob = f"{result.get('title', '')} {result.get('content', '')} {result.get('url', '')} {result.get('value', '')}"
+            blob = EMAIL_RE.sub(" ", blob)
+            compact = re.sub(r"[^a-z0-9]", "", normalize_text(blob))
+            if core_tokens and core_tokens[0] in compact:
+                candidate["identity_match"] = "ambiguous"
+                candidate["identity_match_reason"] = "single_name_token_visible"
+            else:
+                candidate["identity_match"] = "unanchored"
+                candidate["identity_match_reason"] = "no_name_token_visible"
+            kept.append(candidate)
+        return kept, 0
     phrases = {normalize_text(spec.get("core_norm") or "")}
     phrases.add(" ".join(reversed(core_tokens)))
     phrases.discard("")
@@ -144,16 +161,133 @@ def filter_name_collisions(results, target_spec):
     dropped = 0
     for r in results or []:
         blob = f"{r.get('title', '')} {r.get('content', '')} {r.get('url', '')} {r.get('value', '')}"
+        # Une adresse peut porter un nom dans son local-part sans prouver que
+        # la page concerne cette personne (ex. aster.example@domaine).
+        blob = EMAIL_RE.sub(" ", blob)
         norm = normalize_text(blob)
         compact = re.sub(r"[^a-z0-9]", "", norm)
         padded = f" {norm} "
         present = [t for t in core_tokens if f" {t} " in padded or f"-{t}" in padded or f"_{t}" in padded or f".{t}" in padded or t in compact]
         phrase_hit = any(p in norm for p in phrases) or any(pc and pc in compact for pc in compact_phrases)
-        if present and not phrase_hit:
-            dropped += 1
+        if not phrase_hit and present:
+            if keep_ambiguous:
+                candidate = dict(r)
+                candidate["identity_match"] = "ambiguous"
+                candidate["identity_match_reason"] = "full_name_not_visible"
+                kept.append(candidate)
+            else:
+                dropped += 1
             continue
-        kept.append(r)
+        candidate = dict(r) if keep_ambiguous else r
+        if keep_ambiguous:
+            if phrase_hit:
+                candidate["identity_match"] = "name_match"
+                candidate["identity_match_reason"] = "full_name_visible"
+            else:
+                candidate["identity_match"] = "unanchored"
+                candidate["identity_match_reason"] = "no_name_token_visible"
+        kept.append(candidate)
     return kept, dropped
+
+
+def _strip_full_birth_dates(text):
+    """Retire les dates complètes du texte et retourne leurs formes brute et ISO."""
+    patterns = (
+        re.compile(r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])[/.-](?P<month>0?[1-9]|1[0-2])[/.-](?P<year>(?:19|20)\d{2})(?!\d)"),
+        re.compile(r"(?<!\d)(?P<year>(?:19|20)\d{2})[/.-](?P<month>0?[1-9]|1[0-2])[/.-](?P<day>0?[1-9]|[12]\d|3[01])(?!\d)"),
+    )
+    named_month_patterns = (
+        re.compile(r"(?<!\d)(?P<day>0?[1-9]|[12]\d|3[01])\s+(?P<month_word>[A-Za-zÀ-ÿ]{3,12})\.?[,]?\s+(?P<year>(?:19|20)\d{2})(?!\d)", re.IGNORECASE),
+        re.compile(r"(?<![A-Za-z])(?P<month_word>[A-Za-zÀ-ÿ]{3,12})\s+(?P<day>0?[1-9]|[12]\d|3[01]),?\s+(?P<year>(?:19|20)\d{2})(?!\d)", re.IGNORECASE),
+    )
+    month_names = {
+        name: number
+        for number, names in enumerate((
+            ("janvier", "janv", "january", "januar", "jan"),
+            ("fevrier", "fevr", "february", "februar", "feb"),
+            ("mars", "march", "mar", "maerz", "marz"),
+            ("avril", "avr", "april", "apr"),
+            ("mai", "may"),
+            ("juin", "june", "jun", "juni"),
+            ("juillet", "juil", "july", "jul", "juli"),
+            ("aout", "august", "aug"),
+            ("septembre", "sept", "september", "sep"),
+            ("octobre", "oct", "october", "oktober"),
+            ("novembre", "nov", "november"),
+            ("decembre", "dec", "december", "dezember"),
+        ), start=1)
+        for name in names
+    }
+    matches = []
+    occupied = []
+    for pattern in patterns:
+        for match in pattern.finditer(str(text or "")):
+            span = match.span()
+            if any(span[0] < end and span[1] > start for start, end in occupied):
+                continue
+            try:
+                year, month, day = int(match.group("year")), int(match.group("month")), int(match.group("day"))
+                # Calendar validation prevents invalid dates such as 31/02 from being
+                # stripped as if they were a birth date.
+                datetime(year, month, day)
+            except ValueError:
+                continue
+            matches.append({
+                "raw": match.group(0),
+                "iso": f"{year:04d}-{month:02d}-{day:02d}",
+                "span": span,
+            })
+            occupied.append(span)
+    for pattern in named_month_patterns:
+        for match in pattern.finditer(str(text or "")):
+            span = match.span()
+            if any(span[0] < end and span[1] > start for start, end in occupied):
+                continue
+            month_name = normalize_text(match.group("month_word").rstrip("."))
+            month = month_names.get(month_name)
+            if not month:
+                continue
+            year, day = int(match.group("year")), int(match.group("day"))
+            try:
+                datetime(year, month, day)
+            except ValueError:
+                continue
+            matches.append({
+                "raw": match.group(0),
+                "iso": f"{year:04d}-{month:02d}-{day:02d}",
+                "span": span,
+            })
+            occupied.append(span)
+    matches.sort(key=lambda item: item["span"][0])
+    cleaned = str(text or "")
+    for item in reversed(matches):
+        start, end = item["span"]
+        cleaned = cleaned[:start] + " " + cleaned[end:]
+    return cleaned, matches
+
+
+_BIRTH_LABEL = (
+    r"(?:\bdate[\s_-]+de[\s_-]+naissance\b|\bdate[\s_-]+of[\s_-]+birth\b|"
+    r"\bbirth[\s_-]+date\b|\bdob\b|\bborn(?:\s+on)?\b|"
+    r"\bne(?:e)?(?:\s*\(\s*e\s*\))?(?:\s+le)?)"
+)
+_BIRTH_LABEL_BEFORE_DATE_RE = re.compile(rf"{_BIRTH_LABEL}\s*[:;,\.\-–—(\[]*\s*$", re.IGNORECASE)
+_BIRTH_LABEL_AFTER_DATE_RE = re.compile(rf"^\s*[:;,\.\-–—()\]]*\s*{_BIRTH_LABEL}\b", re.IGNORECASE)
+
+
+def _contextual_birth_dates(*source_fields):
+    """Retourne les dates valides explicitement présentées comme dates de naissance."""
+    matched = set()
+    for source in source_fields:
+        text = str(source or "")
+        _, records = _strip_full_birth_dates(text)
+        for record in records:
+            start, end = record["span"]
+            before = normalize_text(text[max(0, start - 96):start])
+            after = normalize_text(text[end:min(len(text), end + 96)])
+            if _BIRTH_LABEL_BEFORE_DATE_RE.search(before) or _BIRTH_LABEL_AFTER_DATE_RE.search(after):
+                matched.add(record["iso"])
+    return matched
 
 
 def extract_term_cooccurrences(text):
@@ -410,6 +544,12 @@ def parse_target_spec(target):
         temporal_constraints.append(f"{normalize_text(m.group(1))} {m.group(2)}")
     working = re.sub(r"\b(?:avant|depuis|apres|après)\s+(?:19|20)\d{2}\b", " ", working, flags=re.IGNORECASE)
 
+    # Une date complète est une seule précision rare. La retirer avant l'extraction
+    # des numéros et des mots empêche le jour et le mois de devenir des mots-clés.
+    working, birth_date_records = _strip_full_birth_dates(working)
+    birth_dates = sorted({item["iso"] for item in birth_date_records})
+    birth_date_raws = list(dict.fromkeys(item["raw"] for item in birth_date_records))
+
     # 1. Extraction des Infos Uniques (`tier:unique`) : e-mails, URLs, IP, @handles, téléphones E.164, domaines, ORCID/SIREN
     urls_found = sorted({m.strip('.,;()[]"\'') for m in re.findall(r"https?://[^\s\"'<>]+", working, flags=re.IGNORECASE)})
     for u in urls_found:
@@ -478,8 +618,9 @@ def parse_target_spec(target):
 
     res_norm = normalize_text(residual)
 
-    # 2. Extraction des dates complètes, années & codes postaux (`tier:rare`)
-    birth_dates = sorted(set(re.findall(r"\b\d{1,2}/\d{1,2}/(?:19|20)\d{2}\b", residual)))
+    # 2. Extraction des années & codes postaux (`tier:rare`). Les dates complètes
+    # sont retirées comme une seule ancre, sans réintroduire leur année comme
+    # qualificateur indépendant.
     years = sorted(set(YEAR_RE.findall(res_norm)))
     for y in years:
         res_norm = re.sub(r"\b" + re.escape(y) + r"\b", " ", res_norm)
@@ -693,6 +834,8 @@ def parse_target_spec(target):
         _add_qual("location", loc, 0.90)
     for role in roles:
         _add_qual("role", role, 0.85)
+    for bd in birth_dates:
+        _add_qual("birth_date", bd, 1.0)
     for y in years:
         _add_qual("year", y, 0.80)
     for pc in postal_codes:
@@ -700,7 +843,8 @@ def parse_target_spec(target):
     for kw in context_keywords:
         _add_qual("keyword", kw, 0.70)
 
-    tokens = [t for t in re.split(r"[^a-z0-9]+", norm) if len(t) >= 2]
+    token_norm = normalize_text(working)
+    tokens = [t for t in re.split(r"[^a-z0-9]+", token_norm) if len(t) >= 2]
     core_norm = normalize_text(core_entity)
     core_tokens = [t for t in re.split(r"[^a-z0-9]+", core_norm) if len(t) >= 2]
 
@@ -751,6 +895,9 @@ def parse_target_spec(target):
         "ips": ips,
         "usernames": handles,
         "years": years,
+        "birth_date": birth_dates[0] if birth_dates else "",
+        "birth_dates": birth_dates,
+        "birth_date_raws": birth_date_raws,
         "postal_codes": postal_codes,
         "roles": roles,
         "locations": locations,
@@ -1117,7 +1264,19 @@ def compute_anchor_details(finding, target_spec):
     snippet_norm = normalize_text(snippet)
     combined = f"{title_norm} {snippet_norm} {url_norm} {value_norm}"
 
-    matched_quals, qual_weight = _match_qualifiers(combined, qualifiers)
+    birth_dates = set(target_spec.get("birth_dates") or [])
+    if target_spec.get("birth_date"):
+        birth_dates.add(str(target_spec["birth_date"]))
+    ordinary_qualifiers = [q for q in qualifiers if q.get("type") != "birth_date"]
+    matched_quals, qual_weight = _match_qualifiers(combined, ordinary_qualifiers)
+    matched_birth_dates = birth_dates & _contextual_birth_dates(title, value, snippet, url)
+    for qualifier in qualifiers:
+        if qualifier.get("type") == "birth_date" and qualifier.get("value") in matched_birth_dates:
+            if qualifier["value"] not in matched_quals:
+                matched_quals.append(qualifier["value"])
+                qual_weight += float(qualifier.get("weight", 1.0))
+    qual_weight = round(qual_weight, 4)
+    birth_date_missing = bool(birth_dates) and not matched_birth_dates
     qual = []
 
     # 1. Cible de type Domaine (exemple.fr)
@@ -1197,12 +1356,27 @@ def compute_anchor_details(finding, target_spec):
         n_q = len(matched_quals)
 
         if full_in_title or (kind == "username" and core_norm == value_norm):
+            if birth_date_missing:
+                return {
+                    "score": 0.74,
+                    "qual_tags": ["qual:phrase_match", "qual:birth_date_missing"],
+                    "matched_qualifiers": matched_quals,
+                    "core_matched": True,
+                }
             qual.extend(["qual:phrase_match", "qual:exact_anchor"])
             score = min(1.00, 0.94 + min(0.06, qual_weight * 0.03))
             return {"score": round(score, 4), "qual_tags": sorted(set(qual)), "matched_qualifiers": matched_quals, "core_matched": True}
 
         if core_in_slug or core_in_title:
             qual.append("qual:phrase_match")
+            if birth_date_missing:
+                qual.append("qual:birth_date_missing")
+                return {
+                    "score": 0.74 if core_in_slug else 0.70,
+                    "qual_tags": sorted(set(qual)),
+                    "matched_qualifiers": matched_quals,
+                    "core_matched": True,
+                }
             if not has_qualifiers:
                 # Requête simple ("Prénom Nom") sans qualificateur additionnel
                 if core_in_slug:
@@ -1222,6 +1396,8 @@ def compute_anchor_details(finding, target_spec):
 
         if core_in_snippet:
             qual.append("qual:phrase_match")
+            if birth_date_missing:
+                qual.append("qual:birth_date_missing")
             if has_qualifiers and n_q >= 1:
                 qual.append("qual:context_match")
                 # Anti-faux-positifs : un match en snippet seul reste sous le seuil `family:direct`
