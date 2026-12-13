@@ -11,7 +11,8 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources && \
       > /etc/apt/sources.list && \
     apt-get -o Acquire::Check-Valid-Until=false update && \
     apt-get install -y --no-install-recommends tor=0.4.9.11-0+deb12u1 netcat-openbsd=1.219-1 ca-certificates=20250419~deb12u2 && \
-    rm -rf /var/lib/apt/lists/* && \
+    rm -rf /var/lib/apt/lists/* /var/cache/fontconfig/* /var/cache/ldconfig/* && \
+    rm -f /var/log/alternatives.log /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log && \
     mkdir -p /etc/tor /var/lib/tor && \
     printf "SocksPort 0.0.0.0:9050\nControlPort 0.0.0.0:9051\nCookieAuthentication 0\nMaxCircuitDirtiness 60\nDataDirectory /tmp/tor-data\nAvoidDiskWrites 1\nClientOnly 1\nLog notice stdout\n" > /etc/tor/torrc && \
     chown -R debian-tor:debian-tor /var/lib/tor /etc/tor/torrc

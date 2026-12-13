@@ -25,17 +25,27 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources && \
       zlib1g-dev=1:1.2.13.dfsg-1+deb12u1 \
       libffi-dev=3.4.4-1 \
       libssl-dev=3.0.22-1~deb12u2 && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /var/cache/fontconfig/* /var/cache/ldconfig/* && \
+    rm -f /var/log/alternatives.log /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log
 
 WORKDIR /opt/spiderfoot
 
-ARG SPIDERFOOT_COMMIT=0f815a203afebf05c98b605dba5cf0475a0ee5fd
 COPY requirements.lock /tmp/requirements.lock
 RUN git init /opt/spiderfoot && \
     git -C /opt/spiderfoot remote add origin https://github.com/smicallef/spiderfoot.git && \
-    git -C /opt/spiderfoot fetch --depth 1 origin "${SPIDERFOOT_COMMIT}" && \
-    git -C /opt/spiderfoot checkout --detach FETCH_HEAD && \
-    pip install --no-cache-dir --no-compile --require-hashes --only-binary=:all: -r /tmp/requirements.lock && \
+    git -C /opt/spiderfoot fetch --depth 1 origin 0f815a203afebf05c98b605dba5cf0475a0ee5fd && \
+    git -C /opt/spiderfoot checkout --detach FETCH_HEAD
+
+RUN printf '%s\n' '--index-url https://pypi.org/simple' > /tmp/build-requirements.lock && \
+    awk ' \
+      /^(setuptools|wheel)==/ { include=1; print; next } \
+      include && /^ / { print; next } \
+      { include=0 } \
+    ' /tmp/requirements.lock >> /tmp/build-requirements.lock && \
+    pip install --no-cache-dir --no-compile --no-deps --require-hashes --only-binary=:all: -r /tmp/build-requirements.lock && \
+    rm /tmp/build-requirements.lock
+
+RUN pip install --no-cache-dir --no-compile --no-build-isolation --require-hashes -r /tmp/requirements.lock && \
     rm /tmp/requirements.lock
 
 RUN mkdir -p "${SPIDERFOOT_DATA}" "${SPIDERFOOT_LOGS}" "${SPIDERFOOT_CACHE}"

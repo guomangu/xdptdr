@@ -22,7 +22,8 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources && \
       tesseract-ocr-fra=1:4.1.0-2 \
       tesseract-ocr-eng=1:4.1.0-2 \
       ca-certificates=20250419~deb12u2 && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /var/cache/fontconfig/* /var/cache/ldconfig/* && \
+    rm -f /var/log/alternatives.log /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log
 
 WORKDIR /opt/forensics
 COPY common /opt/forensics/common

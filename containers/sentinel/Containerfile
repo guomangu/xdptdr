@@ -1,11 +1,43 @@
-# Image Sentinel dVPN basée sur le client CLI officiel Sentinel (GHCR)
-# Enrichie avec curl et Python 3 pour l'interface graphique Web locale (port 3845)
-FROM ghcr.io/sentinel-official/sentinel-dvpncli:latest
+# The official v5.0.0 runtime is Alpine 3.24. Python's complete package
+# closure is pinned by version and SHA-256; apk verifies each Alpine signature.
+FROM ghcr.io/sentinel-official/sentinel-dvpncli:v5.0.0@sha256:53c46ff4f99924307eb5618b5b56a74b7e6f69d3796ddea8ff66d5ae5ff99c6b
 
-RUN apk add --no-cache \
-    curl \
-    python3 \
-    ca-certificates
+ARG TARGETARCH
+COPY apk.lock /tmp/apk.lock
+
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) apk_arch=x86_64 ;; \
+      arm64) apk_arch=aarch64 ;; \
+      *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /tmp/apks; \
+    set --; \
+    while read -r lock_arch package version sha256; do \
+      case "${lock_arch:-}" in ''|\#*) continue ;; esac; \
+      if [ "${lock_arch}" = "${apk_arch}" ]; then \
+        filename="${package}-${version}.apk"; \
+        artifact="/tmp/apks/${filename}"; \
+        /bin/busybox wget -q -O "${artifact}" "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/${apk_arch}/${filename}"; \
+        printf '%s  %s\n' "${sha256}" "${artifact}" | /bin/busybox sha256sum -c -; \
+        set -- "$@" "${artifact}"; \
+      fi; \
+    done < /tmp/apk.lock; \
+    [ "$#" -gt 0 ] || { echo "No APK lock entries for ${apk_arch}" >&2; exit 1; }; \
+    apk add --no-network "$@"; \
+    rm -f /var/log/apk.log; \
+    rm -rf /tmp/apks /tmp/apk.lock
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    SENTINEL_WEB_PORT=3845
+
+# The web UI only invokes curl for an HTTP(S) GET and the local healthcheck.
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    '[ "$#" -eq 4 ] && [ "$1" = "-fsS" ] && [ "$2" = "--max-time" ] || exit 2' \
+    'exec python3 -c "import sys,urllib.request; r=urllib.request.urlopen(sys.argv[1],timeout=float(sys.argv[2])); sys.stdout.buffer.write(r.read())" "$4" "$3"' \
+    > /usr/local/bin/curl && chmod 0755 /usr/local/bin/curl
 
 WORKDIR /opt/sentinel-webui
 COPY webui.py /opt/sentinel-webui/webui.py

@@ -20,7 +20,11 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources && \
       chromium=156.0.8078.149-1~deb12u1 \
       ca-certificates=20250419~deb12u2 \
       fonts-liberation=1:1.07.4-11 && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /var/cache/fontconfig/* /var/cache/ldconfig/* && \
+    rm -f /var/log/alternatives.log /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log && \
+    rm -f /etc/machine-id /var/lib/dbus/machine-id && \
+    touch /etc/machine-id && chmod 0444 /etc/machine-id && \
+    mkdir -p /var/lib/dbus && ln -s /etc/machine-id /var/lib/dbus/machine-id
 
 WORKDIR /opt/renderer
 COPY common /opt/renderer/common

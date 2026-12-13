@@ -409,12 +409,12 @@ provision_containers() {
         fi
     fi
 
-    # 2. Sentinel dVPN (basé sur ghcr.io/sentinel-official/sentinel-dvpncli:latest + Web UI)
+    # 2. Sentinel dVPN (ghcr.io/sentinel-official/sentinel-dvpncli:v5.0.0 épinglé + Web UI)
     if should_build_local "${IMG_SENTINEL}" "${SCRIPT_DIR}/containers/sentinel" "${force_rebuild}" "${offline_archives}"; then
         info "Construction de l'image Sentinel dVPN + Web UI (${IMG_SENTINEL})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_SENTINEL}" \
             -f "${SCRIPT_DIR}/containers/sentinel/Containerfile" \
@@ -428,7 +428,7 @@ provision_containers() {
         info "Construction de l'image SpiderFoot OSINT (${IMG_SPIDERFOOT})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_SPIDERFOOT}" \
             -f "${SCRIPT_DIR}/containers/spiderfoot/Containerfile" \
@@ -442,7 +442,7 @@ provision_containers() {
         info "Construction de l'interface centrale OSINT Hub (${IMG_HUB})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_HUB}" \
             -f "${SCRIPT_DIR}/containers/hub/Containerfile" \
@@ -456,7 +456,7 @@ provision_containers() {
         info "Construction du micro-conteneur SOCMINT (${IMG_SOCMINT})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_SOCMINT}" \
             -f "${SCRIPT_DIR}/containers/socmint/Containerfile" \
@@ -470,7 +470,7 @@ provision_containers() {
         info "Construction du micro-conteneur Headless Renderer (${IMG_RENDERER})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_RENDERER}" \
             -f "${SCRIPT_DIR}/containers/renderer/Containerfile" \
@@ -484,7 +484,7 @@ provision_containers() {
         info "Construction du micro-conteneur Document Forensics (${IMG_FORENSICS})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_FORENSICS}" \
             -f "${SCRIPT_DIR}/containers/forensics/Containerfile" \
@@ -498,7 +498,7 @@ provision_containers() {
         info "Construction du micro-conteneur Tor-over-VPN (${IMG_TOR})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_TOR}" \
             -f "${SCRIPT_DIR}/containers/tor/Containerfile" \
@@ -512,7 +512,7 @@ provision_containers() {
         info "Construction du micro-conteneur Dark Web (${IMG_DARKWEB})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_DARKWEB}" \
             -f "${SCRIPT_DIR}/containers/darkweb/Containerfile" \
@@ -526,7 +526,7 @@ provision_containers() {
         info "Construction du micro-conteneur NetRecon (${IMG_NETRECON})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
-        podman build --format docker "${build_flags[@]}" \
+        podman build --format docker --timestamp 0 "${build_flags[@]}" \
             --label "io.xdptdr.build-context-sha256=${BUILD_CONTEXT_FINGERPRINT}" \
             -t "${IMG_NETRECON}" \
             -f "${SCRIPT_DIR}/containers/netrecon/Containerfile" \
