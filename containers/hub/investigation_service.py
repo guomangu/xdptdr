@@ -120,6 +120,56 @@ def summarize_search_outcome(result_count, executed_count, errors=None, unrespon
     return "results" if result_count else "no_results"
 
 
+def summarize_enrichment_status(
+    pending_enrichments=None,
+    errors=None,
+    upstream_incomplete=None,
+    upstream_degraded=False,
+):
+    """Construit un état pur des enrichissements encore actifs ou incomplets."""
+    def as_items(value):
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            return [value]
+        if isinstance(value, (str, bytes)):
+            return [value]
+        try:
+            return list(value)
+        except TypeError:
+            return [value]
+
+    pending = []
+    seen_pending = set()
+    for task in as_items(pending_enrichments):
+        if isinstance(task, dict):
+            name = str(task.get("name") or "").strip()
+        else:
+            name = str(task or "").strip()
+        if name and name not in seen_pending:
+            seen_pending.add(name)
+            pending.append(name)
+
+    local_errors = as_items(errors)
+    upstream_items = as_items(upstream_incomplete)
+    if local_errors or upstream_degraded:
+        status = "degraded"
+    elif pending:
+        status = "pending"
+    else:
+        status = "complete"
+
+    incomplete = list(local_errors)
+    incomplete.extend(upstream_items)
+    incomplete.extend({"name": name, "status": "pending"} for name in pending)
+    return {
+        "enrichment_status": status,
+        "enrichment_incomplete": status != "complete",
+        "pending_enrichments": pending,
+        "incomplete_enrichments": incomplete,
+    }
+
+
 def extract_entities(results: list) -> dict:
     emails = set()
     domains = set()
