@@ -107,6 +107,11 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 "error": "run_external_enrichments doit être un booléen.",
             }, status=400)
             return True
+        if body.get("run_searxng", True) and searxng_engines:
+            engine_error = A.searxng_engine_selection_error(searxng_engines)
+            if engine_error:
+                handler._send_json({"ok": False, "error": engine_error}, status=503)
+                return True
         inv_id_req = str(body.get("inv_id", "")).strip()
         append_tokens = body.get("append_tokens")
         if not isinstance(append_tokens, list):

@@ -72,6 +72,9 @@ _ACTIVITY_LOG = []
 _VPN_ROTATE_LOCK = threading.Lock()
 _LAST_VPN_ROTATE_TS = 0.0
 _SEARX_EMPTY_STREAK = 0
+_SEARXNG_ENGINE_CONFIG_LOCK = threading.Lock()
+_SEARXNG_ENGINE_CONFIG_CACHE_TTL = 10.0
+_SEARXNG_ENGINE_CONFIG_CACHE = {"url": "", "expires_at": 0.0, "engines": None}
 # Capability éphémère, limitée au processus, pour les callbacks SOCMINT internes.
 SOCMINT_CALLBACK_TOKEN = secrets.token_urlsafe(32)
 
@@ -112,6 +115,109 @@ _SUPPORTED_ACTIONS = frozenset({
     "socmint", "forensics", "triage_set", "triage_reject_source",
     "confirm_term", "reject_term", "unreject_term",
 })
+
+
+def reset_searxng_engine_config_cache():
+    """Vide le cache process-local de disponibilité SearXNG (utile aussi pour les tests)."""
+    with _SEARXNG_ENGINE_CONFIG_LOCK:
+        _SEARXNG_ENGINE_CONFIG_CACHE.update({"url": "", "expires_at": 0.0, "engines": None})
+
+
+def _configured_searxng_engines(force_refresh=False):
+    """Charge les noms et états actifs depuis le endpoint local `/config`.
+
+    La réponse ne contient pas les clés des moteurs. Un moteur n'est considéré
+    sélectionnable que si SearXNG l'a chargé et expose `enabled: true`.
+    """
+    now = time.monotonic()
+    with _SEARXNG_ENGINE_CONFIG_LOCK:
+        cache = _SEARXNG_ENGINE_CONFIG_CACHE
+        if (
+            not force_refresh
+            and cache.get("url") == SEARXNG_URL
+            and cache.get("engines") is not None
+            and now < cache.get("expires_at", 0.0)
+        ):
+            return dict(cache["engines"]), ""
+
+        try:
+            response = http_json(
+                f"{SEARXNG_URL.rstrip('/')}/config",
+                headers={"X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"},
+                timeout=5,
+            )
+        except Exception:
+            response = None
+        payload = response.get("json") if isinstance(response, dict) and response.get("ok") else None
+        entries = payload.get("engines") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            # Ne pas mettre en cache une erreur de configuration : la prochaine
+            # requête pourra reprendre après le démarrage/rétablissement SearXNG.
+            return None, "Impossible de vérifier les moteurs actifs dans SearXNG (/config indisponible)."
+
+        configured = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("name")
+            if isinstance(name, str) and name.strip():
+                configured[name.strip()] = entry.get("enabled") is True
+        _SEARXNG_ENGINE_CONFIG_CACHE.update({
+            "url": SEARXNG_URL,
+            "expires_at": now + _SEARXNG_ENGINE_CONFIG_CACHE_TTL,
+            "engines": configured,
+        })
+        return dict(configured), ""
+
+
+def searxng_engine_selection_error(engine_names, force_refresh=False):
+    """Retourne une erreur sans secret si un moteur demandé n'est pas actif.
+
+    Cette prévalidation empêche SearXNG de remplacer une sélection composée
+    uniquement de moteurs inactifs par les moteurs de catégorie `general`.
+    """
+    try:
+        selected = investigation_service.validate_searxng_engines(engine_names)
+    except ValueError as exc:
+        return str(exc)
+    if not selected:
+        return None
+    configured, error = _configured_searxng_engines(force_refresh=force_refresh)
+    if error:
+        return error
+    inactive = [name for name in selected if configured.get(name) is not True]
+    if inactive:
+        return "Moteur(s) SearXNG absent(s) ou inactif(s): " + ", ".join(inactive)
+    return None
+
+
+def filter_searxng_results_for_engines(results, engine_names):
+    """Garde seulement les résultats attribués à des moteurs explicitement sélectionnés.
+
+    Les résultats sans provenance ou agrégés depuis un moteur supplémentaire sont
+    rejetés, car leur attribution stricte ne peut pas être prouvée.
+    """
+    allowed = set(engine_names or [])
+    kept, rejected = [], 0
+    for item in results if isinstance(results, list) else []:
+        if not isinstance(item, dict):
+            rejected += 1
+            continue
+        names = item.get("engines") or []
+        if isinstance(names, str):
+            names = [name.strip() for name in names.split(",") if name.strip()]
+        elif not isinstance(names, (list, tuple, set)):
+            names = []
+        else:
+            names = list(names)
+        if item.get("engine"):
+            names.append(item["engine"])
+        sources = {str(name).strip() for name in names if str(name).strip()}
+        if not sources or not sources.issubset(allowed):
+            rejected += 1
+            continue
+        kept.append(item)
+    return kept, rejected
 
 
 def _canonical_action_target(action, payload):
@@ -662,11 +768,50 @@ def searxng_search(
     allow_vpn_rotate=True,
 ):
     global _SEARX_EMPTY_STREAK
+    selected_engines = []
+    if engines:
+        raw_engines = (
+            [part.strip() for part in engines.split(",")]
+            if isinstance(engines, str)
+            else list(engines) if isinstance(engines, (list, tuple)) else None
+        )
+        try:
+            if raw_engines is None or not raw_engines:
+                raise ValueError("searxng_engines doit contenir au moins un moteur lorsqu'il est explicite.")
+            selected_engines = investigation_service.validate_searxng_engines(raw_engines)
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "query": query, "results": [], "error": str(exc)}
+
+        selection_error = searxng_engine_selection_error(selected_engines)
+        if selection_error:
+            return {
+                "ok": False,
+                "query": query,
+                "results": [],
+                "error": selection_error,
+                "selection_error": selection_error,
+            }
+        engines = investigation_service.format_searxng_engines(selected_engines)
+
     if not force_refresh:
         cached = vault.get_cached_call("searxng", query, categories, engines, inv_id=inv_id or None)
         if cached is not None:
-            log_activity("cache", f"[CACHE] searxng '{query[:60]}' -> {cached.get('count', 0)} résultat(s) (0 ms)")
-            return cached
+            if selected_engines:
+                filtered, rejected = filter_searxng_results_for_engines(
+                    cached.get("results"), selected_engines,
+                )
+                if rejected:
+                    # Les anciennes entrées peuvent contenir un fallback général
+                    # sous une clé de sélection. Ne les expose pas : traite-les
+                    # comme un cache miss et exécute uniquement la sélection validée.
+                    cached = None
+                else:
+                    cached = dict(cached)
+                    cached["results"] = filtered
+                    cached["count"] = len(filtered)
+            if cached is not None:
+                log_activity("cache", f"[CACHE] searxng '{query[:60]}' -> {cached.get('count', 0)} résultat(s) (0 ms)")
+                return cached
 
     params = {"q": query, "format": "json"}
     if categories and not engines:
@@ -700,6 +845,14 @@ def searxng_search(
         }
 
     items = res["json"].get("results", [])
+    selection_error = ""
+    rejected_results = 0
+    if selected_engines:
+        items, rejected_results = filter_searxng_results_for_engines(items, selected_engines)
+        if rejected_results:
+            selection_error = (
+                f"SearXNG a renvoyé {rejected_results} résultat(s) sans provenance autorisée; ils ont été écartés."
+            )
     unresponsive = res["json"].get("unresponsive_engines", [])
 
     if _is_searx_saturated(res, items, unresponsive):
@@ -756,7 +909,9 @@ def searxng_search(
         "results": cleaned,
         "unresponsive_engines": unresponsive,
     }
-    if cleaned:
+    if selection_error:
+        result["selection_error"] = selection_error
+    if cleaned or selection_error:
         vault.put_cached_call("searxng", result, len(cleaned), query, categories, engines, inv_id=inv_id or None)
     return result
 
@@ -935,6 +1090,10 @@ def run_unified_searxng(
                 for engine in requested_engines or ["searxng"]:
                     _record_engine(engine, "error", sr.get("error") or "search request failed")
                 continue
+            if sr.get("selection_error"):
+                errors.append(f"{q}: {sr['selection_error']}")
+                for engine in requested_engines:
+                    _record_engine(engine, "error", sr["selection_error"])
             raw_items = sr.get("results") or []
             failed_engines = _unresponsive_items(sr.get("unresponsive_engines") or [])
             unresponsive_engines.extend(failed_engines)
@@ -1083,6 +1242,7 @@ def run_delta_searxng(
         [] if searxng_engines is None else searxng_engines
     )
     selected_engines = investigation_service.format_searxng_engines(searxng_engines)
+    requested_engines = list(searxng_engines)
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
     all_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(full_target, inv_id=inv_id), preset=preset), full_target)
     norm_tokens = [taxonomy.normalize_text(t) for t in append_tokens]
@@ -1127,6 +1287,13 @@ def run_delta_searxng(
             engine_status.setdefault("searxng", {"status": "degraded", "queries": 0, "results": 0})
             engine_status["searxng"]["queries"] += 1
             continue
+        if sr.get("selection_error"):
+            errors.append(f"{q}: {sr['selection_error']}")
+            for name in requested_engines:
+                status = engine_status.setdefault(name, {"status": "degraded", "queries": 0, "results": 0})
+                status["status"] = "degraded"
+                status["queries"] += 1
+                status.setdefault("details", []).append(str(sr["selection_error"])[:240])
         raw_items = sr.get("results") or []
         raw_unresponsive = sr.get("unresponsive_engines") or []
         if raw_unresponsive:
@@ -2637,6 +2804,10 @@ def perform_investigation(
         )
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
+    if run_searx and searxng_engines:
+        engine_error = searxng_engine_selection_error(searxng_engines)
+        if engine_error:
+            return {"ok": False, "error": engine_error, "search_status": "degraded"}
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
     existing_inv = None
     incremental = False
@@ -3474,6 +3645,10 @@ def dispatch_mcp(payload, actor="mcp_agent"):
                 "ok": False,
                 "error": "run_external_enrichments doit être un booléen.",
             }
+        if run_searx and searxng_engines:
+            engine_error = searxng_engine_selection_error(searxng_engines)
+            if engine_error:
+                return {"ok": False, "error": engine_error}
         return perform_investigation(
             target=str(args.get("target", "")),
             preset=str(args.get("dork_preset", "general")),

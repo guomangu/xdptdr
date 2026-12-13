@@ -3,6 +3,16 @@
 # ==============================================================================
 use_default_settings: true
 
+# Moteurs sans clé nécessaires aux sélections strictes de l'API.
+# Les clés éventuelles des moteurs API restent gérées séparément par SearXNG.
+engines:
+  - name: mojeek
+    inactive: false
+    disabled: false
+  - name: startpage
+    inactive: false
+    disabled: false
+
 general:
   instance_name: "OSINT SearXNG (Sentinel dVPN)"
   enable_metrics: false
