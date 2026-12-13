@@ -44,12 +44,14 @@ class TestVaultIntegrity(unittest.TestCase):
         self.assertIn("SHARES_AVATAR", rel_types)
 
     def test_call_cache_and_hmac_seal(self):
+        # Cache global explicite; un scope omis reste en échec fermé.
         self.assertIsNone(self.vault.get_cached_call("searxng", "hello", "general", ""))
-        self.vault.put_cached_call("searxng", {"ok": True, "count": 1, "results": [{"title": "Hi"}]}, 1, "hello", "general", "")
-        hit = self.vault.get_cached_call("searxng", "HELLO", "general", "")
+        self.vault.put_cached_call("searxng", {"ok": True, "count": 1, "results": [{"title": "Hi"}]}, 1, "hello", "general", "", inv_id="")
+        self.assertIsNone(self.vault.get_cached_call("searxng", "HELLO", "general", ""))
+        hit = self.vault.get_cached_call("searxng", "HELLO", "general", "", inv_id="")
         self.assertTrue(hit and hit["cached"])
 
-        seal = self.vault.seal_export_content(b"rapport osint test", vpn_ip="1.2.3.4", target="exemple.fr")
+        seal = self.vault.seal_export_content(b"rapport osint test", vpn_ip="192.0.2.8", target="directory.example.invalid")
         self.assertEqual(len(seal["sha256"]), 64)
         self.assertEqual(len(seal["hmac_seal"]), 64)
         self.assertIn("HMAC-SEAL", seal["block"])

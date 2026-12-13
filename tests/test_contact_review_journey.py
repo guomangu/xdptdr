@@ -1,6 +1,8 @@
 """Synthetic regression tests for source-linked human review of contact candidates."""
 
 import importlib
+import io
+import json
 import os
 import sys
 import tempfile
@@ -83,18 +85,24 @@ class ContactReviewTestBase(unittest.TestCase):
     def _make_handler(self, path, body=None):
         sent = {}
         app = self.app
+        raw_body = json.dumps(body or {}).encode("utf-8") if body is not None else b""
+        origin = f"http://localhost:{app.HUB_PORT}"
 
         class FakeHandler(app.HubHandler):
             def _send_json(self, payload, status=200):
                 sent["payload"] = payload
                 sent["status"] = status
 
-            def _read_json_body(self):
-                return body or {}
-
         handler = FakeHandler.__new__(FakeHandler)
         handler.path = path
-        handler.headers = {}
+        handler.headers = {
+            "Host": f"localhost:{app.HUB_PORT}",
+            "Origin": origin,
+            "Content-Type": "application/json",
+            "Content-Length": str(len(raw_body)),
+        }
+        handler.rfile = io.BytesIO(raw_body)
+        handler.client_address = ("127.0.0.1", 49152)
         sent["handler"] = handler
         return sent
 
