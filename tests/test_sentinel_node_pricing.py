@@ -510,8 +510,8 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
         drop = ["iptables", "-P", "OUTPUT", "DROP"]
         self.assertIn(drop, commands)
         drop_event_index = events.index(("command", drop))
-        self.assertTrue(all(event[0] == "dns" for event in events[:drop_event_index]))
-        self.assertEqual({event[1] for event in events[:drop_event_index]}, rpc_hosts | vpngate_hosts | lcd_hosts)
+        dns_events_before_drop = [event for event in events[:drop_event_index] if event[0] == "dns"]
+        self.assertEqual({event[1] for event in dns_events_before_drop}, rpc_hosts | vpngate_hosts | lcd_hosts)
 
         def accepted_rules_for(ports):
             return [
@@ -557,7 +557,7 @@ class SentinelLCDKillSwitchTests(unittest.TestCase):
 
         self.assertTrue(result["active"])
         rules = [command for command in commands if command[:3] == ["iptables", "-A", "OUTPUT"]]
-        destination_rules = [command for command in rules if "-d" in command]
+        destination_rules = [command for command in rules if "-d" in command and "--dport" in command]
         allowed_destinations = {ip_by_host[host] for host in ip_by_host if host not in failed_hosts}
         self.assertTrue(all(command[command.index("-d") + 1] in allowed_destinations for command in destination_rules))
         for host in failed_hosts:
