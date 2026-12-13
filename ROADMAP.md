@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T20:09:59+01:00_
+_Dernière mise à jour : 2026-12-13T20:11:59+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T20:09:59+01:00)
-  - La pagination ne rejette plus le `total` contradictoire non demandé; le correctif est testé. Reprendre le scan réel et sa continuation éventuelle, avec compteurs seulement. Aucun nœud connecté ou donnée personnelle dans cette étape.
+- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T20:11:59+01:00)
+  - Le scan par curseur a inspecté 200 nœuds et confirmé un candidat gratuit explicite, sans exposer son identifiant. Prochaine étape: valider un runtime isolé, le tunnel et le kill switch avant d’envoyer toute requête personnelle. Aucun nœud n’a encore été connecté.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
@@ -32,8 +32,8 @@ _Dernière mise à jour : 2026-12-13T20:09:59+01:00_
   - Une exécution réelle de query_nodes(free_only=True) a inspecté 100 nœuds actifs et renvoyé uniquement le résumé filtré: status=no_verified_free_nodes, verified_free_node_count=0, unknown_price_count=0, truncated=true. Cela ne permet pas de conclure sur l’annuaire entier. Aucun nœud connecté, aucune donnée d’identité, aucun appel Hub/SearXNG. Le parseur échouant sur des décimaux extrêmes a été durci: valeurs trop longues à rendre sont maintenant unknown; ajout d’un compteur numérique pour éviter de parser le texte des lignes. Validations main: tests Sentinel 27/27, CI 188/188, py_compile, bash -n et git diff --check passent.
 - [x] **Phase 2i — Continuer les scans Sentinel par curseur borné** (`DONE` — 2026-12-13T19:20:53+01:00)
   - API catalogue et relay Hub étendus avec curseurs opaques à usage unique, conservés en mémoire 30 minutes (maximum 1024), liés au fournisseur, protégés contre rejeu, invalidité, incohérence et erreurs de page; chaque appel reste limité à 100 nœuds en pages de 10. Les réponses d’erreur et journaux ne révèlent pas les curseurs ni la sortie brute. Tests Sentinel 36/36, Hub proxy 3/3, CI 197/197, py_compile et diff-check passent. Aucun scan live, appel Hub/SearXNG ou connexion de nœud. Limite: les curseurs sont invalidés au redémarrage du service.
-- [ ] **Phase 2j — Scanner le segment Sentinel suivant** (`IN_PROGRESS` — 2026-12-13T20:09:59+01:00)
-  - Condition de reprise satisfaite: le parseur ignore désormais `pagination.total` tant que count_total n’est pas demandé; next_key pilote le cursor et les pages pleines ambiguës restent fail-closed. Exécuter un seul scan réel, puis une continuation seulement si succès tronqué et curseur présent. Rapport scalaires seulement; arrêter sans retry si une erreur survient. Aucun Hub/SearXNG, donnée personnelle ou nœud connecté.
+- [x] **Phase 2j — Scanner le segment Sentinel suivant** (`DONE` — 2026-12-13T20:11:59+01:00)
+  - Le scan réel intégré et une continuation unique ont inspecté 200 nœuds au total. Premier segment: 100, aucun gratuit vérifié, aucun tarif inconnu, curseur présent. Continuation: 100, un nœud gratuit explicitement tarifé zéro, aucun tarif inconnu, curseur présent. Aucun identifiant, adresse, output brut ou cursor affiché; aucun nœud connecté ou donnée personnelle. Aucun troisième appel.
 - [x] **Phase 2k — Ajouter un diagnostic fail-closed des erreurs LCD** (`DONE` — 2026-12-13T19:35:31+01:00)
   - Les erreurs Sentinel renvoient uniquement une catégorie de l’enum fermée; les exceptions locales deviennent internal_error. Le relay Hub reconstruit les erreurs, omet les catégories upstream inconnues et retire tout champ amont non autorisé. Tests ciblés 43/43, CI 199/199, py_compile et git diff-check passent. Aucun appel réseau live ni recherche d’identité.
 - [x] **Phase 2l — Diagnostiquer la réponse LCD sans exposer de valeurs** (`DONE` — 2026-12-13T19:43:51+01:00)
@@ -48,3 +48,5 @@ _Dernière mise à jour : 2026-12-13T20:09:59+01:00_
   - GET unique vers Validatus, limit=10/offset=0: HTTP 200 application/json; clés de premier niveau nodes,pagination; nodes_count=10; pagination next_key:string non vide et total:string de valeur numérique 0. Le total contradictoire confirme la cause du rejet interne; la doc officielle indique que total ne doit être demandé qu’avec count_total. Aucun node/address/remote/prix/cursor ou JSON brut divulgué; pas de retry/fallback/code modifié dans ce jalon.
 - [x] **Phase 2q — Ignorer le total LCD non sollicité** (`DONE` — 2026-12-13T20:09:59+01:00)
   - Le parseur ne lit/valide/stocke plus pagination.total car count_total n’est pas demandé. next_key pilote la continuation; l’offset sert de repli dans le segment et une page pleine au plafond sans key échoue fermé. Tests Sentinel/Hub 50/50, CI 206/206, py_compile et diff-check passent. Aucun appel live.
+- [ ] **Phase 2r — Vérifier tunnel et kill switch dans un runtime isolé** (`IN_PROGRESS` — 2026-12-13T20:11:59+01:00)
+  - Avant toute recherche d’identité, confirmer qu’un runtime conteneur isolé peut démarrer avec l’interface TUN/NET_ADMIN, que le kill switch `OUTPUT DROP` bloque réellement les sorties hors VPN, que le tunnel Sentinel est établi et que seule la route tunnel atteint le réseau. Utiliser uniquement des checks de connectivité sans identité et les checks IP/route/DNS; ne jamais lancer le moteur OSINT. Si le runtime isolé ne peut pas être créé, ne pas tenter de connexion; documenter le blocage et sa condition de reprise.
