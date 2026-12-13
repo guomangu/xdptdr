@@ -207,9 +207,15 @@ class TestNamePhraseSearch(unittest.TestCase):
             {"title": "Anguenot Guillaume - profil", "url": "https://b.fr", "content": "Anguenot Guillaume, Colmar"},
         ], "entities": {}}
         res = app.run_unified_searxng("anguenot guillaume colmar")
-        self.assertEqual(res["dropped_name_collisions"], 1)
-        self.assertEqual(res["count"], 1)
-        self.assertEqual(res["results"][0]["title"], "Anguenot Guillaume - profil")
+        self.assertEqual(res["dropped_name_collisions"], 0)
+        self.assertEqual(res["count"], 2)
+        by_title = {item["title"]: item for item in res["results"]}
+        self.assertEqual(
+            by_title["Guillaume seul"]["identity_match"], "ambiguous"
+        )
+        self.assertEqual(
+            by_title["Anguenot Guillaume - profil"]["identity_match"], "name_match"
+        )
 
 
 class TestValidatedTagsOrdering(unittest.TestCase):
