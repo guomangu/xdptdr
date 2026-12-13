@@ -54,7 +54,23 @@ Les six services de support (SOCMINT, Renderer, Forensics, Tor, Darkweb et NetRe
 - Les healthchecks Compose sondent : Sentinel sur TCP `3845`, Hub sur `GET /`, SOCMINT/Renderer/Forensics sur `GET /health`, SpiderFoot sur `/scanlist`, SearXNG et ArchiveBox sur `/`, Tor sur TCP SOCKS `9050`, Darkweb sur `/health` (qui vérifie aussi le SOCKS Tor) et NetRecon sur `/health`.
 - Les services qui partagent `network_mode: service:sentinel-dvpn` attendent que Sentinel soit healthy; SpiderFoot attend aussi SearXNG, et Darkweb attend Tor. Le healthcheck TCP de Sentinel vérifie que son interface répond; il ne garantit pas qu’un tunnel VPN est connecté. Pour l’état du tunnel, consultez l’API Sentinel locale `http://127.0.0.1:3845/api/status`; le Hub fournit séparément son instantané de santé des services via `/api/health`. La santé d’un service ne garantit pas la disponibilité de ses sources externes.
 - Pour les neuf images locales, le script calcule une empreinte SHA-256 déterministe des chemins triés, types, permissions et contenus (la cible pour un lien symbolique), puis l’enregistre sous le label `io.xdptdr.build-context-sha256`. En cas de différence avec le contexte courant, l’image est reconstruite et le conteneur associé recréé; cette décision ne dépend pas des dates de modification des fichiers.
-- Cette empreinte ne rend pas les builds bit à bit reproductibles : SearXNG, ArchiveBox et Portainer utilisent le tag amont `latest`, et des références de base, paquets et dépendances restent flottantes (dont la branche SpiderFoot). Aucun digest immuable n’est documenté ici, car aucun n’a été vérifié pour ce lot.
+- L’empreinte couvre les fichiers du projet, tandis que les références OCI externes sont verrouillées séparément par tag de version et digest SHA-256.
+  Les trois images amont sont SearXNG `2026.12.12-24d2ed53d`, ArchiveBox `0.9.77` et Portainer CE `2.45.5`, chacune fixée par digest.
+  Les bases locales ont elles aussi un digest OCI; la matrice détaillée figure dans le guide de développement.
+- Forensics, Renderer, SpiderFoot et Tor utilisent le snapshot Debian officiel `20261212T000000Z`, avec versions exactes et vérification APT des signatures conservée.
+  Les locks Python utilisent des versions exactes et des hashes SHA-256; SpiderFoot est fixé à un commit Git officiel et ses outils de build sont verrouillés.
+  NetRecon conserve `go.mod`/`go.sum`, vérifie les sommes des modules et interdit la modification du manifeste pendant `go install`.
+  Sentinel maintient une liste `apk.lock` de paquets Alpine versionnés et hashés par architecture; APK vérifie en plus les signatures des paquets de l’image de base.
+- `osint-stack.sh` utilise le format Docker et `--timestamp 0` pour les builds locaux.
+  Les neuf images locales ont été construites deux fois sans cache : chaque paire a le même digest de manifest et les mêmes hashes de couches, et les healthchecks Docker sont présents.
+  Les digests des manifests Docker produits par cette vérification figurent dans le guide de développement; ce ne sont pas des artefacts de release.
+- La commande de tests synthétiques est `python3 tests/run_ci.py`.
+  Elle applique des gardes qui limitent le trafic au loopback et SQLite à un répertoire temporaire; elle ne lance pas `compose up` et n’utilise pas les données du déploiement.
+  Les Containerfiles peuvent télécharger uniquement les entrées verrouillées nécessaires au build; ne démarrez pas la stack pour valider une image.
+- Les comparaisons ont été faites avec Podman 5.8.11 rootless, `--network=host` (utilisé seulement pour télécharger les entrées officielles), `--format docker`, `--timestamp 0` et `--no-cache`; aucun service applicatif n’a été démarré.
+  Sentinel a aussi un build arm64 sous QEMU. Les huit autres services locaux ont été vérifiés sur amd64 seulement, même si leurs digests de base OCI couvrent plusieurs architectures.
+  La CI épingle les actions et versions de langage, mais le runner `ubuntu-24.04` reste un label hébergé mutable.
+  Si Alpine retire un APK versionné, son hash empêche une substitution silencieuse et fait échouer le build.
 
 ## 3. Intégrité cryptographique (`SHA-256 + HMAC-SHA256`)
 

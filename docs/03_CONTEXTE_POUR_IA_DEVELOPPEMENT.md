@@ -262,4 +262,56 @@ for f in containers/hub/static/js/*.js; do node --check "$f"; done
 
 Les contextes de build sont définis par `compose.yml` et `osint-stack.sh`. En particulier, Hub, Renderer et Forensics utilisent `containers/` comme contexte afin d’inclure les modules partagés; utilisez le script de déploiement pour éviter un contexte incomplet.
 
-La configuration Compose référence SearXNG, ArchiveBox et Portainer avec le tag amont `latest`, sans digest immuable. Le fingerprint vérifie les sources locales du projet; il ne verrouille ni les octets d’une image amont ni toutes les dépendances téléchargées pendant les builds. Pour une restauration hors-ligne, exportez et transférez les images déjà provisionnées plutôt que de les retélécharger.
+### Entrées de build reproductibles
+
+Les bases des Containerfiles et les trois images amont sont fixées à un tag de version et à un digest OCI SHA-256. Les digests des bases sont des index multi-architecture; le tag aide à identifier la version, le digest détermine les octets demandés.
+
+| Source | Référence verrouillée |
+| :--- | :--- |
+| SearXNG | `docker.io/searxng/searxng:2026.12.12-24d2ed53d@sha256:2c7656ab9a5f6d50783c9345174d126c070de859ac784045b603b90db7effcd0` |
+| ArchiveBox | `docker.io/archivebox/archivebox:0.9.77@sha256:f63170551ec48d7aa087c71e2d093156dbf4b4ed8680e2f97f22483e3bc71e55` |
+| Portainer CE | `docker.io/portainer/portainer-ce:2.45.5@sha256:5511b5ce4f5d40edc4cacb639e1e901cb13483caebbe921fd8b2818bfe556d6a` |
+| Python 3.11 Bookworm | `docker.io/library/python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1` |
+| Python 3.11 Alpine | `docker.io/library/python:3.11.18-alpine3.25@sha256:da9a76d02c65b0c36a747267b4fb1947b7809e36fb777451979671f624980db2` |
+| Python 3.12 Bookworm | `docker.io/library/python:3.12.13-slim-bookworm@sha256:4766d8b510c428e595d74b9cc5bbb2fae8e26316fffb4adc89908d79aacd58a2` |
+| Debian Bookworm slim | `docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
+| Go 1.27.5 Bookworm | `docker.io/library/golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f` |
+| Sentinel dVPN | `ghcr.io/sentinel-official/sentinel-dvpncli:v5.0.0@sha256:53c46ff4f99924307eb5618b5b56a74b7e6f69d3796ddea8ff66d5ae5ff99c6b` |
+
+- **Paquets Debian** : les Containerfiles Forensics, Renderer, SpiderFoot et Tor utilisent l’archive snapshot officielle `20261212T000000Z`; les versions demandées sont exactes et APT conserve sa vérification des signatures et des hashes.
+  Les sources HTTP du snapshot ne désactivent pas cette vérification cryptographique.
+- **Python** : les dépendances applicatives de Darkweb, SOCMINT et SpiderFoot sont épinglées par version et hash SHA-256 dans les locks de build.
+  SpiderFoot est téléchargé depuis son dépôt officiel au commit `0f815a203afebf05c98b605dba5cf0475a0ee5fd`.
+  Ses `setuptools`/`wheel` sont hashés et installés avant les dépendances; pip utilise `--no-build-isolation --require-hashes --no-compile` pour empêcher les dépendances PEP 517 flottantes.
+- **NetRecon** : `go.mod` et `go.sum` verrouillent les modules; le build exécute `go mod download all`, `go mod verify` puis `go install -mod=readonly` avec `GOTOOLCHAIN=local`.
+- **Sentinel** : `containers/sentinel/apk.lock` décrit les versions et SHA-256 des APK pour `x86_64` et `aarch64`.
+  Le build télécharge les artefacts versionnés depuis Alpine v3.24/main, vérifie le hash de chaque fichier et utilise `apk add --no-network`.
+  Les signatures APK sont contrôlées avec les clés de l’image Sentinel verrouillée; le build ne consulte pas d’index apk mutable.
+- **Horodatages d’image** : `osint-stack.sh` construit les images locales en format Docker avec `--timestamp 0`.
+  Les neuf images locales ont chacune été construites deux fois sans cache avec les mêmes entrées verrouillées; pour chaque paire, le digest du manifest et toutes les couches concordent.
+  Les healthchecks Docker ont été conservés.
+
+La vérification rootless a utilisé Podman 5.8.11 et `podman build --pull=always --network=host --format docker --timestamp 0 --no-cache`, avec le contexte Compose prévu.
+`--network=host` a servi uniquement aux téléchargements officiels nécessaires pendant le build; aucun service ou conteneur applicatif n’a été démarré.
+Les digests ci-dessous sont ceux des manifests Docker locaux produits par cette vérification, pas des artefacts de release.
+
+| Image construite | Plateforme vérifiée | Digest du manifest Docker | Couches |
+| :--- | :--- | :--- | ---: |
+| Hub | `linux/amd64` | `sha256:69711c991317cf607b9a363ca737a477e81a42168a69d8755504293cf9003803` | 47 |
+| Forensics | `linux/amd64` | `sha256:088b8e2ad02e5d630f1082431a9f77c96742e465678fe55ab7e2e450f63d0774` | 5 |
+| Tor | `linux/amd64` | `sha256:98c9ca1f25d4b0f7b3ca439959b07e857c2124ccfdf34e21d8e67f45a6307d1f` | 2 |
+| Renderer | `linux/amd64` | `sha256:2d60c4678ba50db87f95ed3d8f4f0418603119babf5f958dc814deabb76bc3f5` | 9 |
+| Sentinel | `linux/amd64` | `sha256:999de9febb30312ebd546365f1fe0a1bb899bbf2af6ca04995b396d9ef8ba4d9` | 12 |
+| Sentinel | `linux/arm64` (QEMU) | `sha256:3ddf0aa7da3dd2710d98263750dd24c39fee8523af8288d5e7208563280adc92` | 12 |
+| SOCMINT | `linux/amd64` | `sha256:c6e49efbb2cb658f81ac7f8ca045d97ffb0c610933ea4c6f7c7b6cd1155c48e9` | 10 |
+| SpiderFoot | `linux/amd64` | `sha256:71dd4d51d829fc31cb0efe417531314de59d99ab78dc50de8bc65cff494fb78e` | 10 |
+| Darkweb | `linux/amd64` | `sha256:6956395631580993f490b82ae5f372dc7754541d9bac940bab201a377f8203fa` | 12 |
+| NetRecon | `linux/amd64` | `sha256:fa78d0f189ff9fec338ebda1f7fad491e451adb2ff75ef19fccd6abea27386ec` | 10 |
+
+Les huit services locaux autres que Sentinel ont seulement été vérifiés sur amd64.
+Les digests OCI de leurs images de base sont multi-architecture, mais cela ne valide pas les builds arm64 de ces services.
+Les actions et versions de langage de la CI sont épinglées, mais son runner utilise le label hébergé mutable `ubuntu-24.04`.
+Les URL APK Sentinel sont versionnées et vérifiées par hash; si Alpine retire un artefact, le build échouera sans accepter un contenu différent.
+Les résultats bit à bit sont limités à l’environnement, à la plateforme et au format de build précisés ici.
+
+Le contexte de build fingerprinté contrôle les fichiers locaux, pas les entrées externes. La CI synthétique se lance avec `python3 tests/run_ci.py`; elle n’effectue aucune recherche OSINT et ne démarre pas la stack. Pour une restauration hors-ligne, exportez et transférez les images déjà provisionnées plutôt que de les retélécharger.
