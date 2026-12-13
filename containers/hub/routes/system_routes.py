@@ -37,6 +37,29 @@ import webcheck
 import app as A
 
 
+SENTINEL_NODE_ERROR_KINDS = frozenset({
+    "command_failed",
+    "json_missing",
+    "json_invalid",
+    "schema_invalid",
+    "internal_error",
+})
+
+
+def _sentinel_nodes_error(status="page_error", error_kind=None):
+    if status not in ("invalid_cursor", "page_error"):
+        status = "page_error"
+    message = (
+        "Curseur invalide ou expiré."
+        if status == "invalid_cursor"
+        else "Impossible de lire la liste des nœuds Sentinel."
+    )
+    response = {"ok": False, "status": status, "error": message, "output": message}
+    if status == "page_error" and isinstance(error_kind, str) and error_kind in SENTINEL_NODE_ERROR_KINDS:
+        response["error_kind"] = error_kind
+    return response
+
+
 def handle_get(handler, parsed, qs, A=None) -> bool:
     if parsed.path == "/":
         html_bytes = A.INDEX_HTML_PATH.read_bytes()
@@ -107,12 +130,7 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
             parsed.query, keep_blank_values=True
         ).get("cursor", [])
         if len(cursor_values) > 1:
-            handler._send_json({
-                "ok": False,
-                "status": "invalid_cursor",
-                "error": "Curseur invalide ou expiré.",
-                "output": "Curseur invalide ou expiré.",
-            })
+            handler._send_json(_sentinel_nodes_error("invalid_cursor"))
             return True
         cursor = cursor_values[0] if cursor_values else ""
         if cursor and (
@@ -121,26 +139,46 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
             or any(ord(char) < 0x20 or ord(char) == 0x7F for char in cursor)
             or re.fullmatch(r"[A-Za-z0-9_-]+", cursor) is None
         ):
-            handler._send_json({
-                "ok": False,
-                "status": "invalid_cursor",
-                "error": "Curseur invalide ou expiré.",
-                "output": "Curseur invalide ou expiré.",
-            })
+            handler._send_json(_sentinel_nodes_error("invalid_cursor"))
             return True
         target_url = f"{A.SENTINEL_URL}/api/nodes?free={urllib.parse.quote(free)}"
         if cursor:
             target_url += f"&cursor={urllib.parse.quote(cursor, safe='')}"
-        res = A.http_json(target_url, timeout=50)
-        if isinstance(res, dict) and isinstance(res.get("json"), dict):
-            handler._send_json(res["json"])
-        else:
-            handler._send_json({
-                "ok": False,
-                "status": "page_error",
-                "error": "Impossible de lire la liste des nœuds Sentinel.",
-                "output": "Impossible de lire la liste des nœuds Sentinel.",
-            })
+        try:
+            res = A.http_json(target_url, timeout=50)
+        except Exception:
+            handler._send_json(_sentinel_nodes_error(error_kind="internal_error"))
+            return True
+        if not isinstance(res, dict):
+            handler._send_json(_sentinel_nodes_error(error_kind="internal_error"))
+            return True
+        if res.get("ok") is not True:
+            handler._send_json(_sentinel_nodes_error(error_kind="command_failed"))
+            return True
+
+        payload = res.get("json")
+        if not isinstance(payload, dict):
+            kind = "json_invalid" if payload is None else "schema_invalid"
+            handler._send_json(_sentinel_nodes_error(error_kind=kind))
+            return True
+        if payload.get("ok") is False:
+            status = payload.get("status")
+            if status == "invalid_cursor":
+                handler._send_json(_sentinel_nodes_error("invalid_cursor"))
+            elif status == "page_error":
+                handler._send_json(_sentinel_nodes_error(error_kind=payload.get("error_kind")))
+            else:
+                handler._send_json(_sentinel_nodes_error())
+            return True
+        if payload.get("ok") is not True or payload.get("status") in ("invalid_cursor", "page_error"):
+            handler._send_json(_sentinel_nodes_error(error_kind="schema_invalid"))
+            return True
+
+        safe_payload = payload.copy()
+        upstream_kind = safe_payload.get("error_kind")
+        if not isinstance(upstream_kind, str) or upstream_kind not in SENTINEL_NODE_ERROR_KINDS:
+            safe_payload.pop("error_kind", None)
+        handler._send_json(safe_payload)
         return True
     if parsed.path == "/api/sentinel/autoconnect/status":
         res = A.http_json(f"{A.SENTINEL_URL}/api/autoconnect/status", timeout=8)
