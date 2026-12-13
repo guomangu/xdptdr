@@ -652,7 +652,15 @@ def _maybe_rotate_vpn_on_saturation(reason="saturation SearXNG"):
         return False
 
 
-def searxng_search(query, categories="general", engines="", force_refresh=False, _allow_rotate=True, inv_id=""):
+def searxng_search(
+    query,
+    categories="general",
+    engines="",
+    force_refresh=False,
+    _allow_rotate=True,
+    inv_id="",
+    allow_vpn_rotate=True,
+):
     global _SEARX_EMPTY_STREAK
     if not force_refresh:
         cached = vault.get_cached_call("searxng", query, categories, engines, inv_id=inv_id or None)
@@ -673,9 +681,17 @@ def searxng_search(query, categories="general", engines="", force_refresh=False,
     )
 
     if not res["ok"] or not isinstance(res["json"], dict):
-        if _allow_rotate and res.get("status") in (429, 503):
+        if allow_vpn_rotate and _allow_rotate and res.get("status") in (429, 503):
             if _maybe_rotate_vpn_on_saturation(f"HTTP {res.get('status')} SearXNG"):
-                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False, inv_id=inv_id)
+                return searxng_search(
+                    query,
+                    categories=categories,
+                    engines=engines,
+                    force_refresh=force_refresh,
+                    _allow_rotate=False,
+                    inv_id=inv_id,
+                    allow_vpn_rotate=allow_vpn_rotate,
+                )
         return {
             "ok": False,
             "query": query,
@@ -687,15 +703,37 @@ def searxng_search(query, categories="general", engines="", force_refresh=False,
     unresponsive = res["json"].get("unresponsive_engines", [])
 
     if _is_searx_saturated(res, items, unresponsive):
-        _SEARX_EMPTY_STREAK += 1
-        if _allow_rotate and _maybe_rotate_vpn_on_saturation("HTTP 429/CAPTCHA moteurs SearXNG"):
-            return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False, inv_id=inv_id)
+        if allow_vpn_rotate:
+            _SEARX_EMPTY_STREAK += 1
+        else:
+            _SEARX_EMPTY_STREAK = 0
+        if allow_vpn_rotate and _allow_rotate and _maybe_rotate_vpn_on_saturation("HTTP 429/CAPTCHA moteurs SearXNG"):
+            return searxng_search(
+                query,
+                categories=categories,
+                engines=engines,
+                force_refresh=force_refresh,
+                _allow_rotate=False,
+                inv_id=inv_id,
+                allow_vpn_rotate=allow_vpn_rotate,
+            )
     elif len(items) == 0:
-        _SEARX_EMPTY_STREAK += 1
-        if _allow_rotate and _SEARX_EMPTY_STREAK >= 2:
+        if allow_vpn_rotate:
+            _SEARX_EMPTY_STREAK += 1
+        else:
+            _SEARX_EMPTY_STREAK = 0
+        if allow_vpn_rotate and _allow_rotate and _SEARX_EMPTY_STREAK >= 2:
             _SEARX_EMPTY_STREAK = 0
             if _maybe_rotate_vpn_on_saturation("2 requêtes SearXNG vides consécutives"):
-                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False, inv_id=inv_id)
+                return searxng_search(
+                    query,
+                    categories=categories,
+                    engines=engines,
+                    force_refresh=force_refresh,
+                    _allow_rotate=False,
+                    inv_id=inv_id,
+                    allow_vpn_rotate=allow_vpn_rotate,
+                )
     else:
         _SEARX_EMPTY_STREAK = 0
 
@@ -790,7 +828,14 @@ def sanitize_person_queries(queries, target):
     return out
 
 
-def run_unified_searxng(target, preset="general", categories="general", engines="", inv_id=""):
+def run_unified_searxng(
+    target,
+    preset="general",
+    categories="general",
+    engines="",
+    inv_id="",
+    allow_vpn_rotate=True,
+):
     spec = taxonomy.parse_target_spec(target)
     raw_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target, inv_id=inv_id), preset=preset), target)
     if inv_id:
@@ -850,13 +895,29 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
         if len(batch) == 1:
             results_map = {batch[0]: None}
             try:
-                results_map[batch[0]] = searxng_search(batch[0], categories=categories, engines=engines, inv_id=inv_id)
+                results_map[batch[0]] = searxng_search(
+                    batch[0],
+                    categories=categories,
+                    engines=engines,
+                    inv_id=inv_id,
+                    allow_vpn_rotate=allow_vpn_rotate,
+                )
             except Exception as exc:
                 results_map[batch[0]] = {"ok": False, "error": str(exc), "results": []}
         else:
             results_map = {}
             with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
-                futs = {pool.submit(searxng_search, q, categories=categories, engines=engines, inv_id=inv_id): q for q in batch}
+                futs = {
+                    pool.submit(
+                        searxng_search,
+                        q,
+                        categories=categories,
+                        engines=engines,
+                        inv_id=inv_id,
+                        allow_vpn_rotate=allow_vpn_rotate,
+                    ): q
+                    for q in batch
+                }
                 for fut, q in futs.items():
                     try:
                         results_map[q] = fut.result()
@@ -924,13 +985,27 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     # explicite; seul le nom complet constitue un signal de correspondance.
     fallback_used = False
     if not merged and any('"' in q for q in raw_queries):
-        fb_raw = []
-        clean_t = str(spec.get("clean") or target or "").replace('"', "").strip()
-        core_t = str(spec.get("core_entity") or "").replace('"', "").strip()
-        if clean_t and clean_t not in raw_queries:
-            fb_raw.append(clean_t)
-        if core_t and core_t.lower() != clean_t.lower() and core_t not in raw_queries:
-            fb_raw.append(core_t)
+        dob_values = investigation_service.birth_date_query_values(spec)
+        if preset == "general" and spec.get("kind") == "person" and dob_values:
+            # Ne jamais retirer le seul ancrage DOB d'une requête nominative.
+            # Le repli ne relâche que les guillemets des requêtes déjà DOB-bound.
+            fb_raw = list(dict.fromkeys(
+                candidate
+                for query in raw_queries
+                if any(value in query for value in dob_values)
+                for candidate in [query.replace('"', "").strip()]
+                if candidate and candidate not in raw_queries
+            ))
+        else:
+            # Préserver le repli historique pour tous les autres cas, notamment
+            # les recherches généralistes sans DOB.
+            fb_raw = []
+            clean_t = str(spec.get("clean") or target or "").replace('"', "").strip()
+            core_t = str(spec.get("core_entity") or "").replace('"', "").strip()
+            if clean_t and clean_t not in raw_queries:
+                fb_raw.append(clean_t)
+            if core_t and core_t.lower() != clean_t.lower() and core_t not in raw_queries:
+                fb_raw.append(core_t)
         if inv_id and fb_raw:
             fb_queries, fb_skipped = vault.filter_unexecuted_queries(inv_id, "searxng", fb_raw)
             skipped_queries.extend(fb_skipped)
@@ -984,7 +1059,15 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
     }
 
 
-def run_delta_searxng(base_target, append_tokens, full_target, preset="general", categories="general", inv_id=""):
+def run_delta_searxng(
+    base_target,
+    append_tokens,
+    full_target,
+    preset="general",
+    categories="general",
+    inv_id="",
+    allow_vpn_rotate=True,
+):
     """
     Spec 06 (cahier UX §6.1) — Mode incrémental « Compléter la recherche » :
     ne génère que les requêtes booléennes impliquant les nouveaux `append_tokens`
@@ -1000,7 +1083,15 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
         spec = taxonomy.parse_target_spec(full_target)
         core = spec["core_entity"] or base_target
         core_q = f'"{core}"' if " " in core else core
-        delta_queries = [f"{core_q} {append_tokens[0]}"]
+        birth_clause = (
+            investigation_service.format_birth_date_clause(spec)
+            if preset == "general" and spec.get("kind") == "person"
+            else ""
+        )
+        if birth_clause:
+            delta_queries = [f"{core_q} {birth_clause} {append_tokens[0]}"]
+        else:
+            delta_queries = [f"{core_q} {append_tokens[0]}"]
     if inv_id:
         delta_queries, skipped_queries = vault.filter_unexecuted_queries(inv_id, "searxng", delta_queries)
     else:
@@ -1012,7 +1103,12 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
     unresponsive_engines = []
     for q in delta_queries:
         try:
-            sr = searxng_search(q, categories=categories, inv_id=inv_id)
+            sr = searxng_search(
+                q,
+                categories=categories,
+                inv_id=inv_id,
+                allow_vpn_rotate=allow_vpn_rotate,
+            )
         except Exception as exc:
             sr = {"ok": False, "error": str(exc), "results": []}
         if not sr["ok"]:
@@ -2508,14 +2604,17 @@ def perform_investigation(
     autopivot_depth=2,
     inv_id=None,
     append_tokens=None,
+    run_external_enrichments=True,
 ):
-    """Orchestre une investigation complète (SearXNG + Web-Check + SOCMINT + GitHub API + Forensics + SpiderFoot + Archives).
+    """Orchestre une investigation complète ou limite ses enrichissements automatiques à SearXNG.
 
     Spec 06 (cahier UX §6.1) — Mode incrémental : si `inv_id` désigne un dossier existant de
     `investigations.json` et `append_tokens` une liste de nouveaux tags, le dossier est
     réutilisé (aucun nouveau dossier créé), seules les requêtes delta inédites sont lancées
     (cache `external_call_cache` anti-doublon), les nouvelles entrées sont marquées
     `qual:delta_new` et la reclassification met à jour S_graph / S_corr (corroboration).
+    `run_external_enrichments=False` garde SearXNG activable et neutralise les autres
+    démarrages automatiques externes, dont la rotation Sentinel et les sondes de santé.
     """
     target = str(target or "").strip()
     if not target:
@@ -2557,8 +2656,12 @@ def perform_investigation(
             + f", dork={preset}, sf={sf_usecase})",
         )
 
-    health = get_global_health()
-    vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
+    if run_external_enrichments:
+        health = get_global_health()
+        vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
+    else:
+        # Le mode limité ne sonde pas non plus les services locaux de santé.
+        vpn_ip = "Inconnue"
 
     # Tolérance aux erreurs : chaque étape est isolée, une erreur n'abandonne plus
     # toute la recherche (les résultats partiels + le dossier restent sauvegardés).
@@ -2577,7 +2680,7 @@ def perform_investigation(
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "vpn_ip": vpn_ip,
             "dork_preset": preset,
-            "sf_usecase": sf_usecase if run_sf else None,
+            "sf_usecase": sf_usecase if run_external_enrichments and run_sf else None,
             "searxng_queries": [],
             "searxng_count": 0,
             "searxng_results": [],
@@ -2598,11 +2701,25 @@ def perform_investigation(
         if not run_searx:
             return None
         if incremental and append_tokens:
-            return run_delta_searxng(base_target, append_tokens, target, preset=preset, categories=categories, inv_id=inv_id)
-        return run_unified_searxng(target, preset=preset, categories=categories, inv_id=inv_id)
+            return run_delta_searxng(
+                base_target,
+                append_tokens,
+                target,
+                preset=preset,
+                categories=categories,
+                inv_id=inv_id,
+                allow_vpn_rotate=run_external_enrichments,
+            )
+        return run_unified_searxng(
+            target,
+            preset=preset,
+            categories=categories,
+            inv_id=inv_id,
+            allow_vpn_rotate=run_external_enrichments,
+        )
 
     def _exec_sf():
-        if not run_sf:
+        if not run_external_enrichments or not run_sf:
             return None
         return sf_start_scan(name, sf_target, usecase=sf_usecase)
 
@@ -2610,7 +2727,7 @@ def perform_investigation(
     sf_res = None
     with ThreadPoolExecutor(max_workers=2) as pool:
         fut_searx = pool.submit(_exec_searx) if run_searx else None
-        fut_sf = pool.submit(_exec_sf) if run_sf else None
+        fut_sf = pool.submit(_exec_sf) if run_external_enrichments and run_sf else None
         if fut_searx is not None:
             try:
                 searx_res = fut_searx.result()
@@ -2761,7 +2878,7 @@ def perform_investigation(
                                     contact["review_status"] = candidate["review_status"]
                     except Exception as exc:
                         step_errors.append(f"contact_candidate_store: {exc}")
-        if auto_archive:
+        if run_external_enrichments and auto_archive:
             # Anti-gaspillage d'archives scellées : seules les cibles directes (S_anchor >= 0.85) sont archivées
             try:
                 high_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.85]
@@ -2770,7 +2887,7 @@ def perform_investigation(
                     pending_enrichments.append("archive")
             except Exception as exc:
                 step_errors.append(f"archive: {exc}")
-        if auto_forensics:
+        if run_external_enrichments and auto_forensics:
             try:
                 docs_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.70]
                 run_auto_forensics_async(docs_signal or classified_results, inv_id=inv_id, target=target)
@@ -2780,16 +2897,17 @@ def perform_investigation(
                 step_errors.append(f"forensics: {exc}")
 
     # Audit Web-Check passif automatique si la cible (ou un domaine extrait) est un domaine
-    try:
-        if ttype == "domain":
-            vault._run_webcheck_async(target_spec["core_entity"], inv_id, target)
-            pending_enrichments.append("webcheck")
-            log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target_spec['core_entity']}")
-        elif target_spec["domains"]:
-            vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
-            pending_enrichments.append("webcheck")
-    except Exception as exc:
-        step_errors.append(f"webcheck: {exc}")
+    if run_external_enrichments:
+        try:
+            if ttype == "domain":
+                vault._run_webcheck_async(target_spec["core_entity"], inv_id, target)
+                pending_enrichments.append("webcheck")
+                log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target_spec['core_entity']}")
+            elif target_spec["domains"]:
+                vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
+                pending_enrichments.append("webcheck")
+        except Exception as exc:
+            step_errors.append(f"webcheck: {exc}")
 
     # Enrichissements asynchrones isolés un par un (une panne ne bloque jamais les autres)
     def _run_isolated(label, fn):
@@ -2799,27 +2917,29 @@ def perform_investigation(
         except Exception as exc:
             step_errors.append(f"{label}: {exc}")
 
-    if run_socmint and ttype in ("username", "email"):
+    if run_external_enrichments and run_socmint and ttype in ("username", "email"):
         _run_isolated("socmint", lambda: run_socmint_async(target_spec["core_entity"], inv_id))
-    if ttype == "email":
+    if run_external_enrichments and ttype == "email":
         _run_isolated("gravatar", lambda: threading.Thread(
             target=enrich_email_gravatar,
             args=(target_spec["core_entity"], inv_id, target),
             daemon=True,
         ).start())
-    for em in target_spec["emails"][:2]:
+    emails_to_enrich = target_spec["emails"][:2] if run_external_enrichments else []
+    for em in emails_to_enrich:
         if em != target_spec["core_entity"]:
             if run_socmint:
                 _run_isolated("socmint", lambda e=em: run_socmint_async(e, inv_id))
             _run_isolated("gravatar", lambda e=em: threading.Thread(target=enrich_email_gravatar, args=(e, inv_id, target), daemon=True).start())
-    if run_socmint:
+    if run_external_enrichments and run_socmint:
         for handle in target_spec["usernames"][:2]:
             if handle != target_spec["core_entity"]:
                 _run_isolated("socmint", lambda h=handle: run_socmint_async(h, inv_id))
-    if ttype == "person":
+    if run_external_enrichments and ttype == "person":
         _run_isolated("person_enrich", lambda: run_person_enrichments_async(target_spec, inv_id, run_socmint=run_socmint))
-    _run_isolated("github", lambda: run_github_enrichment_async(target_spec["core_entity"], inv_id))
-    _run_isolated("deep_sources", lambda: run_deep_sources_async(target_spec, inv_id, classified_results))
+    if run_external_enrichments:
+        _run_isolated("github", lambda: run_github_enrichment_async(target_spec["core_entity"], inv_id))
+        _run_isolated("deep_sources", lambda: run_deep_sources_async(target_spec, inv_id, classified_results))
 
     if incremental and existing_inv is not None:
         # Mode incrémental : on réutilise le dossier existant (fusion, pas de nouveau dossier)
@@ -2858,7 +2978,7 @@ def perform_investigation(
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "vpn_ip": vpn_ip,
             "dork_preset": preset,
-            "sf_usecase": sf_usecase if run_sf else None,
+            "sf_usecase": sf_usecase if run_external_enrichments and run_sf else None,
             "spiderfoot_scan_id": sf_res.get("scan_id") if (sf_res and sf_res.get("ok")) else None,
             "searxng_queries": searx_res.get("queries", []) if searx_res else [],
             "searxng_count": searx_res.get("count", 0) if searx_res else 0,
@@ -2895,7 +3015,7 @@ def perform_investigation(
 
     # Lancement automatique de l'Auto-Pivot récursif multi-niveaux si configuré (> 0),
     # même si SearXNG initial est vide ou désactivé (attente brève des enrichissements async).
-    ap_depth = max(0, min(5, int(autopivot_depth or 0)))
+    ap_depth = max(0, min(5, int(autopivot_depth or 0))) if run_external_enrichments else 0
     ap_res = None
     if ap_depth > 0:
         try:
@@ -2929,14 +3049,41 @@ def perform_investigation(
         ),
     )
 
+    searxng_status = (
+        searx_res.get("search_status", "not_run") if isinstance(searx_res, dict)
+        else ("degraded" if run_searx else "not_run")
+    )
+    automatic_tasks_suppressed = []
+    if not run_external_enrichments:
+        automatic_tasks_suppressed = [
+            "spiderfoot",
+            "socmint",
+            "auto_archive",
+            "forensics",
+            "webcheck",
+            "gravatar_dhash",
+            "person_enrich",
+            "github",
+            "deep_sources",
+            "keyless_sources",
+            "auto_pivot",
+            "sentinel_vpn_rotation",
+            "service_health_probes",
+        ]
+
     return {
         "ok": True,
         "investigation": inv,
         "searxng": searx_res,
-        "search_status": (
-            searx_res.get("search_status", "not_run") if isinstance(searx_res, dict)
-            else ("degraded" if run_searx else "not_run")
-        ),
+        "search_status": searxng_status,
+        "enrichment_controls": {
+            "searxng": {"requested": bool(run_searx), "status": searxng_status},
+            "external_enrichments": {
+                "requested": bool(run_external_enrichments),
+                "status": "enabled" if run_external_enrichments else "ignored",
+            },
+            "automatic_tasks_suppressed": automatic_tasks_suppressed,
+        },
         "engine_status": searx_res.get("engine_status", {}) if isinstance(searx_res, dict) else {},
         "identity_status": (
             searx_res.get("identity_status", "not_run") if isinstance(searx_res, dict)
@@ -2947,7 +3094,7 @@ def perform_investigation(
         "correlations": correlations,
         "tree": tree_res,
         "autopivot": ap_res,
-        "auto_archiving": bool(auto_archive and classified_results),
+        "auto_archiving": bool(run_external_enrichments and auto_archive and classified_results),
         "delta": delta_info,
         "incremental": incremental,
         "errors": step_errors,
@@ -3288,11 +3435,22 @@ def dispatch_mcp(payload, actor="mcp_agent"):
         return res
 
     def _tool_investigate(args):
+        run_searx = args.get("run_searxng", True)
+        run_external_enrichments = args.get("run_external_enrichments", True)
+        if not isinstance(run_searx, bool):
+            return {"ok": False, "error": "run_searxng doit être un booléen."}
+        if not isinstance(run_external_enrichments, bool):
+            return {
+                "ok": False,
+                "error": "run_external_enrichments doit être un booléen.",
+            }
         return perform_investigation(
             target=str(args.get("target", "")),
             preset=str(args.get("dork_preset", "general")),
             sf_usecase=str(args.get("sf_usecase", "passive")),
             autopivot_depth=int(args.get("autopivot_depth", 2) or 0),
+            run_searx=run_searx,
+            run_external_enrichments=run_external_enrichments,
         )
 
     def _tool_archive(args):

@@ -93,6 +93,13 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         if not target:
             handler._send_json({"ok": False, "error": "Veuillez saisir une cible."}, status=400)
             return True
+        run_external_enrichments = body.get("run_external_enrichments", True)
+        if not isinstance(run_external_enrichments, bool):
+            handler._send_json({
+                "ok": False,
+                "error": "run_external_enrichments doit être un booléen.",
+            }, status=400)
+            return True
         inv_id_req = str(body.get("inv_id", "")).strip()
         append_tokens = body.get("append_tokens")
         if not isinstance(append_tokens, list):
@@ -114,6 +121,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 run_socmint=bool(body.get("run_socmint", True)),
                 auto_archive=bool(body.get("auto_archive", True)),
                 auto_forensics=bool(body.get("auto_forensics", True)),
+                run_external_enrichments=run_external_enrichments,
                 preset=str(body.get("dork_preset", "general")),
                 categories=str(body.get("categories", "general")),
                 sf_usecase=str(body.get("sf_usecase", "passive")),
