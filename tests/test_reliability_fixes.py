@@ -145,6 +145,69 @@ class TestInvestigationFaultTolerance(ReliabilityTestBase):
         return {"ok": True, "count": 1, "queries": ["alice exemple.fr"], "entities": {},
                 "results": [{"title": "Profil", "url": "https://exemple.fr/alice", "content": "bio alice", "engine": "google"}]}
 
+    def test_perform_investigation_reports_started_enrichments_as_pending(self):
+        res = self.app.perform_investigation(
+            target="Aster Example",
+            run_searx=False,
+            run_sf=False,
+            run_socmint=False,
+            auto_archive=False,
+            auto_forensics=False,
+            autopivot_depth=0,
+        )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["enrichment_status"], "pending")
+        self.assertTrue(res["enrichment_incomplete"])
+        self.assertEqual(
+            res["pending_enrichments"],
+            ["person_enrich", "github", "deep_sources"],
+        )
+        self.assertEqual(
+            res["incomplete_enrichments"],
+            [
+                {"name": "person_enrich", "status": "pending"},
+                {"name": "github", "status": "pending"},
+                {"name": "deep_sources", "status": "pending"},
+            ],
+        )
+
+    def test_async_enrichment_failure_is_reported_with_other_tasks_pending(self):
+        def fail_enrichment(*args, **kwargs):
+            raise RuntimeError("synthetic enrichment failure")
+
+        original = self.app.run_github_enrichment_async
+        self.app.run_github_enrichment_async = fail_enrichment
+        try:
+            res = self.app.perform_investigation(
+                target="Aster Example",
+                run_searx=False,
+                run_sf=False,
+                run_socmint=False,
+                auto_archive=False,
+                auto_forensics=False,
+                autopivot_depth=0,
+            )
+        finally:
+            self.app.run_github_enrichment_async = original
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["enrichment_status"], "degraded")
+        self.assertTrue(res["enrichment_incomplete"])
+        self.assertEqual(res["pending_enrichments"], ["person_enrich", "deep_sources"])
+        self.assertIn(
+            "github: synthetic enrichment failure",
+            res["incomplete_enrichments"],
+        )
+        self.assertIn(
+            {"name": "person_enrich", "status": "pending"},
+            res["incomplete_enrichments"],
+        )
+        self.assertIn(
+            {"name": "deep_sources", "status": "pending"},
+            res["incomplete_enrichments"],
+        )
+
     def test_searx_failure_does_not_abort_search_and_dossier_saved_early(self):
         def boom(*a, **k):
             raise RuntimeError("searxng down")
