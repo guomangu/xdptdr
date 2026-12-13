@@ -1,11 +1,11 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-13T14:39:00+01:00_
+_Dernière mise à jour : 2026-12-13T14:39:17+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
-- [ ] **Phase 2 — Recherche API de vos coordonnées** (`IN_PROGRESS` — 2026-12-13T13:22:20+01:00)
-  - Après le correctif safe free-node, runtime-only: Sentinel en isolation avec OUTPUT DROP/IPv6 off; le nouveau `GET /api/nodes?free=1` a répondu HTTP 200 `page_error`, zéro nœud vérifié, aucun prix nul confirmé. Aucun `/api/connect`, Hub, SearXNG ou appel d’identité. Conteneur, réseau, image et tempdir nettoyés; daemon arrêté. Le développement est mis en pause à la demande utilisateur. Reprise seulement quand l’annuaire Sentinel répond avec un nœud explicitement gratuit ou quand l’utilisateur fournit un autre chemin public adapté.
+- [-] **Phase 2 — Recherche API de vos coordonnées** (`BLOCKED` — 2026-12-13T14:39:17+01:00)
+  - Cause: l’image Sentinel CLI v5.0.0 épinglée retourne code 0 mais aucune réponse JSON exploitable pour la page 0, malgré `--output-format json`; le texte brut n’a pas de contrat stable et la route RPC /status renvoie HTTP 403. L’adaptateur conserve maintenant `page_error` avec un `error_kind` sûr et n’affiche aucune ligne de nœud; il ne peut pas vérifier les tarifs gratuits. Condition de reprise: le CLI émet un JSON conforme avec `items` pour la page 0, ou une source REST/RPC officielle et vérifiable fournit un schéma structuré documenté. Aucun parseur texte/table, connexion VPN/nœud ou recherche d’identité n’est autorisé pour débloquer cette dépendance.
 - [x] **Phase 2 bis — Fiabilisation de la recherche d’identité** (`DONE` — 2026-12-13T02:09:44+01:00)
   - Intégré : DOB contextuelle, requêtes coordonnées/emploi, extraction sourcée et états pending/complete/degraded. 66 tests pertinents passent; compileall et diff-check passent. Limite : perform_investigation renvoie un instantané des enrichissements; aucun suivi persistant de leur fin. Aucune recherche réseau réelle ni donnée runtime.
 - [x] **Phase 3 — Workflow UI/UX humain** (`DONE` — 2026-12-13T03:16:17+01:00)
