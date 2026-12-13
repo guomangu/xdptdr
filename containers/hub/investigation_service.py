@@ -18,7 +18,6 @@ SEARXNG_ENGINE_ALLOWLIST = (
     "startpage",
 )
 SEARXNG_ENGINE_MAX_COUNT = 5
-SEARXNG_ENGINE_BACKEND_NAMES = {"google cse": "google_cse"}
 
 _ENGLISH_MONTHS = (
     "January", "February", "March", "April", "May", "June",
@@ -45,8 +44,8 @@ def validate_searxng_engines(value) -> list:
 
 
 def format_searxng_engines(value) -> str:
-    """Convertit les noms API validés vers les identifiants SearXNG backend."""
-    return ",".join(SEARXNG_ENGINE_BACKEND_NAMES.get(engine, engine) for engine in value or [])
+    """Sérialise les noms exacts validés attendus par le paramètre SearXNG `engines`."""
+    return ",".join(value or [])
 
 
 def format_qualifier_clause(qualifiers, max_items: int = 4) -> str:
