@@ -17,15 +17,20 @@ SERVICE_IMAGE_VARIABLE = {
     "spiderfoot": "IMG_SPIDERFOOT",
     "searxng": "IMG_SEARXNG",
     "archivebox": "IMG_ARCHIVEBOX",
-    "hub": "IMG_HUB",
-    "socmint": "IMG_SOCMINT",
-    "renderer": "IMG_RENDERER",
-    "forensics": "IMG_FORENSICS",
-    "tor": "IMG_TOR",
+    "osint-hub": "IMG_HUB",
+    "socmint-worker": "IMG_SOCMINT",
+    "headless-renderer": "IMG_RENDERER",
+    "doc-forensics": "IMG_FORENSICS",
+    "osint-tor": "IMG_TOR",
     "darkweb": "IMG_DARKWEB",
     "netrecon": "IMG_NETRECON",
     "portainer": "IMG_PORTAINER",
 }
+
+SPIDERFOOT_ORIGIN_PATTERN = (
+    r"\bgit\s+(?:-C\s+\S+\s+)?remote\s+add\s+origin\s+"
+    r"https://github\.com/smicallef/spiderfoot\.git\b"
+)
 
 
 def _service_blocks(text):
@@ -79,9 +84,12 @@ def _is_versioned_digest(reference):
     if ":" not in component:
         return False
     tag = component.rsplit(":", 1)[1]
-    if tag.lower() in {"latest", "stable", "edge", "nightly", "rolling", "main"}:
+    if re.match(r"^(?:latest|stable|edge|nightly|rolling|main)(?:$|[-_.])", tag.lower()):
         return False
-    return bool(re.match(r"^(?:v)?\d", tag))
+    if re.match(r"^(?:v)?\d", tag) or re.search(r"\d", tag):
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", tag))
+    release_codenames = {"bookworm", "bullseye", "buster", "trixie", "jammy", "noble", "focal"}
+    return any(tag.lower() == codename or tag.lower().startswith(codename + "-") for codename in release_codenames)
 
 
 def _logical_lines(text):
@@ -270,6 +278,42 @@ def _assert_alpine_package_closure_lock(test_case, containerfile_path):
 
 
 class ReproducibleBuildInputTests(unittest.TestCase):
+    def test_service_image_mapping_uses_current_compose_service_names(self):
+        _, images = _compose_service_images()
+        self.assertEqual(
+            set(SERVICE_IMAGE_VARIABLE),
+            {
+                "sentinel-dvpn", "spiderfoot", "searxng", "archivebox", "osint-hub",
+                "socmint-worker", "headless-renderer", "doc-forensics", "osint-tor",
+                "darkweb", "netrecon", "portainer",
+            },
+        )
+        self.assertEqual(set(images), set(SERVICE_IMAGE_VARIABLE))
+
+    def test_version_digest_accepts_release_codenames_and_rejects_floating_tags(self):
+        for reference in (
+            "docker.io/library/python:bookworm-slim@sha256:" + "a" * 64,
+            "docker.io/library/alpine:alpine3.25@sha256:" + "b" * 64,
+            "docker.io/library/python:3.11-slim-bookworm@sha256:" + "c" * 64,
+        ):
+            with self.subTest(reference=reference):
+                self.assertTrue(_is_versioned_digest(reference))
+        for tag in (
+            "latest", "stable", "edge", "nightly", "rolling", "main",
+            "latest-3", "stable-bookworm", "edge-2026",
+        ):
+            with self.subTest(tag=tag):
+                self.assertFalse(_is_versioned_digest(f"docker.io/library/image:{tag}@sha256:{'d' * 64}"))
+        self.assertFalse(_is_versioned_digest("docker.io/library/image:bookworm-slim@sha256:bad"))
+
+    def test_spiderfoot_official_origin_pattern_accepts_git_c_prefix(self):
+        for command in (
+            "git remote add origin https://github.com/smicallef/spiderfoot.git",
+            "git -C /opt/spiderfoot remote add origin https://github.com/smicallef/spiderfoot.git",
+        ):
+            with self.subTest(command=command):
+                self.assertRegex(command, SPIDERFOOT_ORIGIN_PATTERN)
+
     def test_synthetic_ci_actions_and_language_runtimes_are_pinned(self):
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
         self.assertRegex(workflow, r"(?m)^\s*runs-on:\s*ubuntu-24\.04\s*$")
@@ -486,7 +530,7 @@ class ReproducibleBuildInputTests(unittest.TestCase):
         self.assertRegex(normalized, r"\bgit\s+init\b")
         self.assertRegex(
             normalized,
-            r"\bgit\s+remote\s+add\s+origin\s+https://github\.com/smicallef/spiderfoot\.git\b",
+            SPIDERFOOT_ORIGIN_PATTERN,
             "SpiderFoot must use the official GitHub origin",
         )
         self.assertRegex(
