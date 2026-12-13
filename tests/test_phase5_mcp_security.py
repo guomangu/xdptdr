@@ -135,6 +135,17 @@ class McpRequestAuthorizationTests(unittest.TestCase):
         self.assertEqual(accepted_handler.responses[0][0], 200)
         self.assertEqual(accepted_app.calls[0][1], "synthetic-mcp-agent")
 
+        _, machine_handler, machine_app, machine_auth, handled = self._request(
+            "tools/call",
+            payload["params"],
+            headers={"Origin": None, "Referer": None},
+            token="synthetic-analyst-token",
+        )
+        self.assertTrue(handled)
+        self.assertEqual(machine_auth, [("synthetic-analyst-token", "analyst")])
+        self.assertEqual(machine_handler.responses[0][0], 200)
+        self.assertEqual(machine_app.calls[0][1], "synthetic-mcp-agent")
+
         mapped_scopes = {
             "osint_search_vault": "read_only",
             "osint_investigate": "analyst",
