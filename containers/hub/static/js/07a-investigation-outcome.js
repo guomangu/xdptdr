@@ -12,6 +12,15 @@ function safeUrl(raw) {
   }
 }
 
+const engineLabels = {
+  searxng: 'Recherche Web', web: 'Recherche Web', spiderfoot: 'SpiderFoot', autopivot: 'Recherches complémentaires',
+  deep: 'Recherche approfondie', deepweb: 'Recherche approfondie', darkweb: 'Recherche spécialisée', social: 'Sources sociales',
+};
+
+function labelEngine(name) {
+  return engineLabels[String(name || '').toLowerCase()] || String(name || 'Moteur');
+}
+
 function renderInvestigationOutcome(response, phase = 'complete') {
   const summary = document.getElementById('search-outcome-summary');
   const contactSection = document.getElementById('search-contact-results');
@@ -28,11 +37,6 @@ function renderInvestigationOutcome(response, phase = 'complete') {
     const key = String(value || '').toLowerCase();
     return statusLabels[key] || (value ? String(value) : 'État non fourni');
   };
-  const engineLabels = {
-    searxng: 'Recherche Web', web: 'Recherche Web', spiderfoot: 'SpiderFoot', autopivot: 'Recherches complémentaires',
-    deep: 'Recherche approfondie', deepweb: 'Recherche approfondie', darkweb: 'Recherche spécialisée', social: 'Sources sociales',
-  };
-  const labelEngine = name => engineLabels[String(name || '').toLowerCase()] || String(name || 'Moteur');
   const asItems = value => Array.isArray(value) ? value : (value == null ? [] : [value]);
   const toText = value => {
     if (value && typeof value === 'object') return value.error || value.message || value.name || value.engine || value.task || JSON.stringify(value);
