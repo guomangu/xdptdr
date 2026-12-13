@@ -74,6 +74,14 @@ Implémentée dans `containers/hub/vault.py` :
 - **Lecture masquée** : `GET /api/settings/apikeys` ne renvoie jamais les clés en clair (`••••1234`).
 - **Propagation SpiderFoot** : `POST /api/settings/apikeys` synchronise automatiquement les clés vers les modules SpiderFoot correspondants (`/optsraw` → `/savesettingsraw`), et la clé `github` active l'enrichissement asynchrone `run_github_enrichment_async` dans le Hub.
 
+## 4bis. Origines HTTP, tokens de contrôle et requêtes sortantes
+
+- Les routes historiques du Hub restent compatibles avec l’UI same-origin (`api()` en JSON). Les POST exigent `Content-Type: application/json`, un objet JSON d’au plus **2 MiB**, et un `Origin` ou `Referer` autorisé; les GET `/api/*` appliquent le même contrôle d’origine. `Host` doit aussi appartenir à l’allowlist et correspondre à l’origine, mais n’est jamais une source de confiance. Par défaut, les origines sont `http://localhost:8090`, `http://127.0.0.1:8090` et `http://[::1]:8090`; les déploiements derrière un nom/proxy configurent `HUB_ALLOWED_ORIGINS` avec les origines exactes séparées par des virgules. Les erreurs de requête sont `400` (JSON/longueur), `403` (origine/Host), `411` (longueur absente), `413` (trop volumineux) ou `415` (type incorrect). `HEAD`, `OPTIONS`, `PUT`, `PATCH` et `DELETE` répondent `405`.
+- Les clients automatisés sans `Origin`/`Referer` utilisent exclusivement `/api/v1/control/*` avec `X-Agent-Token` et le scope requis; aucun accès anonyme n’est accordé même si aucun token n’a encore été provisionné. Amorçage hors bande depuis la machine du Hub : `python3 /opt/osint-hub/apikeys.py issue-token --name local-operator --scopes admin_opsec`; conserver le token affiché une seule fois.
+- Le callback SOCMINT n’accepte que le peer loopback avec un capability token éphémère dans `X-SOCMINT-Callback-Token`; le token n’est jamais placé dans l’URL. Les appels et callbacks qui portent ce capability ne suivent aucune redirection HTTP.
+- `containers/common/url_security.py` est la politique URL partagée par le Hub, Renderer et Forensics : seules les URL HTTP(S) sans identifiants sont acceptées; les hôtes qui résolvent vers une adresse loopback, privée, réservée, link-local ou multicast sont refusés. Les clients HTTP épinglent une IP publique après résolution et valident de nouveau chaque redirection. Chromium passe par un proxy loopback qui applique cette politique à la navigation et aux sous-ressources; `.onion` n’est autorisé que via le SOCKS5 local configuré.
+- Le répertoire `HUB_DATA_DIR` est restreint à **`0700`**; `api_keys.json` et `agent_tokens.json` sont écrits atomiquement en **`0600`**. Une base de clés ou tokens JSON corrompue est conservée et les écritures échouent sans la remplacer. Le `secret_key` SearXNG versionné est un placeholder; `osint-stack.sh` génère une clé locale au premier démarrage et restreint `settings.yml` à `0600`.
+
 ---
 
 ## 5. Portabilité & exploitation hors-ligne (`osint-stack.sh`)

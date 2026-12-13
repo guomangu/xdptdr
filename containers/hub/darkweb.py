@@ -321,7 +321,7 @@ def search_ahmia_passive(query, inv_id="", target="", limit=15, force_refresh=Fa
         return {"ok": False, "error": "Requête Dark Web vide", "results": [], "findings_added": 0}
 
     if not force_refresh:
-        cached = vault.get_cached_call("darkweb_ahmia", q)
+        cached = vault.get_cached_call("darkweb_ahmia", q, inv_id=inv_id or None)
         if cached and cached.get("ok") and cached.get("results"):
             added = _store_darkweb_results(cached["results"], q, inv_id, target)
             out_cached = dict(cached)
@@ -405,7 +405,7 @@ def search_ahmia_passive(query, inv_id="", target="", limit=15, force_refresh=Fa
     if not ok and warnings:
         out["error"] = out["warning"]
     if results:
-        vault.put_cached_call("darkweb_ahmia", out, len(results), q)
+        vault.put_cached_call("darkweb_ahmia", out, len(results), q, inv_id=inv_id or None)
     return out
 
 

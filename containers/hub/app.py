@@ -6,9 +6,11 @@ Bibliothèque standard Python uniquement (zéro dépendance externe).
 """
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -69,6 +71,31 @@ _ACTIVITY_LOG = []
 _VPN_ROTATE_LOCK = threading.Lock()
 _LAST_VPN_ROTATE_TS = 0.0
 _SEARX_EMPTY_STREAK = 0
+# Capability éphémère, limitée au processus, pour les callbacks SOCMINT internes.
+SOCMINT_CALLBACK_TOKEN = secrets.token_urlsafe(32)
+
+
+def _socmint_callback_endpoint_is_local():
+    """Only send the callback capability to the expected loopback worker."""
+    try:
+        parts = urllib.parse.urlsplit(SOCMINT_URL)
+        host_ip = ipaddress.ip_address(parts.hostname or "")
+        expected_port = int(os.environ.get("SOCMINT_PORT", "8091"))
+        return (
+            parts.scheme.lower() == "http"
+            and parts.username is None
+            and parts.password is None
+            and host_ip.is_loopback
+            and (parts.port or 80) == expected_port
+            and parts.path in ("", "/")
+            and not parts.query
+            and not parts.fragment
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+_SOCMINT_CALLBACK_ENABLED = _socmint_callback_endpoint_is_local()
 
 # Une seule recherche (/api/investigate) à la fois, avec état exposé pour que l'UI
 # puisse toujours ré-afficher une recherche en cours (même après rechargement de page).
@@ -201,7 +228,7 @@ def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight
                 fresh, _ = vault.filter_unexecuted_queries(inv_id, "searxng", [q])
                 if not fresh:
                     return 0
-                sx = searxng_search(q, categories="general")
+                sx = searxng_search(q, categories="general", inv_id=inv_id)
                 vault.record_executed_query(inv_id, "searxng", q, len(sx.get("results") or []))
                 rows = [
                     {
@@ -412,7 +439,18 @@ _STATIC_MIME = {
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def http_request(url, method="GET", data=None, headers=None, timeout=12):
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def http_request(url, method="GET", data=None, headers=None, timeout=12, follow_redirects=True):
     req_headers = {"User-Agent": "OSINT-Hub/1.0"}
     if headers:
         req_headers.update(headers)
@@ -427,7 +465,8 @@ def http_request(url, method="GET", data=None, headers=None, timeout=12):
             req_headers.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
-        with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
+        opener = _DIRECT_OPENER if follow_redirects else _NO_REDIRECT_OPENER
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return {"ok": True, "status": resp.status, "text": raw}
     except urllib.error.HTTPError as exc:
@@ -437,8 +476,8 @@ def http_request(url, method="GET", data=None, headers=None, timeout=12):
         return {"ok": False, "status": 0, "text": "", "error": str(exc)}
 
 
-def http_json(url, method="GET", data=None, headers=None, timeout=12):
-    res = http_request(url, method=method, data=data, headers=headers, timeout=timeout)
+def http_json(url, method="GET", data=None, headers=None, timeout=12, follow_redirects=True):
+    res = http_request(url, method=method, data=data, headers=headers, timeout=timeout, follow_redirects=follow_redirects)
     if res["ok"]:
         try:
             res["json"] = json.loads(res["text"]) if res["text"] else {}
@@ -548,17 +587,17 @@ def extract_entities(results):
     return investigation_service.extract_entities(results)
 
 
-def run_webcheck_cached(url, timeout=6.0, force_refresh=False):
+def run_webcheck_cached(url, timeout=6.0, force_refresh=False, inv_id=""):
     """Exécute Web-Check avec cache persistant SQLite par hôte pour éviter les appels redondants."""
     host = taxonomy.extract_host(url) or str(url).strip().lower()
     if not force_refresh and host:
-        cached = vault.get_cached_call("webcheck", host)
+        cached = vault.get_cached_call("webcheck", host, inv_id=inv_id or None)
         if cached is not None:
             log_activity("cache", f"[CACHE] webcheck '{host}' réutilisé (appel économisé)")
             return cached
     wc = webcheck.run_webcheck(url, timeout=timeout)
     if wc.get("ok") and host:
-        vault.put_cached_call("webcheck", wc, len((wc.get("tls") or {}).get("san") or []), host)
+        vault.put_cached_call("webcheck", wc, len((wc.get("tls") or {}).get("san") or []), host, inv_id=inv_id or None)
     return wc
 
 
@@ -612,10 +651,10 @@ def _maybe_rotate_vpn_on_saturation(reason="saturation SearXNG"):
         return False
 
 
-def searxng_search(query, categories="general", engines="", force_refresh=False, _allow_rotate=True):
+def searxng_search(query, categories="general", engines="", force_refresh=False, _allow_rotate=True, inv_id=""):
     global _SEARX_EMPTY_STREAK
     if not force_refresh:
-        cached = vault.get_cached_call("searxng", query, categories, engines)
+        cached = vault.get_cached_call("searxng", query, categories, engines, inv_id=inv_id or None)
         if cached is not None:
             log_activity("cache", f"[CACHE] searxng '{query[:60]}' -> {cached.get('count', 0)} résultat(s) (0 ms)")
             return cached
@@ -635,7 +674,7 @@ def searxng_search(query, categories="general", engines="", force_refresh=False,
     if not res["ok"] or not isinstance(res["json"], dict):
         if _allow_rotate and res.get("status") in (429, 503):
             if _maybe_rotate_vpn_on_saturation(f"HTTP {res.get('status')} SearXNG"):
-                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False)
+                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False, inv_id=inv_id)
         return {
             "ok": False,
             "query": query,
@@ -649,13 +688,13 @@ def searxng_search(query, categories="general", engines="", force_refresh=False,
     if _is_searx_saturated(res, items, unresponsive):
         _SEARX_EMPTY_STREAK += 1
         if _allow_rotate and _maybe_rotate_vpn_on_saturation("HTTP 429/CAPTCHA moteurs SearXNG"):
-            return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False)
+            return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False, inv_id=inv_id)
     elif len(items) == 0:
         _SEARX_EMPTY_STREAK += 1
         if _allow_rotate and _SEARX_EMPTY_STREAK >= 2:
             _SEARX_EMPTY_STREAK = 0
             if _maybe_rotate_vpn_on_saturation("2 requêtes SearXNG vides consécutives"):
-                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False)
+                return searxng_search(query, categories=categories, engines=engines, force_refresh=force_refresh, _allow_rotate=False, inv_id=inv_id)
     else:
         _SEARX_EMPTY_STREAK = 0
 
@@ -679,11 +718,11 @@ def searxng_search(query, categories="general", engines="", force_refresh=False,
         "unresponsive_engines": unresponsive,
     }
     if cleaned:
-        vault.put_cached_call("searxng", result, len(cleaned), query, categories, engines)
+        vault.put_cached_call("searxng", result, len(cleaned), query, categories, engines, inv_id=inv_id or None)
     return result
 
 
-def learned_expansions_for_target(target):
+def learned_expansions_for_target(target, inv_id=""):
     """
     Spec 06 — Boucle d'auto-enrichissement des termes : expansions apprises dans `term_index`
     (ex. « 68 000 » -> colmar, haut-rhin) pour une cible donnée (CP, lieux, années détectés).
@@ -696,7 +735,7 @@ def learned_expansions_for_target(target):
             cands.add(tok)
         t_norm = taxonomy.normalize_text(target)
         for t in cands:
-            row = vault.get_term(t)
+            row = vault.get_term(t, inv_id=inv_id)
             if row:
                 for e in row.get("expansions") or []:
                     if e and e not in t_norm and e not in out:
@@ -706,10 +745,10 @@ def learned_expansions_for_target(target):
     return out
 
 
-def expand_target_with_terms(target):
+def expand_target_with_terms(target, inv_id=""):
     """Ajoute les expansions apprises à la cible avant génération des requêtes (élargissement OR contrôlé)."""
     try:
-        exps = learned_expansions_for_target(target)
+        exps = learned_expansions_for_target(target, inv_id=inv_id)
     except Exception:
         return target
     if not exps:
@@ -752,7 +791,7 @@ def sanitize_person_queries(queries, target):
 
 def run_unified_searxng(target, preset="general", categories="general", engines="", inv_id=""):
     spec = taxonomy.parse_target_spec(target)
-    raw_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target), preset=preset), target)
+    raw_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(target, inv_id=inv_id), preset=preset), target)
     if inv_id:
         queries, skipped_queries = vault.filter_unexecuted_queries(inv_id, "searxng", raw_queries)
     else:
@@ -810,13 +849,13 @@ def run_unified_searxng(target, preset="general", categories="general", engines=
         if len(batch) == 1:
             results_map = {batch[0]: None}
             try:
-                results_map[batch[0]] = searxng_search(batch[0], categories=categories, engines=engines)
+                results_map[batch[0]] = searxng_search(batch[0], categories=categories, engines=engines, inv_id=inv_id)
             except Exception as exc:
                 results_map[batch[0]] = {"ok": False, "error": str(exc), "results": []}
         else:
             results_map = {}
             with ThreadPoolExecutor(max_workers=min(4, len(batch))) as pool:
-                futs = {pool.submit(searxng_search, q, categories=categories, engines=engines): q for q in batch}
+                futs = {pool.submit(searxng_search, q, categories=categories, engines=engines, inv_id=inv_id): q for q in batch}
                 for fut, q in futs.items():
                     try:
                         results_map[q] = fut.result()
@@ -951,7 +990,7 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
     combinés au noyau (`core_entity`), et bloque toute ré-émission de requête déjà exécutée.
     """
     append_tokens = [str(t).strip() for t in (append_tokens or []) if str(t).strip()]
-    all_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(full_target), preset=preset), full_target)
+    all_queries = sanitize_person_queries(build_osint_queries(expand_target_with_terms(full_target, inv_id=inv_id), preset=preset), full_target)
     norm_tokens = [taxonomy.normalize_text(t) for t in append_tokens]
     norm_tokens = [t for t in norm_tokens if t]
     delta_queries = [q for q in all_queries if any(tok in taxonomy.normalize_text(q) for tok in norm_tokens)]
@@ -972,7 +1011,7 @@ def run_delta_searxng(base_target, append_tokens, full_target, preset="general",
     unresponsive_engines = []
     for q in delta_queries:
         try:
-            sr = searxng_search(q, categories=categories)
+            sr = searxng_search(q, categories=categories, inv_id=inv_id)
         except Exception as exc:
             sr = {"ok": False, "error": str(exc), "results": []}
         if not sr["ok"]:
@@ -1257,18 +1296,21 @@ def build_markdown_report(inv):
     return export_service.build_markdown_report(inv, vault)
 
 
-def compute_avatar_dhash(image_url):
+def compute_avatar_dhash(image_url, inv_id=""):
     """P4 — Délègue le calcul de l'empreinte perceptuelle dHash 64-bit à osint-forensics (:8093)."""
     u = str(image_url or "").strip()
     if not u.startswith(("http://", "https://")):
         return ""
-    cached = vault.get_cached_call("avatar-dhash", u)
+    cached = vault.get_cached_call("avatar-dhash", u, inv_id=inv_id or None)
     if cached and cached.get("dhash"):
         return str(cached["dhash"])
-    res = http_json(f"{FORENSICS_URL}/avatar-hash", method="POST", data={"url": u}, timeout=10)
+    res = http_json(
+        f"{FORENSICS_URL}/avatar-hash", method="POST", data={"url": u},
+        timeout=10, follow_redirects=False,
+    )
     if res["ok"] and isinstance(res["json"], dict) and res["json"].get("ok") and res["json"].get("dhash"):
         dh = str(res["json"]["dhash"]).strip().lower()
-        vault.put_cached_call("avatar-dhash", {"ok": True, "dhash": dh}, 1, u)
+        vault.put_cached_call("avatar-dhash", {"ok": True, "dhash": dh}, 1, u, inv_id=inv_id or None)
         return dh
     return ""
 
@@ -1285,16 +1327,16 @@ def enrich_email_gravatar(email, inv_id="", target=""):
     md5_hash = hashlib.md5(em.encode("utf-8")).hexdigest()
 
     data = None
-    cached = vault.get_cached_call("gravatar", sha256_hash)
+    cached = vault.get_cached_call("gravatar", sha256_hash, inv_id=inv_id or None)
     if cached is not None:
         data = cached.get("profile")
     else:
         res = http_json(f"https://api.gravatar.com/v3/profiles/{sha256_hash}", timeout=8)
         if res["ok"] and isinstance(res["json"], dict) and res["json"].get("hash"):
             data = res["json"]
-            vault.put_cached_call("gravatar", {"ok": True, "profile": data}, 1, sha256_hash)
+            vault.put_cached_call("gravatar", {"ok": True, "profile": data}, 1, sha256_hash, inv_id=inv_id or None)
         elif res.get("status") == 404:
-            vault.put_cached_call("gravatar", {"ok": True, "profile": None}, 0, sha256_hash)
+            vault.put_cached_call("gravatar", {"ok": True, "profile": None}, 0, sha256_hash, inv_id=inv_id or None)
             return []
 
     if not isinstance(data, dict):
@@ -1307,7 +1349,7 @@ def enrich_email_gravatar(email, inv_id="", target=""):
     description = str(data.get("description") or "").strip()
     avatar_url = str(data.get("avatar_url") or "").strip()
     profile_url = str(data.get("profile_url") or f"https://gravatar.com/{sha256_hash}").strip()
-    dhash = compute_avatar_dhash(avatar_url) if avatar_url else ""
+    dhash = compute_avatar_dhash(avatar_url, inv_id=inv_id) if avatar_url else ""
 
     snippet_parts = [p for p in (job_title, company, location, description[:300], f"MD5:{md5_hash}") if p]
     to_store = [{
@@ -1371,7 +1413,7 @@ def query_opendata_gouv_entreprises(target_spec, inv_id):
     core = (target_spec or {}).get("core_entity", "").strip()
     if not core:
         return 0
-    cached = vault.get_cached_call("opendata-gouv", core)
+    cached = vault.get_cached_call("opendata-gouv", core, inv_id=inv_id or None)
     results = None
     if cached is not None:
         results = cached.get("results") or []
@@ -1380,7 +1422,7 @@ def query_opendata_gouv_entreprises(target_spec, inv_id):
         res = http_json(url, timeout=8)
         if res["ok"] and isinstance(res["json"], dict):
             results = res["json"].get("results") or []
-            vault.put_cached_call("opendata-gouv", {"ok": True, "results": results}, len(results), core)
+            vault.put_cached_call("opendata-gouv", {"ok": True, "results": results}, len(results), core, inv_id=inv_id or None)
     if not results:
         return 0
 
@@ -1446,7 +1488,7 @@ def query_orcid_public(target_spec, inv_id):
     core = (target_spec or {}).get("core_entity", "").strip()
     if not core:
         return 0
-    cached = vault.get_cached_call("orcid", core)
+    cached = vault.get_cached_call("orcid", core, inv_id=inv_id or None)
     items = None
     if cached is not None:
         items = cached.get("results") or []
@@ -1455,7 +1497,7 @@ def query_orcid_public(target_spec, inv_id):
         res = http_json(url, headers={"Accept": "application/json"}, timeout=8)
         if res["ok"] and isinstance(res["json"], dict):
             items = res["json"].get("expanded-result") or []
-            vault.put_cached_call("orcid", {"ok": True, "results": items}, len(items), core)
+            vault.put_cached_call("orcid", {"ok": True, "results": items}, len(items), core, inv_id=inv_id or None)
     if not items:
         return 0
 
@@ -1555,7 +1597,7 @@ def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_
         hits = None
         from_cache = False
         if not force_refresh:
-            cached = vault.get_cached_call("socmint-maigret", clean_u)
+            cached = vault.get_cached_call("socmint-maigret", clean_u, inv_id=inv_id or None)
             if cached is not None:
                 hits = cached.get("results") or []
                 from_cache = True
@@ -1570,7 +1612,7 @@ def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_
             if not res["ok"] or not isinstance(res["json"], dict):
                 return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
             hits = res["json"].get("results") or []
-            vault.put_cached_call("socmint-maigret", {"ok": True, "results": hits}, len(hits), clean_u)
+            vault.put_cached_call("socmint-maigret", {"ok": True, "results": hits}, len(hits), clean_u, inv_id=inv_id or None)
 
         to_store = []
         base_extra = list(extra_tags or [])
@@ -1579,7 +1621,7 @@ def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_
             url = h.get("url", "")
             meta = h.get("metadata") or {}
             og_img = str(meta.get("og_image") or h.get("og_image") or "").strip()
-            dhash = compute_avatar_dhash(og_img) if og_img else ""
+            dhash = compute_avatar_dhash(og_img, inv_id=inv_id) if og_img else ""
             to_store.append({
                 "source": "socmint-maigret",
                 "title": f"Profil {site} : {clean_u}",
@@ -1603,7 +1645,7 @@ def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_
     hits = None
     from_cache = False
     if not force_refresh:
-        cached = vault.get_cached_call("socmint-holehe", target)
+        cached = vault.get_cached_call("socmint-holehe", target, inv_id=inv_id or None)
         if cached is not None:
             hits = cached.get("results") or []
             from_cache = True
@@ -1618,7 +1660,7 @@ def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_
         if not res["ok"] or not isinstance(res["json"], dict):
             return {"ok": False, "error": res.get("error") or "Micro-conteneur socmint-worker (:8091) indisponible.", "results": []}
         hits = res["json"].get("results") or []
-        vault.put_cached_call("socmint-holehe", {"ok": True, "results": hits}, len(hits), target)
+        vault.put_cached_call("socmint-holehe", {"ok": True, "results": hits}, len(hits), target, inv_id=inv_id or None)
 
     to_store = []
     for h in hits:
@@ -1739,7 +1781,7 @@ def run_forensics_inspect(url, inv_id="", target="", force_refresh=False):
     data = None
     from_cache = False
     if not force_refresh:
-        cached = vault.get_cached_call("forensics", url)
+        cached = vault.get_cached_call("forensics", url, inv_id=inv_id or None)
         if cached is not None:
             data = cached
             from_cache = True
@@ -1759,7 +1801,7 @@ def run_forensics_inspect(url, inv_id="", target="", force_refresh=False):
         data = res["json"]
         if not data.get("ok"):
             return data
-        vault.put_cached_call("forensics", data, len((data.get("metadata") or {})), url)
+        vault.put_cached_call("forensics", data, len((data.get("metadata") or {})), url, inv_id=inv_id or None)
 
     meta = data.get("metadata") or {}
     extracted_text = str(data.get("extracted_text") or "")
@@ -2331,7 +2373,7 @@ def start_autopivot(inv_id, max_depth=2, max_pivots=5, min_confidence=0.55, wait
 
                     # 2. Enrichissement spécialisé synchrone (avec cache persistant !)
                     if ptype == "domain":
-                        wc = run_webcheck_cached(entity, timeout=5.0)
+                        wc = run_webcheck_cached(entity, timeout=5.0, inv_id=inv_id)
                         if wc.get("ok"):
                             for wf in webcheck.webcheck_to_findings(wc, target=inv_target or entity):
                                 wf["parent_finding_id"] = parent_fid
@@ -3059,9 +3101,10 @@ def run_zero_key_pivot(inv_id, entity_type, entity_value, max_depth=3, core_enti
                 path = "/enum/username" if mode == "enum_username" else "/enum/email"
                 key = "username" if mode == "enum_username" else "email"
                 payload = {key: v}
-                if _inv:
+                if _inv and _SOCMINT_CALLBACK_ENABLED:
                     payload["callback_url"] = f"http://127.0.0.1:{HUB_PORT}/api/socmint/callback?inv_id={urllib.parse.quote(_inv)}"
-                r = http_json(f"{SOCMINT_URL}{path}", method="POST", data=payload, timeout=60)
+                    payload["callback_token"] = SOCMINT_CALLBACK_TOKEN
+                r = http_json(f"{SOCMINT_URL}{path}", method="POST", data=payload, timeout=60, follow_redirects=False)
                 if r.get("ok") and isinstance(r.get("json"), dict):
                     return r["json"].get("results", []) or []
             except Exception:
@@ -3347,14 +3390,26 @@ class HubHandler(BaseHTTPRequestHandler):
         self.wfile.write(content)
 
     def _read_json_body(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0:
-            return {}
-        raw = self.rfile.read(length).decode("utf-8", errors="replace")
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
+            length = http_router.validate_post_request(self, allow_socmint_callback=True)
+        except http_router.RequestBodyError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=exc.status)
+            return None
+        if length == 0:
             return {}
+        raw_bytes = self.rfile.read(length)
+        if len(raw_bytes) != length:
+            self._send_json({"ok": False, "error": "Corps JSON incomplet."}, status=400)
+            return None
+        try:
+            body = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json({"ok": False, "error": "JSON invalide."}, status=400)
+            return None
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "error": "Le corps JSON doit être un objet."}, status=400)
+            return None
+        return body
 
     def do_GET(self):
         # Délègue à http_router.dispatch_get via handle_get_safe (garde-fou : JSON 500 garanti)
@@ -3363,6 +3418,31 @@ class HubHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         # Délègue à http_router.dispatch_post via handle_post_safe (garde-fou : JSON 500 garanti)
         http_router.handle_post_safe(self)
+
+    def _send_method_not_allowed(self):
+        body = b'{"ok":false,"error":"Method Not Allowed"}'
+        self.send_response(405)
+        self.send_header("Allow", "GET, POST")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self._send_method_not_allowed()
+
+    def do_OPTIONS(self):
+        self._send_method_not_allowed()
+
+    def do_PUT(self):
+        self._send_method_not_allowed()
+
+    def do_PATCH(self):
+        self._send_method_not_allowed()
+
+    def do_DELETE(self):
+        self._send_method_not_allowed()
 
     def log_message(self, fmt, *args):
         print(f"[osint-hub] {self.address_string()} - {fmt % args}", flush=True)
@@ -3376,7 +3456,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    apikeys._secure_data_dir()
     vault.init_db()
     server = ThreadingHTTPServer(("0.0.0.0", HUB_PORT), HubHandler)
     print(f"[osint-hub] Command Center listening on 0.0.0.0:{HUB_PORT}", flush=True)

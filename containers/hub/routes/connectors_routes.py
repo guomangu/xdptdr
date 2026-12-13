@@ -2,6 +2,8 @@
 """Routes connecteurs & workers du Hub (/api/webcheck, /api/deep/*, /api/darkweb/*, /api/socmint/*, /api/forensics/*, /api/archive*) — extraites de app.py §2.2.1. 100 % stdlib."""
 
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
 import re
@@ -17,6 +19,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+_CONTAINERS_ROOT = str(Path(__file__).resolve().parents[2])
+if _CONTAINERS_ROOT not in sys.path:
+    sys.path.insert(0, _CONTAINERS_ROOT)
+
 import apikeys
 import connector_result
 import darkweb
@@ -32,20 +39,26 @@ import sse_bus
 import taxonomy
 import tree_engine
 import vault
+from common import url_security
 import webcheck
 import app as A
 
 
 def handle_post(handler, parsed, body, A=None) -> bool:
     if parsed.path == "/api/webcheck":
-        url = str(body.get("url", "")).strip()
+        raw_url = str(body.get("url", "")).strip()
+        try:
+            url = url_security.validate_web_target(raw_url).url
+        except url_security.UnsafeURL as exc:
+            handler._send_json({"ok": False, "error": str(exc)}, status=400)
+            return True
         inv_id = str(body.get("inv_id", "")).strip() or "webcheck"
         target = str(body.get("target", "")).strip()
         force_refresh = bool(body.get("force_refresh", False))
         if not url:
             handler._send_json({"ok": False, "error": "URL ou domaine requis."}, status=400)
             return True
-        wc = A.run_webcheck_cached(url, timeout=6.0, force_refresh=force_refresh)
+        wc = A.run_webcheck_cached(url, timeout=6.0, force_refresh=force_refresh, inv_id=inv_id)
         # LOT 3 : enrichissement keyless automatique (DoH/OTX/InternetDB/RIPEstat) en arrière-plan
         threading.Thread(target=webcheck.enrich_host_keyless, args=(url, inv_id, target or url), daemon=True).start()
         stored = 0
@@ -134,7 +147,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             if res is None:
                 res = darkweb.search_ahmia_passive(
                     query, inv_id=inv_id, target=target, force_refresh=force_refresh,
-                    fallback_searxng_fn=lambda q_fb: A.searxng_search(q_fb, categories="general"),
+                    fallback_searxng_fn=lambda q_fb: A.searxng_search(q_fb, categories="general", inv_id=inv_id),
                 )
         except Exception as exc:
             A.log_activity("darkweb", f"Erreur Dark Web isolée pour '{query}' : {exc}", level="error")
@@ -154,12 +167,25 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         if not url:
             handler._send_json({"ok": False, "error": "Paramètre 'url' requis."}, status=400)
             return True
-        snap = A.http_json(f"{A.RENDERER_URL}/snapshot", method="POST", data={"url": url, "use_tor": use_tor}, timeout=90)
+        try:
+            url = url_security.validate_url(url, allow_onion=bool(use_tor)).url
+        except url_security.UnsafeURL as exc:
+            handler._send_json({"ok": False, "error": str(exc)}, status=400)
+            return True
+        snap = A.http_json(
+            f"{A.RENDERER_URL}/snapshot", method="POST",
+            data={"url": url, "use_tor": use_tor}, timeout=90,
+            follow_redirects=False,
+        )
         if not snap.get("ok") or not isinstance(snap.get("json"), dict) or not snap["json"].get("ok"):
             handler._send_json({"ok": False, "error": "Snapshot renderer indisponible.", "detail": snap.get("json") or snap.get("error", "")}, status=502)
             return True
         meta = snap["json"]
-        insp = A.http_json(f"{A.FORENSICS_URL}/inspect-local", method="POST", data={"path": meta.get("path", "")}, timeout=30)
+        insp = A.http_json(
+            f"{A.FORENSICS_URL}/inspect-local", method="POST",
+            data={"path": meta.get("path", "")}, timeout=30,
+            follow_redirects=False,
+        )
         forensics_meta = insp.get("json") if insp.get("ok") and isinstance(insp.get("json"), dict) else {}
         health = A.get_global_health()
         vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnu")
@@ -185,6 +211,17 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         handler._send_json(A.run_socmint_sync(target, mode=mode, inv_id=inv_id))
         return True
     if parsed.path == "/api/socmint/callback":
+        try:
+            peer = ipaddress.ip_address(handler.client_address[0])
+            if peer.ipv4_mapped:
+                peer = peer.ipv4_mapped
+        except (ValueError, IndexError, TypeError):
+            peer = None
+        supplied = str(handler.headers.get("X-SOCMINT-Callback-Token", ""))
+        expected = str(getattr(A, "SOCMINT_CALLBACK_TOKEN", ""))
+        if not peer or not peer.is_loopback or not expected or not hmac.compare_digest(supplied, expected):
+            handler._send_json({"ok": False, "error": "Callback SOCMINT non autorisé."}, status=403)
+            return True
         inv_id = str(body.get("inv_id", "")).strip() or urllib.parse.parse_qs(parsed.query).get("inv_id", [""])[0] or "socmint"
         target = str(body.get("target", "") or body.get("query", "")).strip()
         raw_results = body.get("results") if isinstance(body.get("results"), list) else [body]
@@ -204,6 +241,11 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         url = str(body.get("url", "")).strip()
         inv_id = str(body.get("inv_id", "")).strip()
         target = str(body.get("target", "")).strip()
+        try:
+            url = url_security.validate_url(url).url
+        except url_security.UnsafeURL as exc:
+            handler._send_json({"ok": False, "error": str(exc)}, status=400)
+            return True
         handler._send_json(A.run_forensics_inspect(url, inv_id=inv_id, target=target))
         return True
     if parsed.path == "/api/archive":
@@ -213,6 +255,11 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         target = str(body.get("target", "")).strip()
         send_ab = bool(body.get("send_to_archivebox", True))
         visual_capture = bool(body.get("visual_capture", False))
+        try:
+            url = url_security.validate_url(url).url
+        except url_security.UnsafeURL as exc:
+            handler._send_json({"ok": False, "error": str(exc)}, status=400)
+            return True
         health = A.get_global_health()
         vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
         res = vault.archive_url(
@@ -228,12 +275,26 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         return True
     if parsed.path == "/api/archive/batch":
         urls_items = body.get("urls") or []
+        if not isinstance(urls_items, list):
+            handler._send_json({"ok": False, "error": "Le champ 'urls' doit être une liste."}, status=400)
+            return True
+        safe_urls = []
+        for index, item in enumerate(urls_items[:10]):
+            if not isinstance(item, dict):
+                handler._send_json({"ok": False, "error": f"URL invalide à l’index {index}."}, status=400)
+                return True
+            try:
+                safe_url = url_security.validate_url(str(item.get("url", ""))).url
+            except url_security.UnsafeURL as exc:
+                handler._send_json({"ok": False, "error": f"URL refusée à l’index {index}: {exc}"}, status=400)
+                return True
+            safe_urls.append({**item, "url": safe_url})
         inv_id = str(body.get("inv_id", "")).strip()
         target = str(body.get("target", "")).strip()
         health = A.get_global_health()
         vpn_ip = health["services"]["sentinel"]["public_ip"].get("ip", "Inconnue")
-        vault.archive_batch_async(urls_items, inv_id=inv_id, target=target, vpn_ip=vpn_ip)
-        handler._send_json({"ok": True, "queued": min(len(urls_items), 10)})
+        vault.archive_batch_async(safe_urls, inv_id=inv_id, target=target, vpn_ip=vpn_ip)
+        handler._send_json({"ok": True, "queued": len(safe_urls)})
         return True
     return False
 

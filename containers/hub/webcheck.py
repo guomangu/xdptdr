@@ -7,12 +7,18 @@ identifiants analytiques (UA-/G-/GTM-) et fichiers d'exposition (/robots.txt, /.
 """
 
 import re
-import socket
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
+
+_CONTAINERS_ROOT = str(Path(__file__).resolve().parents[1])
+if _CONTAINERS_ROOT not in sys.path:
+    sys.path.insert(0, _CONTAINERS_ROOT)
+from common import url_security
 
 
 class _RedirectTracker(urllib.request.HTTPRedirectHandler):
@@ -37,9 +43,12 @@ def _normalize_url(url_or_domain):
         return "", ""
     if not raw.startswith(("http://", "https://")):
         raw = "https://" + raw
-    parsed = urllib.parse.urlparse(raw)
-    host = (parsed.hostname or "").lower()
-    return raw, host
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        return raw, host
+    except ValueError:
+        return "", ""
 
 
 def _extract_tls_info(host, port=443, timeout=4.0):
@@ -49,7 +58,8 @@ def _extract_tls_info(host, port=443, timeout=4.0):
 
     ctx = ssl.create_default_context()
     try:
-        with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock = url_security.connect_public_host(host, port, timeout=timeout)
+        with sock:
             with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                 cert = ssock.getpeercert() or {}
                 cipher = ssock.cipher()
@@ -60,7 +70,8 @@ def _extract_tls_info(host, port=443, timeout=4.0):
             unverified = ssl.create_default_context()
             unverified.check_hostname = False
             unverified.verify_mode = ssl.CERT_NONE
-            with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock = url_security.connect_public_host(host, port, timeout=timeout)
+            with sock:
                 with unverified.wrap_socket(sock, server_hostname=host) as ssock:
                     return {
                         "ok": False,
@@ -251,9 +262,14 @@ def run_webcheck(url_or_domain, timeout=6.0):
     url, host = _normalize_url(url_or_domain)
     if not url or not host:
         return {"ok": False, "error": "URL ou domaine invalide."}
+    try:
+        validated = url_security.validate_url(url)
+    except url_security.UnsafeURL as exc:
+        return {"ok": False, "error": str(exc)}
 
+    url, host = validated.url, validated.host
     parsed = urllib.parse.urlparse(url)
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = validated.port
 
     # 1. Certificat TLS/X.509 (même si l'URL était http://, on sonde 443 si pas de port custom)
     tls_port = port if parsed.scheme == "https" else 443
@@ -261,8 +277,7 @@ def run_webcheck(url_or_domain, timeout=6.0):
 
     # 2. En-têtes HTTP, chaîne de redirections & empreinte HTML
     redirect_chain = []
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
+    opener = url_security.build_safe_opener(
         _RedirectTracker(redirect_chain),
     )
 
@@ -328,7 +343,7 @@ def run_webcheck(url_or_domain, timeout=6.0):
     external_uids = extract_external_uids(html_sample, host=host)
 
     # 3. Fichiers d'exposition standard (timeout court 3s)
-    base_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    base_opener = url_security.build_safe_opener()
     final_parsed = urllib.parse.urlparse(http_info["final_url"])
     origin = f"{final_parsed.scheme or 'https'}://{final_parsed.netloc or host}"
     robots_info = _fetch_text_opportunistic(base_opener, f"{origin}/robots.txt", timeout=3.0)

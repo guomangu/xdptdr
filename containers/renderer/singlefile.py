@@ -14,7 +14,15 @@ import gzip
 import hashlib
 import mimetypes
 import re
+import sys
 import urllib.parse
+import urllib.request
+from pathlib import Path
+
+_CONTAINERS_ROOT = str(Path(__file__).resolve().parents[1])
+if _CONTAINERS_ROOT not in sys.path:
+    sys.path.insert(0, _CONTAINERS_ROOT)
+from common import url_security
 
 ONION_HOST_RE = re.compile(r"^[a-z2-7]{56}\.onion$", re.IGNORECASE)
 
@@ -132,14 +140,12 @@ def build_singlefile_html(dom_html: str, base_url: str = "", resource_fetcher=No
 
 def _default_fetcher(url: str, max_bytes: int):
     """Télécharge une ressource (jamais de proxy local ; bornes strictes)."""
-    import urllib.request
-
     try:
         req = urllib.request.Request(
             url,
             headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"},
         )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        opener = url_security.build_safe_opener()
         with opener.open(req, timeout=10) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if not any(t in ctype for t in ("text/", "css", "javascript", "image/", "svg", "json", "font", "woff")):

@@ -198,9 +198,61 @@ def delete_investigation(inv_id: str, human_confirmed: bool = False) -> dict:
     A = _app()
     if not human_confirmed:
         return require_human_confirmation("delete_investigation", {"inv_id": inv_id})
-    items = [i for i in A.load_investigations() if i.get("id") != inv_id]
-    A.save_investigations(items)
-    return {"ok": True, "deleted": inv_id}
+    items = A.load_investigations()
+    if not any(i.get("id") == inv_id for i in items):
+        return {"ok": False, "error": "Dossier introuvable.", "inv_id": inv_id}
+    try:
+        purge = vault.purge_investigation_data(inv_id)
+    except Exception as exc:
+        return {"ok": False, "error": f"Purge du dossier impossible : {exc}", "inv_id": inv_id}
+    if not isinstance(purge, dict):
+        return {"ok": False, "error": "Résultat de purge invalide; dossier conservé.", "inv_id": inv_id}
+    if not purge.get("ok"):
+        return {
+            "ok": False,
+            "error": "Purge incomplète; le dossier est conservé pour permettre une nouvelle tentative.",
+            "inv_id": inv_id,
+            "purge": purge,
+            "errors": list(purge.get("errors") or []),
+        }
+    A.save_investigations([i for i in items if i.get("id") != inv_id])
+    return {
+        "ok": True,
+        "deleted": inv_id,
+        **delete_purge_summary(purge),
+        "purge": purge,
+        "errors": list(purge.get("errors") or []),
+    }
+
+
+def delete_purge_summary(purge: dict) -> dict:
+    """Expose partial retention counts so callers cannot report a full deletion."""
+    reasons = list(purge.get("partial_reasons") or [])
+    try:
+        retained_external = max(0, int(purge.get("retained_external_archives", 0) or 0))
+    except (TypeError, ValueError):
+        retained_external = 0
+    try:
+        retained_snapshots = max(0, int(purge.get("retained_shared_snapshots", 0) or 0))
+    except (TypeError, ValueError):
+        retained_snapshots = 0
+    complete = bool(purge.get("complete", not bool(reasons))) and not reasons and not retained_external and not retained_snapshots
+    warnings = []
+    if retained_external:
+        warnings.append(f"{retained_external} archive(s) externes ArchiveBox restent conservées.")
+    if retained_snapshots:
+        warnings.append(f"{retained_snapshots} snapshot(s) partagé(s) restent conservés car leur attribution n’est pas vérifiable.")
+    if not complete and not warnings:
+        detail = ", ".join(str(reason) for reason in reasons if reason)
+        warnings.append("La purge locale reste partielle" + (f" ({detail})" if detail else "."))
+    return {
+        "complete": complete,
+        "partial": not complete,
+        "retained_external_archives": retained_external,
+        "retained_shared_snapshots": retained_snapshots,
+        "partial_reasons": reasons,
+        **({"warning": " ".join(warnings)} if warnings else {}),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +683,7 @@ def audited_call(actor: str, scope: str, tool: str, fn, params: dict = None):
 
 
 def authorize(headers, required_scope: str) -> dict:
-    """Autorise la requête (header X-Agent-Token) pour le scope requis."""
+    """Autorise la requête avec un token X-Agent-Token provisionné et son scope."""
     token = ""
     try:
         token = str(headers.get("X-Agent-Token", "") or headers.get("x-agent-token", "") or "")

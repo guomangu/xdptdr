@@ -267,7 +267,7 @@ def run_bounded_playbook(inv_id: str, plan: dict, connectors: list = None, max_b
     A = _app()
 
     def searxng_fn(q):
-        res = A.searxng_search(q, categories="general")
+        res = A.searxng_search(q, categories="general", inv_id=inv_id)
         items = res.get("results", []) if isinstance(res, dict) else []
         if items and inv_id:
             return vault.store_findings(inv_id, str(plan.get("core_entity") or q), [
@@ -302,7 +302,7 @@ def run_bounded_playbook(inv_id: str, plan: dict, connectors: list = None, max_b
             return 0
 
     def webcheck_fn(url):
-        wc = A.run_webcheck_cached(url, timeout=6.0)
+        wc = A.run_webcheck_cached(url, timeout=6.0, inv_id=inv_id)
         if isinstance(wc, dict) and wc.get("ok") and inv_id:
             import webcheck as _wc
             items = _wc.webcheck_to_findings(wc, target=str(plan.get("core_entity") or url))

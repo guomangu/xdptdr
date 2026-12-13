@@ -71,6 +71,7 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
         return True
     if parsed.path == "/api/parse-target":
         q = qs.get("q", [""])[0]
+        inv_id = qs.get("inv_id", [""])[0]
         preset = qs.get("preset", ["general"])[0]
         spec = taxonomy.parse_target_spec(q)
         queries_preview = A.build_osint_queries(q, preset=preset) if q.strip() else []
@@ -90,7 +91,7 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
                 "execution_plan": exec_plan,
                 "variants": taxonomy.generate_identity_variants(spec, max_variants=8),
                 "queries_preview": queries_preview,
-                "term_expansions": A.learned_expansions_for_target(q),
+                "term_expansions": A.learned_expansions_for_target(q, inv_id=inv_id),
             },
         })
         return True
@@ -211,6 +212,10 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         return True
     if parsed.path == "/api/settings/apikeys":
         saved = apikeys.save_keys(body)
+        if not saved.get("ok"):
+            code = 500 if "fichier" in str(saved.get("error", "")).lower() or "stockage" in str(saved.get("error", "")).lower() else 400
+            handler._send_json(saved, status=code)
+            return True
         sf_sync = apikeys.sync_keys_to_spiderfoot(A.SPIDERFOOT_URL, A.http_json)
         saved["spiderfoot_sync"] = sf_sync
         handler._send_json(saved)

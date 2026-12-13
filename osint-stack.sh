@@ -155,15 +155,27 @@ prepare_workspace() {
         "${SCRIPT_DIR}/portainer-data" \
         "${IMAGES_DIR}"
 
+    local searxng_cfg="${SCRIPT_DIR}/searxng-data/settings.yml"
+    if [ -L "${SCRIPT_DIR}/searxng-data" ] || [ -L "${searxng_cfg}" ]; then
+        warn "Lien symbolique refusé pour searxng-data/settings.yml."
+        return 1
+    fi
+    chmod 700 "${SCRIPT_DIR}/searxng-data" || { warn "Impossible de restreindre searxng-data à 0700."; return 1; }
+    if [ -f "${searxng_cfg}" ]; then
+        chmod 600 "${searxng_cfg}" || { warn "Impossible de restreindre settings.yml à 0600."; return 1; }
+    fi
+
     chmod +x "${SCRIPT_DIR}/sentinel-entrypoint.sh"
 
     # Génération d'une clé secrète aléatoire pour SearXNG si le placeholder est encore présent
-    local searxng_cfg="${SCRIPT_DIR}/searxng-data/settings.yml"
     if [ -f "${searxng_cfg}" ] && grep -q "__SEARXNG_SECRET_KEY__" "${searxng_cfg}"; then
         local rand_key
         rand_key="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
         sed -i "s/__SEARXNG_SECRET_KEY__/${rand_key}/g" "${searxng_cfg}"
         ok "Clé secrète SearXNG générée automatiquement dans searxng-data/settings.yml."
+    fi
+    if [ -f "${searxng_cfg}" ]; then
+        chmod 600 "${searxng_cfg}" || warn "Permissions de searxng-data/settings.yml non restreintes."
     fi
 
     # Détection dynamique de l'UID, du socket Podman et de SELinux (Fedora vs autres distros)
@@ -354,14 +366,14 @@ provision_containers() {
     fi
 
     # 5. Interface Centrale OSINT Hub (port 8090)
-    if should_build_local "${IMG_HUB}" "${SCRIPT_DIR}/containers/hub" "${force_rebuild}" "${offline_archives}"; then
+    if should_build_local "${IMG_HUB}" "${SCRIPT_DIR}/containers" "${force_rebuild}" "${offline_archives}"; then
         info "Construction de l'interface centrale OSINT Hub (${IMG_HUB})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
             -t "${IMG_HUB}" \
             -f "${SCRIPT_DIR}/containers/hub/Containerfile" \
-            "${SCRIPT_DIR}/containers/hub"
+            "${SCRIPT_DIR}/containers"
     else
         ok "Image déjà présente : ${IMG_HUB}"
     fi
@@ -380,27 +392,27 @@ provision_containers() {
     fi
 
     # 7. Micro-conteneur Headless Renderer (port interne 8092 — Chromium headless)
-    if should_build_local "${IMG_RENDERER}" "${SCRIPT_DIR}/containers/renderer" "${force_rebuild}" "${offline_archives}"; then
+    if should_build_local "${IMG_RENDERER}" "${SCRIPT_DIR}/containers" "${force_rebuild}" "${offline_archives}"; then
         info "Construction du micro-conteneur Headless Renderer (${IMG_RENDERER})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
             -t "${IMG_RENDERER}" \
             -f "${SCRIPT_DIR}/containers/renderer/Containerfile" \
-            "${SCRIPT_DIR}/containers/renderer"
+            "${SCRIPT_DIR}/containers"
     else
         ok "Image déjà présente : ${IMG_RENDERER}"
     fi
 
     # 8. Micro-conteneur Document Forensics (port interne 8093 — ExifTool + Poppler + OCR)
-    if should_build_local "${IMG_FORENSICS}" "${SCRIPT_DIR}/containers/forensics" "${force_rebuild}" "${offline_archives}"; then
+    if should_build_local "${IMG_FORENSICS}" "${SCRIPT_DIR}/containers" "${force_rebuild}" "${offline_archives}"; then
         info "Construction du micro-conteneur Document Forensics (${IMG_FORENSICS})..."
         local build_flags=()
         [ "${force_rebuild}" = "true" ] && build_flags+=(--pull --no-cache)
         podman build "${build_flags[@]}" \
             -t "${IMG_FORENSICS}" \
             -f "${SCRIPT_DIR}/containers/forensics/Containerfile" \
-            "${SCRIPT_DIR}/containers/forensics"
+            "${SCRIPT_DIR}/containers"
     else
         ok "Image déjà présente : ${IMG_FORENSICS}"
     fi

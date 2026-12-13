@@ -17,7 +17,8 @@ RUN apk add --no-cache \
       ca-certificates
 
 WORKDIR /opt/forensics
-COPY forensics.py /opt/forensics/forensics.py
+COPY common /opt/forensics/common
+COPY forensics/forensics.py /opt/forensics/forensics.py
 
 RUN mkdir -p /data/snapshots
 

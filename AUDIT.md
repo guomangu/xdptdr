@@ -114,3 +114,14 @@ Le 13 décembre 2026, Hub et SearXNG ont été démarrés depuis une copie tempo
 - **Le Hub ne signale pas cette qualité de service au même endroit que son résultat de recherche.** La réponse SearXNG contient les moteurs en panne; le parcours d’investigation ne transforme pas ces statuts en erreur claire ou en indication de couverture limitée.
 
 Ce contrôle a également confirmé que poursuivre avec les seules pages trouvées par nom, sans date ou autre ancre d’identité, risquerait de confondre des homonymes. La phase de recherche personnelle reste à reprendre avec un lien public fourni par l’utilisateur ou un domaine/nom d’employeur qu’il confirme publiquement.
+
+## Addendum — corrections de sécurité Phase 4
+
+Le 13 décembre 2026, le backend a reçu des garde-fous de routes, d’URL sortantes, de callbacks et de stockage de secrets. Cette mise à jour a été vérifiée statiquement; elle n’inclut pas de tests d’intégration réseau ni de démarrage de conteneurs.
+
+- Les routes API historiques vérifient l’hôte et l’origine locale/configurée; les POST exigent un objet JSON avec `Content-Type` et une taille maximale de 2 Mio. `HEAD`, `OPTIONS` et les autres méthodes non prises en charge ne livrent pas de contenu privé. `/api/v1/control/*` exige un token provisionné et le scope correspondant.
+- Les clients HTTP Hub, forensics et archives valident les URL, rejettent les hôtes privés et épinglent les connexions aux adresses DNS validées. Le proxy utilisé par Chromium réapplique la politique aux navigations et sous-ressources. Les callbacks SOCMINT utilisent une capacité temporaire, liée à un pair loopback, et refusent les redirections.
+- Les fichiers de clés/API tokens sont écrits atomiquement en mode `0600`; `HUB_DATA_DIR` est durci en `0700` et les chemins contenant un lien symbolique sont refusés. Une configuration de clés corrompue est conservée et signalée, sans remplacement silencieux. Le secret SearXNG versionné est un marqueur remplacé au premier démarrage.
+- La suppression confirmée purge les données locales avant de retirer l’entrée d’enquête. Une purge locale incomplète garde le dossier pour permettre une nouvelle tentative. Les éléments déjà envoyés à ArchiveBox partagé restent à distance, car ownership et refcount ne sont pas vérifiables; aucune suppression distante par URL partagée n’est tentée. La réponse indique `complete: false`, `partial: true`, le nombre `retained_external_archives` et les raisons de rétention.
+
+Les échanges avec des services tiers gardent leurs propres comportements de redirection et de rétention. La vérification de ces politiques en exécution, les tests SSRF/CSRF isolés et la revue visuelle restent à effectuer par l’étape QA.
