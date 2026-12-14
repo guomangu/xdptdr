@@ -302,6 +302,8 @@ for f in containers/hub/static/js/*.js; do node --check "$f"; done
 
 `./osint-stack.sh` démarre le profil `light`; `./osint-stack.sh up full` démarre aussi SpiderFoot, ArchiveBox et Portainer. `./osint-stack.sh update` compare l’empreinte SHA-256 du contexte (chemins triés, types, modes et contenu, ou cible des liens symboliques) stockée sous le label `io.xdptdr.build-context-sha256`, reconstruit les images dont l’empreinte diffère, puis recrée les conteneurs concernés. Ces commandes peuvent télécharger des images et démarrer les services; elles ne font pas partie des tests CI. Pour construire les images hors-ligne, provisionnez-les à l’avance et utilisez `./osint-stack.sh export-images` puis `./osint-stack.sh import-images` sur la machine cible.
 
+Après un démarrage ou une mise à jour réussis, le script sonde `GET http://127.0.0.1:${HUB_PORT:-8090}/api/health` avant d’afficher les URL. Le délai total `HUB_READY_TIMEOUT_SECONDS` vaut 120 secondes par défaut (bornes autorisées : 1–900); `HUB_READY_POLL_INTERVAL_SECONDS` vaut 2 secondes par défaut (bornes : 1–10). Ce test confirme uniquement que l’API HTTP du Hub répond. Il ne garantit pas la connexion VPN ni la disponibilité des fournisseurs et services optionnels. En cas de timeout, le script retourne une erreur sans arrêter les conteneurs; consultez `./osint-stack.sh status` et `./osint-stack.sh logs osint-hub`.
+
 Les contextes de build sont définis par `compose.yml` et `osint-stack.sh`. En particulier, Hub, Renderer et Forensics utilisent `containers/` comme contexte afin d’inclure les modules partagés; utilisez le script de déploiement pour éviter un contexte incomplet.
 
 ### Entrées de build reproductibles
