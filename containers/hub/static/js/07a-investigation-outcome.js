@@ -3,6 +3,168 @@ const _contactReviewStatesByInv = new Map();
 let _contactCandidatesForDisplay = [];
 let _contactReviewViewRestored = false;
 
+const enrichmentTaskLabels = Object.freeze({
+  archive: 'Archivage',
+  forensics: 'Analyse de documents',
+  webcheck: 'Vérification Web',
+  socmint: 'Sources sociales',
+  gravatar: 'Profil Gravatar',
+  person_enrich: 'Profils publics',
+  github: 'Profils GitHub',
+  deep_sources: 'Sources approfondies',
+  keyless_sources: 'Sources publiques',
+});
+
+const enrichmentStateLabels = Object.freeze({
+  pending: 'En attente',
+  running: 'En cours',
+  complete: 'Terminé',
+  failed: 'Échec',
+  unknown: 'Suivi indisponible',
+});
+
+const autonomousMonitorLabels = Object.freeze({
+  spiderfoot: 'SpiderFoot',
+  autopivot: 'Recherches complémentaires',
+});
+
+function normalizedEnrichmentState(value) {
+  const state = String(value || '').toLowerCase();
+  return Object.prototype.hasOwnProperty.call(enrichmentStateLabels, state) ? state : 'unknown';
+}
+
+function renderInvestigationProgress(progress = {}) {
+  const summary = document.getElementById('search-outcome-summary');
+  if (!summary) return;
+
+  const jobs = Array.isArray(progress.jobs) ? progress.jobs : null;
+  const jobList = jobs || [progress];
+  const rows = [];
+  const jobStatuses = [];
+  jobList.forEach((job, index) => {
+    if (!job || typeof job !== 'object') return;
+    const appTasks = Array.isArray(job.enrichment_tasks) ? job.enrichment_tasks : [];
+    const legacyPending = Array.isArray(job.pending_enrichments) ? job.pending_enrichments : [];
+    const taskMap = new Map();
+    appTasks.forEach(task => {
+      if (!task || typeof task !== 'object') return;
+      const name = Object.prototype.hasOwnProperty.call(enrichmentTaskLabels, task.name) ? task.name : 'deep_sources';
+      const status = normalizedEnrichmentState(task.status);
+      const current = taskMap.get(name);
+      if (!current || ['pending', 'running', 'unknown'].includes(status) || status === 'failed') taskMap.set(name, status);
+    });
+    if (!appTasks.length) {
+      legacyPending.forEach(item => {
+        const name = typeof item === 'string' ? item : (item && item.name);
+        if (typeof name === 'string' && Object.prototype.hasOwnProperty.call(enrichmentTaskLabels, name)) {
+          taskMap.set(name, normalizedEnrichmentState(item && item.status || 'pending'));
+        }
+      });
+    }
+
+    const autonomous = job.autonomous_monitors && typeof job.autonomous_monitors === 'object'
+      ? job.autonomous_monitors : {};
+    const monitorStates = job.monitor_statuses && typeof job.monitor_statuses === 'object'
+      ? job.monitor_statuses : {};
+    const jobPrefix = jobs ? `Recherche ${index + 1} · ` : '';
+    const taskRows = Array.from(taskMap, ([name, status]) => ({label: `${jobPrefix}${enrichmentTaskLabels[name]}`, status}));
+    Object.entries(autonomousMonitorLabels).forEach(([name, label]) => {
+      if (autonomous[`${name}_requested`] !== true) return;
+      taskRows.push({label: `${jobPrefix}${label}`, status: normalizedEnrichmentState(monitorStates[name] || 'unknown')});
+    });
+
+    const appStatus = normalizedEnrichmentState(
+      job.tracked_enrichment_status || job.enrichment_status || (taskRows.length ? 'pending' : 'unknown'),
+    );
+    const allJobStates = [appStatus, ...taskRows.map(row => row.status)];
+    const jobStatus = allJobStates.some(status => ['pending', 'running', 'unknown'].includes(status))
+      ? (allJobStates.includes('unknown') ? 'unknown' : (allJobStates.includes('running') ? 'running' : 'pending'))
+      : (allJobStates.includes('failed') ? 'failed' : 'complete');
+    jobStatuses.push(jobStatus);
+    rows.push({label: `${jobPrefix}Enrichissements`, status: jobStatus});
+    rows.push(...taskRows);
+  });
+
+  if (progress.untracked_monitor_states && typeof progress.untracked_monitor_states === 'object') {
+    Object.entries(autonomousMonitorLabels).forEach(([name, label]) => {
+      const status = progress.untracked_monitor_states[name];
+      if (status) rows.push({label, status: normalizedEnrichmentState(status)});
+    });
+  }
+
+  const allStates = rows.length ? rows.map(row => row.status) : jobStatuses;
+  if (!allStates.length) allStates.push(normalizedEnrichmentState(progress.tracked_enrichment_status || progress.enrichment_status || 'unknown'));
+  const isNonFinal = allStates.some(status => ['pending', 'running', 'unknown'].includes(status));
+  const hasFailed = allStates.some(status => status === 'failed');
+  const overallStatus = isNonFinal
+    ? (allStates.includes('unknown') ? 'unknown' : (allStates.includes('running') ? 'running' : 'pending'))
+    : (hasFailed ? 'failed' : 'complete');
+  const signature = JSON.stringify({overallStatus, rows, jobStatuses});
+  if (summary.dataset.enrichmentSignature === signature) return;
+
+  summary.hidden = false;
+  summary.dataset.enrichmentStatus = overallStatus;
+  summary.dataset.enrichmentSignature = signature;
+  summary.dataset.trackingStatus = overallStatus;
+  let trackingHeading = summary.querySelector('.outcome-tracking-heading');
+  if (!trackingHeading) {
+    trackingHeading = document.createElement('div');
+    trackingHeading.className = 'outcome-heading outcome-tracking-heading';
+    const title = document.createElement('strong');
+    title.textContent = 'Suivi global';
+    const badge = document.createElement('span');
+    badge.className = 'badge b-info';
+    trackingHeading.append(title, badge);
+    summary.prepend(trackingHeading);
+  }
+  const globalBadge = trackingHeading.querySelector('.badge');
+  if (globalBadge) {
+    globalBadge.textContent = enrichmentStateLabels[overallStatus];
+    globalBadge.className = `badge ${overallStatus === 'complete' ? 'b-ok' : (overallStatus === 'failed' ? 'b-err' : 'b-info')}`;
+  }
+  let line = summary.querySelector('.outcome-enrichment');
+  if (!line) {
+    line = document.createElement('p');
+    line.className = 'outcome-enrichment';
+    summary.append(line);
+  }
+  const activeCount = jobStatuses.filter(status => ['pending', 'running', 'unknown'].includes(status)).length +
+    Object.values(progress.untracked_monitor_states || {}).filter(status => ['pending', 'running', 'unknown'].includes(normalizedEnrichmentState(status))).length;
+  line.textContent = 'Enrichissements : ';
+  const statusText = document.createElement('strong');
+  statusText.textContent = enrichmentStateLabels[overallStatus];
+  line.append(statusText);
+  if (activeCount) line.append(document.createTextNode(` · ${activeCount} suivi(s) non terminé(s)`));
+
+  let taskList = summary.querySelector('.outcome-enrichment-tasks');
+  if (!taskList) {
+    taskList = document.createElement('ul');
+    taskList.className = 'outcome-enrichment-tasks';
+    taskList.setAttribute('aria-label', 'État des enrichissements');
+    line.after(taskList);
+  }
+  taskList.innerHTML = rows.map(row =>
+    `<li><span>${esc(row.label)}</span><strong>${esc(enrichmentStateLabels[row.status])}</strong></li>`
+  ).join('');
+
+  let refresh = summary.querySelector('[data-action="refresh-enrichment-status"]');
+  if (overallStatus === 'unknown') {
+    if (!refresh) {
+      refresh = document.createElement('button');
+      refresh.type = 'button';
+      refresh.className = 'sec sm';
+      refresh.dataset.action = 'refresh-enrichment-status';
+      refresh.textContent = 'Actualiser le suivi';
+      refresh.addEventListener('click', () => {
+        if (typeof refreshInvestigationEnrichmentStatuses === 'function') refreshInvestigationEnrichmentStatuses();
+      });
+      taskList.after(refresh);
+    }
+  } else if (refresh) {
+    refresh.remove();
+  }
+}
+
 function safeUrl(raw) {
   if (typeof safeHttpUrl === 'function') return safeHttpUrl(raw);
   try {
@@ -63,6 +225,8 @@ function renderInvestigationOutcome(response, phase = 'complete') {
     summary.hidden = true;
     contactSection.hidden = true;
     summary.innerHTML = '';
+    delete summary.dataset.enrichmentSignature;
+    delete summary.dataset.trackingStatus;
     contactList.innerHTML = '';
     _contactCandidatesForDisplay = [];
     _contactReviewViewRestored = false;
@@ -74,8 +238,9 @@ function renderInvestigationOutcome(response, phase = 'complete') {
   summary.dataset.searchStatus = String(rawSearchStatus);
   summary.dataset.identityStatus = identityStatus;
   summary.dataset.enrichmentStatus = String(enrichStatus);
+  delete summary.dataset.enrichmentSignature;
   summary.innerHTML = `
-    <div class="outcome-heading"><strong>État de la recherche</strong><span class="badge ${statusClass}">${esc(statusLabel(rawSearchStatus))}</span></div>
+    <div class="outcome-heading"><strong>Recherche principale</strong><span class="badge ${statusClass}">${esc(statusLabel(rawSearchStatus))}</span></div>
     ${identityMessage ? `<p class="outcome-identity-status contact-match-note" data-identity-status="${esc(identityStatus)}"><strong>Rattachement :</strong> ${esc(identityMessage)}</p>` : ''}
     <p class="outcome-enrichment">Enrichissements : <strong>${esc(statusLabel(enrichStatus))}</strong>${pending.length ? ` · ${pending.length} tâche(s) en cours` : ''}</p>
     ${engines.length ? `<ul class="engine-status-list" aria-label="État des sources utilisées">${engines.map(([name, value]) => {

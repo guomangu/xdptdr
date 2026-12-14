@@ -107,6 +107,7 @@ let _vaultSelectedTags = new Set();
 
 let _liveScanTimer = null;
 let _liveScanStartMs = null;
+let _liveScanEnrichmentJobId = null;
 
 function stopLiveScanMonitor() {
   clearRegisteredTimer('liveScan');
@@ -125,19 +126,27 @@ function renderStopIdle(force) {
   }
 }
 
-function startLiveScanMonitor(scanId, target) {
+function startLiveScanMonitor(scanId, target, enrichmentJobId = null) {
   stopLiveScanMonitor();
   _liveScanStartMs = Date.now();
+  _liveScanEnrichmentJobId = enrichmentJobId;
   const stopBtn = document.getElementById('btn-stop-live-scan');
   if (stopBtn) stopBtn.disabled = false;
-  pollLiveScan(scanId);
-  _liveScanTimer = registerTimer('liveScan', () => pollLiveScan(scanId), 2500);
+  if (typeof updateInvestigationMonitorStatus === 'function') updateInvestigationMonitorStatus('spiderfoot', 'pending', enrichmentJobId);
+  pollLiveScan(scanId, enrichmentJobId);
+  _liveScanTimer = registerTimer('liveScan', () => pollLiveScan(scanId, enrichmentJobId), 2500);
 }
 
-async function pollLiveScan(scanId) {
+async function pollLiveScan(scanId, enrichmentJobId = null) {
   try {
     const data = await api('/api/spiderfoot/live?id=' + encodeURIComponent(scanId) + '&limit=10');
     const st = String(data.status || 'RUNNING').toUpperCase();
+    if (typeof updateInvestigationMonitorStatus === 'function') {
+      const monitorStatus = st === 'FINISHED' ? 'complete'
+        : (['ABORTED', 'ERROR-FAILED'].includes(st) ? 'failed'
+          : (['RUNNING', 'STARTING', 'ABORT-REQUESTED'].includes(st) ? 'running' : 'unknown'));
+      updateInvestigationMonitorStatus('spiderfoot', monitorStatus, enrichmentJobId);
+    }
     const badge = document.getElementById('live-scan-badge');
     const stopBtn = document.getElementById('btn-stop-live-scan');
     const elapsedSec = _liveScanStartMs ? Math.floor((Date.now() - _liveScanStartMs) / 1000) : 0;
@@ -166,6 +175,7 @@ async function pollLiveScan(scanId) {
       stopBtn.textContent = '⏹️ Arrêter / Détacher';
     } else if (st === 'FINISHED' || st === 'ABORTED' || st === 'ERROR-FAILED') {
       stopLiveScanMonitor();
+      _liveScanEnrichmentJobId = null;
       renderStopIdle(true);
       refreshLinkedSf();
       if (st === 'FINISHED' && _activeInv) {
@@ -181,6 +191,23 @@ async function pollLiveScan(scanId) {
   }
 }
 
+async function pollSpiderfootStopToTerminal(scanId, enrichmentJobId) {
+  try {
+    const data = await api('/api/spiderfoot/live?id=' + encodeURIComponent(scanId) + '&limit=1');
+    const st = String(data.status || '').toUpperCase();
+    if (typeof updateInvestigationMonitorStatus === 'function') {
+      const monitorStatus = st === 'FINISHED' ? 'complete'
+        : (['ABORTED', 'ERROR-FAILED'].includes(st) ? 'failed'
+          : (['RUNNING', 'STARTING', 'ABORT-REQUESTED'].includes(st) ? 'running' : 'unknown'));
+      updateInvestigationMonitorStatus('spiderfoot', monitorStatus, enrichmentJobId);
+    }
+    if (['FINISHED', 'ABORTED', 'ERROR-FAILED'].includes(st)) return;
+  } catch (e) {
+    if (typeof updateInvestigationMonitorStatus === 'function') updateInvestigationMonitorStatus('spiderfoot', 'unknown', enrichmentJobId);
+  }
+  setTimeout(() => pollSpiderfootStopToTerminal(scanId, enrichmentJobId), 2500);
+}
+
 async function stopLiveScan() {
   if (!currentLinkedSfId) {
     stopLiveScanMonitor();
@@ -188,9 +215,11 @@ async function stopLiveScan() {
     return;
   }
   const scanId = currentLinkedSfId;
+  const enrichmentJobId = _liveScanEnrichmentJobId;
   // Arrêter immédiatement le défilement temps réel dès le clic utilisateur
   stopLiveScanMonitor();
   currentLinkedSfId = null;
+  _liveScanEnrichmentJobId = null;
 
   const stopBtn = document.getElementById('btn-stop-live-scan');
   stopBtn.disabled = true;
@@ -220,6 +249,7 @@ async function stopLiveScan() {
     document.getElementById('live-scan-meta').textContent = `Scan ${scanId} arrêté · Aucune recherche active — en attente d'une nouvelle investigation`;
     const banner = document.getElementById('bg-scan-banner');
     if (banner) banner.style.display = 'none';
+    pollSpiderfootStopToTerminal(scanId, enrichmentJobId);
   }
 }
 

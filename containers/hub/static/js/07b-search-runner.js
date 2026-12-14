@@ -1,5 +1,181 @@
 // À chaque clic sur « Rechercher », SEULE la saisie neuve de #flux-input est parsée
 // et ajoutée en tags validés (jamais les tokens déjà exclus/refusés de la barre).
+const ENRICHMENT_JOB_STORAGE_KEY = 'xdptdr_enrichment_job_ids_v1';
+const MAX_TRACKED_ENRICHMENT_JOBS = 128;
+const _trackedEnrichmentJobs = new Map();
+const _untrackedMonitorStatuses = {};
+let _enrichmentPollTimer = null;
+let _enrichmentPollRunning = false;
+
+function validEnrichmentJobId(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+function readStoredEnrichmentJobIds() {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(ENRICHMENT_JOB_STORAGE_KEY) || '[]');
+    return Array.isArray(stored) ? Array.from(new Set(stored.filter(validEnrichmentJobId))).slice(-MAX_TRACKED_ENRICHMENT_JOBS) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function persistTrackedEnrichmentJobIds() {
+  const activeIds = Array.from(_trackedEnrichmentJobs.values())
+    .filter(job => job.persist)
+    .map(job => job.id)
+    .slice(-MAX_TRACKED_ENRICHMENT_JOBS);
+  try {
+    // Store opaque IDs only. Targets, queries, results, and task details stay out of storage.
+    sessionStorage.setItem(ENRICHMENT_JOB_STORAGE_KEY, JSON.stringify(activeIds));
+  } catch (e) {}
+}
+
+function createTrackedEnrichmentJob(id, response = {}, restored = false) {
+  const previous = _trackedEnrichmentJobs.get(id);
+  const requested = response.autonomous_monitors && typeof response.autonomous_monitors === 'object'
+    ? response.autonomous_monitors : (previous && previous.autonomous_monitors) || {};
+  const monitorStatuses = Object.assign({}, previous && previous.monitor_statuses || {});
+  ['spiderfoot', 'autopivot'].forEach(name => {
+    if (requested[`${name}_requested`] === true && !monitorStatuses[name]) {
+      monitorStatuses[name] = restored ? 'unknown' : 'pending';
+    }
+  });
+  const trackedStatus = typeof response.tracked_enrichment_status === 'string'
+    ? response.tracked_enrichment_status
+    : (response.ok === true ? 'unknown' : ((previous && previous.tracked_enrichment_status) || (restored ? 'unknown' : 'pending')));
+  const record = {
+    id,
+    tracked_enrichment_status: trackedStatus,
+    enrichment_tasks: Array.isArray(response.enrichment_tasks) ? response.enrichment_tasks : (previous && previous.enrichment_tasks) || [],
+    autonomous_monitors: requested,
+    monitor_statuses: monitorStatuses,
+    persist: true,
+    restored: restored || !!(previous && previous.restored),
+  };
+  if (!_trackedEnrichmentJobs.has(id) && _trackedEnrichmentJobs.size >= MAX_TRACKED_ENRICHMENT_JOBS) {
+    const oldestId = _trackedEnrichmentJobs.keys().next().value;
+    if (oldestId) _trackedEnrichmentJobs.delete(oldestId);
+  }
+  _trackedEnrichmentJobs.set(id, record);
+  refreshTrackedEnrichmentPersistence();
+  return record;
+}
+
+function trackedJobIsTerminal(job) {
+  const state = typeof normalizedEnrichmentState === 'function'
+    ? normalizedEnrichmentState(job.tracked_enrichment_status) : String(job.tracked_enrichment_status || '').toLowerCase();
+  if (!['complete', 'failed'].includes(state)) return false;
+  if (Array.isArray(job.enrichment_tasks) && job.enrichment_tasks.some(task => !['complete', 'failed'].includes(String(task && task.status || '').toLowerCase()))) return false;
+  const requested = job.autonomous_monitors || {};
+  return ['spiderfoot', 'autopivot'].every(name => requested[`${name}_requested`] !== true || ['complete', 'failed'].includes(job.monitor_statuses && job.monitor_statuses[name]));
+}
+
+function trackedJobNeedsPolling(job) {
+  return ['pending', 'running'].includes(String(job.tracked_enrichment_status || '').toLowerCase()) ||
+    (Array.isArray(job.enrichment_tasks) && job.enrichment_tasks.some(task => ['pending', 'running'].includes(String(task && task.status || '').toLowerCase())));
+}
+
+function refreshTrackedEnrichmentPersistence() {
+  _trackedEnrichmentJobs.forEach(job => { job.persist = !trackedJobIsTerminal(job); });
+  persistTrackedEnrichmentJobIds();
+}
+
+function renderTrackedInvestigationProgress() {
+  const jobs = Array.from(_trackedEnrichmentJobs.values());
+  const hasUntrackedMonitor = Object.keys(_untrackedMonitorStatuses).length > 0;
+  if (!jobs.length && !hasUntrackedMonitor) return;
+  renderInvestigationProgress({jobs, untracked_monitor_states: _untrackedMonitorStatuses});
+}
+
+function scheduleEnrichmentPolling(delay = 3000) {
+  if (_enrichmentPollTimer) clearTimeout(_enrichmentPollTimer);
+  const hasPollableJob = Array.from(_trackedEnrichmentJobs.values()).some(trackedJobNeedsPolling);
+  if (!hasPollableJob) return;
+  _enrichmentPollTimer = setTimeout(pollTrackedInvestigationEnrichments, delay);
+}
+
+async function pollInvestigationEnrichmentStatus(jobId, options = {}) {
+  if (!validEnrichmentJobId(jobId)) return null;
+  const current = _trackedEnrichmentJobs.get(jobId) || createTrackedEnrichmentJob(jobId, {}, true);
+  try {
+    const response = await api('/api/investigate/status?job_id=' + encodeURIComponent(jobId), {timeoutMs: 10000});
+    if (!response || response.ok !== true || (response.enrichment_job_id && response.enrichment_job_id !== jobId)) {
+      current.tracked_enrichment_status = 'unknown';
+      current.enrichment_tasks = [];
+      ['spiderfoot', 'autopivot'].forEach(name => {
+        if (current.autonomous_monitors && current.autonomous_monitors[`${name}_requested`] === true) current.monitor_statuses[name] = 'unknown';
+      });
+    } else {
+      createTrackedEnrichmentJob(jobId, response, current.restored);
+    }
+  } catch (e) {
+    current.tracked_enrichment_status = 'unknown';
+  }
+  renderTrackedInvestigationProgress();
+  refreshTrackedEnrichmentPersistence();
+  if (!options.manual) scheduleEnrichmentPolling();
+  return current;
+}
+
+async function pollTrackedInvestigationEnrichments() {
+  if (_enrichmentPollRunning) return;
+  _enrichmentPollRunning = true;
+  _enrichmentPollTimer = null;
+  try {
+    const ids = Array.from(_trackedEnrichmentJobs.values())
+      .filter(trackedJobNeedsPolling)
+      .map(job => job.id);
+    for (const id of ids) await pollInvestigationEnrichmentStatus(id, {manual: true});
+  } finally {
+    _enrichmentPollRunning = false;
+    scheduleEnrichmentPolling();
+  }
+}
+
+async function refreshInvestigationEnrichmentStatuses() {
+  const ids = Array.from(_trackedEnrichmentJobs.values()).filter(job => job.persist).map(job => job.id);
+  for (const id of ids) await pollInvestigationEnrichmentStatus(id, {manual: true});
+  scheduleEnrichmentPolling(0);
+}
+
+function trackInvestigationEnrichment(response) {
+  const id = response && response.enrichment_job_id;
+  if (!validEnrichmentJobId(id)) return;
+  const job = createTrackedEnrichmentJob(id, response);
+  renderTrackedInvestigationProgress();
+  if (['pending', 'running'].includes(String(job.tracked_enrichment_status || '').toLowerCase())) {
+    pollInvestigationEnrichmentStatus(id);
+  }
+}
+
+function updateInvestigationMonitorStatus(name, status, jobId = null) {
+  if (!['spiderfoot', 'autopivot'].includes(name)) return;
+  const state = ['pending', 'running', 'complete', 'failed', 'unknown'].includes(String(status || '').toLowerCase())
+    ? String(status).toLowerCase() : 'unknown';
+  if (validEnrichmentJobId(jobId)) {
+    const target = _trackedEnrichmentJobs.get(jobId);
+    if (!target) return;
+    target.monitor_statuses[name] = state;
+  } else {
+    const matched = Array.from(_trackedEnrichmentJobs.values()).filter(job => job.autonomous_monitors && job.autonomous_monitors[`${name}_requested`] === true);
+    if (matched.length) matched.forEach(job => { job.monitor_statuses[name] = state; });
+    else _untrackedMonitorStatuses[name] = state;
+  }
+  renderTrackedInvestigationProgress();
+  refreshTrackedEnrichmentPersistence();
+}
+
+function restoreTrackedInvestigationEnrichments() {
+  const ids = readStoredEnrichmentJobIds();
+  ids.forEach(id => createTrackedEnrichmentJob(id, {}, true));
+  persistTrackedEnrichmentJobIds();
+  if (ids.length) {
+    renderTrackedInvestigationProgress();
+    ids.forEach(id => pollInvestigationEnrichmentStatus(id));
+  }
+}
+
 async function fluxSyncSearchedTags(target) {
   const inp = document.getElementById('flux-input');
   const rawPhrase = inp ? inp.value.trim().replace(/^["']|["']$/g, '') : '';
@@ -130,6 +306,7 @@ async function fluxComplete(forceRelaunch = false) {
     HubState.invTarget = inv.target || target;
     _activeInv = {id: HubState.invId, target: HubState.invTarget, searxng_results: inv.searxng_results || []};
     renderInvestigationOutcome(res);
+    trackInvestigationEnrichment(res);
     HubState.tokens.forEach(t => { if (t.mode !== 'exclude' && HubState.appliedTokens.indexOf(t.token) < 0) HubState.appliedTokens.push(t.token); });
     const inp = document.getElementById('flux-input');
     if (inp) inp.value = '';
@@ -138,11 +315,11 @@ async function fluxComplete(forceRelaunch = false) {
     renderCorrelationsBanner('search-correlations-banner', res.correlations || []);
     if (isDelta && res.delta) {
       fluxNotifyNew(res.delta.new_findings || 0, 'via +' + (res.delta.append_tokens || []).join(' +'));
-      toast(`Complément : +${res.delta.new_findings || 0} source(s) nouvelle(s), ${res.delta.reclassified || 0} re-scorées.`);
-      pushCmdLog(`investigate-done -> delta +${res.delta.new_findings || 0} source(s) (${res.delta.reclassified || 0} re-scorées)`);
+      toast(`Complément de la recherche principale : +${res.delta.new_findings || 0} source(s) nouvelle(s), ${res.delta.reclassified || 0} re-scorées.`);
+      pushCmdLog(`investigate-main-done -> delta +${res.delta.new_findings || 0} source(s) (${res.delta.reclassified || 0} re-scorées)`);
     } else {
       toast('Recherche lancée — dossier ' + (HubState.invId || ''));
-      pushCmdLog(`investigate-done -> dossier ${HubState.invId}`);
+      pushCmdLog(`investigate-main-done -> dossier ${HubState.invId}`);
     }
     if (res.searxng) {
       const sk = (res.searxng.skipped_queries || []).length;
@@ -165,16 +342,22 @@ async function fluxComplete(forceRelaunch = false) {
     if (scanId) {
       currentLinkedSfId = scanId;
       refreshLinkedSf();
-      startLiveScanMonitor(scanId, target);
+      startLiveScanMonitor(scanId, target, res.enrichment_job_id || null);
       pushCmdLog(`spiderfoot-running --id ${scanId} --target ${target}`);
-    } else if (HubState.engines.spiderfoot && sf && sf.ok === false && !(Array.isArray(res.errors) && res.errors.some(e => String(e).startsWith('spiderfoot:')))) {
-      pushCmdLog(`[WARN] spiderfoot non démarré : ${sf.error || 'service indisponible (profil full requis)'}`);
+    } else if (res.autonomous_monitors && res.autonomous_monitors.spiderfoot_requested === true) {
+      updateInvestigationMonitorStatus('spiderfoot', 'failed', res.enrichment_job_id || null);
+      if (HubState.engines.spiderfoot && sf && sf.ok === false && !(Array.isArray(res.errors) && res.errors.some(e => String(e).startsWith('spiderfoot:')))) {
+        pushCmdLog(`[WARN] spiderfoot non démarré : ${sf.error || 'service indisponible (profil full requis)'}`);
+      }
     }
     if (res.autopivot && res.autopivot.started && HubState.invId) {
       pushCmdLog(`autopivot-auto --inv ${HubState.invId} --depth ${HubState.autopivotDepth} (pivot automatique sur tous les termes)`);
-      pollAutoPivot(HubState.invId);
-    } else if (HubState.autopivotDepth > 0 && HubState.invId) {
-      pushCmdLog(`[WARN] autopivot non démarré (profondeur demandée : ${HubState.autopivotDepth})`);
+      pollAutoPivot(HubState.invId, res.enrichment_job_id || null);
+    } else if (res.autonomous_monitors && res.autonomous_monitors.autopivot_requested === true) {
+      updateInvestigationMonitorStatus('autopivot', 'failed', res.enrichment_job_id || null);
+      if (HubState.autopivotDepth > 0 && HubState.invId) {
+        pushCmdLog(`[WARN] autopivot non démarré (profondeur demandée : ${HubState.autopivotDepth})`);
+      }
     }
     refreshHealth();
   } catch (err) {
@@ -190,6 +373,7 @@ async function fluxComplete(forceRelaunch = false) {
 function fluxNew() {
   HubState.invId = null;
   renderInvestigationOutcome({search_status: 'not_run', enrichment_status: 'not_run'});
+  renderTrackedInvestigationProgress();
   HubState.invTarget = '';
   _termBrowserKind = 'flux';
   renderTermBrowserBar();
@@ -277,6 +461,7 @@ async function fluxLoadInv(invId, opts) {
     HubState.appliedTokens = HubState.tokens.filter(t => t.mode !== 'exclude').map(t => t.token);
     if (typeof syncExecutedQueries === 'function') syncExecutedQueries(inv.id);
     if (typeof renderInvestigationOutcome === 'function') renderInvestigationOutcome({search_status: 'not_run', enrichment_status: 'not_run'});
+    renderTrackedInvestigationProgress();
     if (typeof loadContactReviews === 'function') await loadContactReviews(inv.id);
     const inp = document.getElementById('flux-input');
     if (inp) inp.value = '';
@@ -393,6 +578,7 @@ function pollInvestigateUntilDone() {
 
 async function reattachInvestigation() {
   // Au rechargement de page : réattache en arrière-plan SANS jamais forcer switchTab
+  restoreTrackedInvestigationEnrichments();
   try {
     const res = await api('/api/investigate/status');
     if (res.status && res.status.running) {
