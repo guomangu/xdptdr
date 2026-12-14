@@ -1099,6 +1099,76 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
             self.assertNotIn(marker.decode("ascii"), output.getvalue())
             self.assertNotIn(marker.decode("ascii"), json.dumps(result))
 
+    def test_fetch_subcodes_distinguish_timeout_transport_and_size_limit(self):
+        marker = b"private-upstream-body-marker"
+        cases = (
+            (
+                subprocess.TimeoutExpired(
+                    cmd=["synthetic-child"], timeout=2, output=marker, stderr=marker
+                ),
+                "timeout",
+            ),
+            (self.completed_process(marker, returncode=1), "fetch_failed"),
+            (self.completed_process(marker, returncode=2), "size_limit"),
+        )
+        for result, expected_kind in cases:
+            with self.subTest(expected_kind=expected_kind):
+                self.process.reset_mock()
+                if isinstance(result, BaseException):
+                    self.process.side_effect = result
+                else:
+                    self.process.return_value = result
+                with mock.patch.object(webui.time, "monotonic", return_value=0.0):
+                    with self.assertRaises(webui.VPNGateFeedError) as caught:
+                        webui._fetch_vpngate_payload(deadline=2.0)
+                self.assertEqual(caught.exception.kind, expected_kind)
+                self.assertEqual(str(caught.exception), "VPN Gate feed unavailable")
+                self.assertNotIn(marker.decode("ascii"), str(caught.exception))
+                self.process.assert_called_once()
+
+    def test_parser_subcodes_distinguish_invalid_empty_and_ineligible(self):
+        header = (
+            "#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,"
+            "NumVpnSessions,OpenVPN_ConfigData_Base64\n"
+        )
+        cases = (
+            ("synthetic-private-feed-body-marker", "parse_invalid"),
+            (header, "catalogue_empty"),
+            (
+                header
+                + "slow-node,192.0.2.9,100,20,100000,Synthetic,ZZ,1,c3ludGhldGlj\n",
+                "no_eligible_candidate",
+            ),
+        )
+        for feed_text, expected_kind in cases:
+            with self.subTest(expected_kind=expected_kind):
+                with tempfile.TemporaryDirectory(prefix="vpngate-parse-kind-") as temp_dir:
+                    cache_path = Path(temp_dir) / "cache.csv"
+                    with mock.patch.object(webui, "VPNGATE_CACHE_PATH", str(cache_path)), \
+                         mock.patch.object(
+                             webui, "_fetch_vpngate_payload",
+                             return_value=(b"synthetic-payload", ""),
+                         ), \
+                         mock.patch.object(
+                             webui, "_decode_vpngate_body", return_value=feed_text
+                         ):
+                        with self.assertRaises(webui.VPNGateFeedError) as caught:
+                            webui._fetch_ranked_free_tunnels()
+                self.assertEqual(caught.exception.kind, expected_kind)
+                self.assertEqual(str(caught.exception), "VPN Gate feed unavailable")
+                if expected_kind == "parse_invalid":
+                    self.assertFalse(cache_path.exists())
+                self.assertNotIn("synthetic-private-feed-body-marker", str(caught.exception))
+
+    def test_decompression_limit_is_classified_as_size_limit(self):
+        body = gzip.compress(b"x" * 33)
+        with self.feed_limits(decompressed=32, chunk=8), \
+             mock.patch.object(webui.time, "monotonic", return_value=0.0):
+            with self.assertRaises(webui.VPNGateFeedError) as caught:
+                webui._decode_vpngate_body(body, "gzip", 10.0)
+        self.assertEqual(caught.exception.kind, "size_limit")
+        self.assertEqual(str(caught.exception), "VPN Gate feed unavailable")
+
     def test_driver_rejects_off_host_redirect_without_following_it(self):
         observed = {}
 
@@ -2075,6 +2145,17 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
     CANDIDATE_IP = "8.8.8.8"
     CANDIDATE_HOST = "candidate.synthetic.invalid"
     PRIVATE_MARKER = "synthetic-private-exception-detail"
+    CATALOGUE_FAILURE_KINDS = {
+        "none",
+        "timeout",
+        "fetch_failed",
+        "size_limit",
+        "parse_invalid",
+        "catalogue_empty",
+        "no_eligible_candidate",
+        "cleanup_failed",
+        "internal_error",
+    }
     ERROR_KINDS = {
         "none",
         "catalogue_unavailable",
@@ -2287,6 +2368,166 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
                 self.assertNotIn(self.CANDIDATE_IP, serialized)
                 self.assertNotIn(self.CANDIDATE_HOST, serialized)
 
+    def test_catalogue_failure_subcodes_are_allowlisted_and_generic(self):
+        error_kinds = {
+            "timeout": "catalogue_unavailable",
+            "fetch_failed": "catalogue_unavailable",
+            "size_limit": "catalogue_unavailable",
+            "parse_invalid": "catalogue_unavailable",
+            "catalogue_empty": "catalogue_empty",
+            "no_eligible_candidate": "catalogue_empty",
+            "internal_error": "catalogue_unavailable",
+        }
+        markers = (
+            "https://private-feed.synthetic.invalid/path?secret=marker",
+            "upstream-status-403",
+            "203.0.113.44",
+            "private-host.synthetic.invalid",
+            "raw-csv-body-secret-marker",
+            "raw-json-body-secret-marker",
+        )
+
+        for failure_kind, expected_error in error_kinds.items():
+            with self.subTest(failure_kind=failure_kind):
+                state = {
+                    "running": False,
+                    "attempt": 0,
+                    "max_attempts": 1,
+                    "connected": False,
+                    "active_tunnel": None,
+                    "log": [],
+                    "error_kind": "none",
+                    "profile_rejection_kind": "none",
+                    "catalogue_failure_kind": "none",
+                }
+                before = json.loads(json.dumps(state))
+                output = io.StringIO()
+                errors = io.StringIO()
+                if failure_kind == "internal_error":
+                    failure = RuntimeError(" ".join(markers))
+                else:
+                    failure = webui.VPNGateFeedError(kind=failure_kind)
+                fetch = mock.Mock(side_effect=failure)
+                attempt = mock.Mock()
+
+                with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+                     mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
+                     mock.patch.object(webui, "disconnect_vpn", return_value={"ok": True}), \
+                     mock.patch.object(webui, "_fetch_ranked_free_tunnels", fetch), \
+                     mock.patch.object(webui, "_try_ovpn_candidate", attempt), \
+                     redirect_stdout(output), redirect_stderr(errors):
+                    webui._run_autoconnect_worker(max_attempts=1)
+
+                self.assertEqual(state["error_kind"], expected_error)
+                self.assertEqual(state["catalogue_failure_kind"], failure_kind)
+                self.assertFalse(state["running"])
+                self.assertFalse(state["connected"])
+                self.assertEqual(state["attempt"], 0)
+                fetch.assert_called_once()
+                attempt.assert_not_called()
+                serialized = json.dumps(state, sort_keys=True)
+                for marker in markers:
+                    self.assertNotIn(marker, serialized)
+                    self.assertNotIn(marker, output.getvalue())
+                    self.assertNotIn(marker, errors.getvalue())
+                self.assertIsNone(state["active_tunnel"])
+                forbidden_keys = (
+                    "body", "url", "response", "exception", "candidate", "cursor"
+                )
+                for forbidden_key in forbidden_keys:
+                    self.assertNotIn(forbidden_key, state)
+
+    def test_initial_cleanup_failure_sets_only_catalogue_cleanup_enum(self):
+        state = {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 1,
+            "connected": False,
+            "active_tunnel": None,
+            "log": [],
+            "error_kind": "none",
+            "profile_rejection_kind": "none",
+            "catalogue_failure_kind": "none",
+        }
+        marker = "synthetic-private-cleanup-output"
+        fetch = mock.Mock()
+        output = io.StringIO()
+        errors = io.StringIO()
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
+             mock.patch.object(
+                 webui, "disconnect_vpn",
+                 return_value={"ok": False, "output": marker},
+             ), \
+             mock.patch.object(webui, "_fetch_ranked_free_tunnels", fetch), \
+             redirect_stdout(output), redirect_stderr(errors):
+            webui._run_autoconnect_worker(max_attempts=1)
+
+        self.assertEqual(state["error_kind"], "cleanup_failed")
+        self.assertEqual(state["catalogue_failure_kind"], "cleanup_failed")
+        self.assertEqual(state["attempt"], 0)
+        fetch.assert_not_called()
+        self.assertNotIn(marker, json.dumps(state))
+        self.assertNotIn(marker, output.getvalue())
+        self.assertNotIn(marker, errors.getvalue())
+
+    def test_initial_cleanup_exception_is_redacted_and_stops_before_fetch(self):
+        state = {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 1,
+            "connected": False,
+            "active_tunnel": None,
+            "log": [],
+            "error_kind": "none",
+            "profile_rejection_kind": "none",
+            "catalogue_failure_kind": "none",
+        }
+        marker = "cleanup-exception-private-detail"
+        fetch = mock.Mock()
+        output = io.StringIO()
+        errors = io.StringIO()
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             mock.patch.object(webui, "ACTIVE_TUNNEL", None), \
+             mock.patch.object(
+                 webui, "disconnect_vpn", side_effect=RuntimeError(marker)
+             ), \
+             mock.patch.object(webui, "_fetch_ranked_free_tunnels", fetch), \
+             mock.patch.object(webui, "_try_ovpn_candidate") as attempt, \
+             redirect_stdout(output), redirect_stderr(errors):
+            webui._run_autoconnect_worker(max_attempts=1)
+
+        self.assertEqual(state["error_kind"], "cleanup_failed")
+        self.assertEqual(state["catalogue_failure_kind"], "cleanup_failed")
+        self.assertEqual(state["attempt"], 0)
+        self.assertFalse(state["running"])
+        self.assertIsNone(state["active_tunnel"])
+        fetch.assert_not_called()
+        attempt.assert_not_called()
+        self.assertNotIn(marker, json.dumps(state))
+        self.assertNotIn(marker, output.getvalue())
+        self.assertNotIn(marker, errors.getvalue())
+
+    def test_unknown_catalogue_failure_kind_becomes_internal_error(self):
+        markers = (
+            "https://private-feed.synthetic.invalid/secret",
+            "203.0.113.45",
+            "private-host.synthetic.invalid",
+            "raw-body-secret-marker",
+        )
+        state = {"catalogue_failure_kind": "none", "error_kind": "none"}
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state):
+            webui._set_catalogue_failure_kind(" ".join(markers))
+
+        self.assertEqual(state["catalogue_failure_kind"], "internal_error")
+        for marker in markers:
+            self.assertNotIn(marker, json.dumps(state))
+        error = webui.VPNGateFeedError(kind=" ".join(markers))
+        self.assertEqual(error.kind, "internal_error")
+        self.assertEqual(str(error), "VPN Gate feed unavailable")
+        for marker in markers:
+            self.assertNotIn(marker, str(error))
+
     def test_candidate_failure_stages_have_stable_generic_classification(self):
         cases = {
             "profile_rejected": "profile_rejected",
@@ -2373,6 +2614,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
             },
             "error_kind": "profile_rejected",
             "profile_rejection_kind": "directive_rejected",
+            "catalogue_failure_kind": "size_limit",
             "log": [markers["log"], markers["host"], markers["ip"]],
         }
         before = json.loads(json.dumps(state))
@@ -2400,6 +2642,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
                 "connected",
                 "error_kind",
                 "profile_rejection_kind",
+                "catalogue_failure_kind",
             },
         )
         self.assertIs(type(payload["running"]), bool)
@@ -2417,6 +2660,10 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
             webui.VPNGATE_PROFILE_REJECTION_KINDS,
         )
         self.assertEqual(payload["profile_rejection_kind"], "directive_rejected")
+        self.assertIn(
+            payload["catalogue_failure_kind"], self.CATALOGUE_FAILURE_KINDS
+        )
+        self.assertEqual(payload["catalogue_failure_kind"], "size_limit")
 
         status_json = json.dumps(payload, sort_keys=True)
         for marker in markers.values():
@@ -2428,7 +2675,89 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), "")
         self.assertIn("profile_rejected:", webui.HTML_PAGE)
         self.assertNotIn("profile_rejection_kind", webui.HTML_PAGE)
+        self.assertNotIn("catalogue_failure_kind", webui.HTML_PAGE)
         self.assertEqual(state, before)
+
+    def test_api_status_get_projects_autoconnect_and_omits_active_tunnel(self):
+        markers = {
+            "host": "candidate.private-host-marker.synthetic.invalid",
+            "ip": "198.51.100.77",
+            "public_ip": "public-ip-secret-marker",
+            "profile": "raw-profile-secret-marker",
+            "remote": "remote-directive-secret-marker",
+            "crypto": "inline-private-key-secret-marker",
+            "log": "private-autoconnect-log-marker",
+        }
+        active_tunnel = {
+            "hostname": markers["host"],
+            "ip": markers["ip"],
+            "public_ip": markers["public_ip"],
+            "ovpn_profile": markers["profile"],
+            "remote": markers["remote"],
+            "crypto": markers["crypto"],
+        }
+        state = {
+            "running": False,
+            "attempt": 1,
+            "max_attempts": 1,
+            "connected": True,
+            "active_tunnel": active_tunnel,
+            "error_kind": "none",
+            "profile_rejection_kind": "none",
+            "catalogue_failure_kind": "no_eligible_candidate",
+            "log": [markers["log"], markers["host"], markers["ip"]],
+        }
+        state_before = json.loads(json.dumps(state))
+        tunnel_before = json.loads(json.dumps(active_tunnel))
+        captured = []
+        handler = webui.Handler.__new__(webui.Handler)
+        handler.path = "/api/status"
+        handler._send_json = lambda payload, status=200: captured.append((payload, status))
+        output = io.StringIO()
+        errors = io.StringIO()
+
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             mock.patch.object(webui, "ACTIVE_TUNNEL", active_tunnel), \
+             mock.patch.object(webui, "get_vpn_interfaces", return_value=[]), \
+             mock.patch.object(webui, "get_killswitch_status", return_value={"active": True}), \
+             mock.patch.object(webui, "get_public_ip", return_value={"reachable": False}), \
+             mock.patch.object(webui, "get_keys", return_value={"available": False}), \
+             redirect_stdout(output), redirect_stderr(errors):
+            handler.do_GET()
+
+        self.assertEqual(len(captured), 1)
+        payload, status = captured[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            set(payload), {"cli", "interfaces", "killswitch", "public_ip", "keys", "autoconnect"}
+        )
+        self.assertNotIn("active_tunnel", payload)
+        self.assertEqual(
+            set(payload["autoconnect"]),
+            {
+                "running",
+                "attempt",
+                "max_attempts",
+                "connected",
+                "error_kind",
+                "profile_rejection_kind",
+                "catalogue_failure_kind",
+            },
+        )
+        self.assertIs(payload["autoconnect"]["connected"], True)
+        self.assertEqual(
+            payload["autoconnect"]["catalogue_failure_kind"],
+            "no_eligible_candidate",
+        )
+        serialized = json.dumps(payload, sort_keys=True)
+        for marker in markers.values():
+            self.assertNotIn(marker, serialized)
+            self.assertNotIn(marker, output.getvalue())
+            self.assertNotIn(marker, errors.getvalue())
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "")
+        self.assertEqual(state, state_before)
+        self.assertEqual(active_tunnel, tunnel_before)
 
     def test_autoconnect_post_projects_nested_state_and_generic_message(self):
         markers = (
@@ -2455,6 +2784,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
             },
             "error_kind": "none",
             "profile_rejection_kind": "none",
+            "catalogue_failure_kind": "timeout",
             "log": [markers[6], markers[0], markers[1]],
         }
         before = json.loads(json.dumps(state))
@@ -2498,6 +2828,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
                 "connected",
                 "error_kind",
                 "profile_rejection_kind",
+                "catalogue_failure_kind",
             },
         )
         self.assertIs(type(payload["state"]["running"]), bool)
@@ -2509,6 +2840,7 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
             payload["state"]["profile_rejection_kind"],
             webui.VPNGATE_PROFILE_REJECTION_KINDS,
         )
+        self.assertEqual(payload["state"]["catalogue_failure_kind"], "timeout")
 
         serialized = json.dumps(payload, sort_keys=True)
         for marker in markers:
@@ -2532,6 +2864,34 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
         self.assertEqual(error.kind, "internal_error")
         self.assertEqual(str(error), "VPN Gate profile rejected")
         self.assertNotIn(marker, str(error))
+
+    def test_unknown_catalogue_failure_subcode_projects_generic_enum(self):
+        markers = (
+            "https://private-feed.synthetic.invalid/secret",
+            "203.0.113.47",
+            "private-host.synthetic.invalid",
+            "raw-body-secret-marker",
+        )
+        state = {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 1,
+            "connected": False,
+            "active_tunnel": {"ip": markers[1], "hostname": markers[2]},
+            "error_kind": "catalogue_unavailable",
+            "profile_rejection_kind": "none",
+            "catalogue_failure_kind": " ".join(markers),
+            "log": list(markers),
+        }
+        before = json.loads(json.dumps(state))
+        projected = webui._project_autoconnect_status(state)
+
+        self.assertEqual(projected["catalogue_failure_kind"], "internal_error")
+        self.assertEqual(projected["error_kind"], "internal_error")
+        serialized = json.dumps(projected, sort_keys=True)
+        for marker in markers:
+            self.assertNotIn(marker, serialized)
+        self.assertEqual(state, before)
 
     def test_firewall_rule_add_failure_never_starts_openvpn(self):
         state, _output, popen, _process = self.run_failure_case("firewall_rule_failed")
