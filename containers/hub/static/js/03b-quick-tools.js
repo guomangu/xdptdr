@@ -167,7 +167,7 @@ async function verifyAllArchives() {
     const presentation = archiveVerificationPresentation(r);
     const archiveTitle = r.title || r.archive_id || 'Archive sans identifiant';
     return `
-    <article class="result-item" role="group" aria-label="Résultat de vérification pour ${esc(archiveTitle)}">
+    <article class="result-item archive-verification-card" role="group" aria-label="Résultat de vérification pour ${esc(archiveTitle)}">
       <div class="meta" style="align-items:flex-start;margin-top:0;">
         <span class="badge ${presentation.tone}">${esc(presentation.label)}</span>
         <div class="title" style="flex:1 1 12rem;min-width:0;overflow-wrap:anywhere;">${esc(archiveTitle)}</div>
