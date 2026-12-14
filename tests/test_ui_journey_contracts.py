@@ -440,6 +440,14 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
   const pollMain = timers.get('reattachInvestigate');
   await pollMain(); // legacy no-ID status now says running=false, while the child job is still tracked
   const badgeAfterMainTerminal = mainBadge.textContent;
+  const pendingHeading = summary.querySelector('.outcome-tracking-heading');
+  const pendingLine = summary.querySelector('.outcome-enrichment');
+  const pendingBadge = pendingHeading && pendingHeading.querySelector('.badge');
+  const progressWhileEnrichmentsRun = {{
+    heading: pendingHeading && pendingHeading.querySelector('strong') && pendingHeading.querySelector('strong').textContent,
+    badge: pendingBadge && pendingBadge.textContent,
+    line: pendingLine && pendingLine.textContent,
+  }};
   const storedWhileRunning = JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]');
   if (trackerPoll) await trackerPoll(); // child GET transitions running -> complete; monitors are false
   const heading = summary.querySelector('.outcome-tracking-heading');
@@ -468,8 +476,11 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
   const explicitUnknownBadge = summary.querySelector('.outcome-tracking-heading').querySelector('.badge').textContent;
   globalThis.__result = {{
     active_badge_seen: badgeWhileActive === 'EN COURS',
-    explicit_idle_badge: badgeAfterMainTerminal === 'INACTIF',
+    explicit_idle_badge: badgeAfterMainTerminal === 'Recherche au repos',
     main_badge_not_stale: badgeAfterMainTerminal !== 'EN COURS',
+    main_idle_while_enrichment_runs: badgeAfterMainTerminal === 'Recherche au repos' &&
+      progressWhileEnrichmentsRun.badge === 'Enrichissements en cours',
+    pending_enrichment_state: progressWhileEnrichmentsRun,
     global_heading: terminalHeading,
     global_status: terminalStatus,
     outcome_line: terminalLine,
@@ -501,9 +512,12 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
         self.assertTrue(result["active_badge_seen"], result)
         self.assertTrue(result["explicit_idle_badge"], result)
         self.assertTrue(result["main_badge_not_stale"], result)
+        self.assertTrue(result["main_idle_while_enrichment_runs"], result)
+        self.assertEqual(result["pending_enrichment_state"]["heading"], "Suivi global", result)
+        self.assertIn("Enrichissements en cours", result["pending_enrichment_state"]["line"], result)
         self.assertEqual(result["global_heading"], "Suivi global", result)
-        self.assertEqual(result["global_status"], "Terminé", result)
-        self.assertIn("Terminé", result["outcome_line"], result)
+        self.assertEqual(result["global_status"], "Enrichissements terminés", result)
+        self.assertIn("Enrichissements terminés", result["outcome_line"], result)
         self.assertTrue(result["no_incomplete_count"], result)
         self.assertTrue(result["empty_session_storage_after_terminal"], result)
         self.assertTrue(result["both_monitors_false"], result)
@@ -513,6 +527,104 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
         self.assertTrue(result["explicit_unknown_has_nonterminal_count"], result)
         self.assertTrue(result["explicit_unknown_status_is_nonterminal"], result)
         self.assertTrue(result["no_extra_api_route"], result)
+
+    def test_mobile_bottom_navigation_reserves_safe_area_and_scroll_clearance(self):
+        self.assertIn("bottom-bar", self.elements)
+        self.assertIn("inv-block-personal", self.elements)
+        self.assertTrue(
+            re.search(r"--mobile-bottom-nav-height\s*:\s*calc\([^;]*env\(safe-area-inset-bottom\)", self.css),
+            "The fixed navigation height must include the device safe area.",
+        )
+        self.assertTrue(
+            re.search(r"--mobile-content-clearance\s*:\s*calc\([^;]*var\(--mobile-bottom-nav-height\)", self.css),
+            "Scroll clearance must account for the complete fixed navigation height.",
+        )
+        bottom_bar_rules = re.findall(r"\.bottom-bar\s*\{([^}]*)\}", self.css)
+        self.assertTrue(
+            any(re.search(r"height\s*:\s*var\(--mobile-bottom-nav-height\)", rule) for rule in bottom_bar_rules),
+            "The visible bottom bar and its reserved height must share one value.",
+        )
+        panel_rules = re.findall(r"(?:\.main-col\s+)?\.tab-panel[^{}]*\{([^}]*)\}", self.css)
+        self.assertTrue(
+            any(re.search(r"padding(?:-bottom)?\s*:[^;{}]*var\(--mobile-content-clearance\)", rule) for rule in panel_rules),
+            "Scrollable tab content needs room below the final focusable content.",
+        )
+        self.assertTrue(
+            any(re.search(r"scroll-margin-bottom\s*:\s*var\(--mobile-content-clearance\)", rule) for rule in panel_rules),
+            "A focused/targeted panel must scroll clear of the fixed navigation.",
+        )
+        self.assertRegex(
+            self.css,
+            r"(?:html|body)[^{}]*\{[^}]*scroll-padding-(?:bottom|block-end)\s*:\s*var\(--mobile-content-clearance\)",
+            "Document scrolling should leave the same clearance for keyboard focus.",
+        )
+        self.assertRegex(self.index_html, r'<meta\s+name="viewport"\s+content="[^"]*viewport-fit=cover')
+
+    def test_mobile_navigation_and_journal_controls_have_accessible_names(self):
+        bottom_nav = re.search(r'<nav\b(?=[^>]*\bid="bottom-bar")[^>]*>([\s\S]*?)</nav>', self.index_html)
+        self.assertIsNotNone(bottom_nav)
+        buttons = re.findall(r'<button\b([^>]*)>([\s\S]*?)</button>', bottom_nav.group(1))
+        self.assertEqual(len(buttons), 4, "Each primary mobile navigation action must remain discoverable.")
+        for attributes, content in buttons:
+            aria_label = re.search(r'\baria-label="([^"]+)"', attributes)
+            visible_text = re.sub(r'<[^>]+>', ' ', content)
+            visible_text = re.sub(r'\s+', ' ', visible_text).strip()
+            self.assertTrue(
+                (aria_label and aria_label.group(1).strip()) or visible_text,
+                f"Mobile navigation control has no accessible name: {attributes}",
+            )
+            for glyph in re.findall(r'<span\b([^>]*class="[^"]*\bric\b[^"]*"[^>]*)>', content):
+                self.assertRegex(glyph, r'\baria-hidden="true"', "Decorative mobile glyphs must be hidden from assistive technology.")
+
+        self.assertRegex(self.index_html, r'<button\b(?=[^>]*class="[^"]*live-console-toggle")(?=[^>]*aria-label="[^"]+")[^>]*>')
+        self.assertRegex(self.index_html, r'<button\b(?=[^>]*id="btn-mobile-more")(?=[^>]*aria-label="[^"]+")[^>]*>')
+
+    def test_completed_search_and_pending_enrichment_use_distinct_contextual_labels(self):
+        outcome_path = HUB_DIR / "static" / "js" / "07a-investigation-outcome.js"
+        if not shutil.which("node"):
+            outcome = outcome_path.read_text(encoding="utf-8")
+            self.assertRegex(outcome, r"complete:\s*'(?:Recherche terminée|Résultats reçus)'")
+            self.assertIn("Enrichissements en cours", outcome)
+            return
+
+        script = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+class Element {{
+  constructor(id) {{ this.id = id; this.hidden = false; this.dataset = {{}}; this.innerHTML = ''; this.textContent = ''; }}
+}}
+const elements = new Map(['search-outcome-summary', 'search-contact-results', 'search-contact-list', 'search-contact-heading', 'search-contact-help']
+  .map(id => [id, new Element(id)]));
+const context = {{
+  document: {{getElementById: id => elements.get(id) || null}},
+  window: {{location: {{href: 'http://127.0.0.1:37123/'}}}},
+  HubState: {{invId: ''}},
+  esc: value => String(value == null ? '' : value),
+}};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync({json.dumps(str(outcome_path))}, 'utf8'), context);
+context.renderInvestigationOutcome({{
+  ok: true,
+  search_status: 'complete',
+  enrichment_status: 'pending',
+  pending_enrichments: ['synthetic_source_check'],
+}}, 'complete');
+const summary = elements.get('search-outcome-summary');
+process.stdout.write(JSON.stringify({{
+  search_status: summary.dataset.searchStatus,
+  enrichment_status: summary.dataset.enrichmentStatus,
+  html: summary.innerHTML,
+}}));
+"""
+        completed = subprocess.run(
+            ["node", "-e", script], check=False, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["search_status"], "complete", result)
+        self.assertEqual(result["enrichment_status"], "pending", result)
+        self.assertRegex(result["html"], r"Recherche principale</strong><span[^>]*>(?:Recherche terminée|Résultats reçus)</span>")
+        self.assertIn("Enrichissements en cours", result["html"])
 
     def test_enrichment_resume_storage_contains_only_bounded_opaque_ids(self):
         runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
