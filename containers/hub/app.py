@@ -3015,6 +3015,8 @@ def perform_investigation(
                 sf_res = fut_sf.result()
                 if isinstance(sf_res, dict) and sf_res.get("ok") and sf_res.get("scan_id"):
                     pending_enrichments.append("spiderfoot")
+                    if enrichment_job_id:
+                        set_enrichment_job_monitors(enrichment_job_id, spiderfoot_requested=True)
                 if isinstance(sf_res, dict) and not sf_res.get("ok"):
                     sf_err = str(sf_res.get("error") or "service indisponible (profil 'full' requis)")
                     step_errors.append(f"spiderfoot: {sf_err}")
@@ -3353,8 +3355,14 @@ def perform_investigation(
                 min_confidence=0.55,
                 wait_for_enrichments=(not bool(classified_results)),
             )
-            if ap_res.get("started"):
+            if ap_res.get("started") or ap_res.get("already_running"):
                 pending_enrichments.append("autopivot")
+                if enrichment_job_id:
+                    set_enrichment_job_monitors(
+                        enrichment_job_id,
+                        spiderfoot_requested=bool(sf_res and sf_res.get("ok") and sf_res.get("scan_id")),
+                        autopivot_requested=True,
+                    )
             log_activity("autopivot", f"Auto-Pivot récursif automatique lancé ({ap_depth} niveaux) sur '{target_spec['core_entity']}'")
         except Exception as exc:
             step_errors.append(f"autopivot: {exc}")
