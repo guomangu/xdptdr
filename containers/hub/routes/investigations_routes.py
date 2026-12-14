@@ -146,6 +146,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 "error": "Le suivi des tâches est temporairement indisponible.",
             }, status=503)
             return True
+        A.set_investigate_enrichment_job(enrichment_job_id)
         try:
             res = A.perform_investigation(
                 target=target,
