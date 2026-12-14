@@ -51,7 +51,7 @@ const context = {
 };
 vm.createContext(context);
 
-const source = fs.readFileSync(process.env.CORE_JS_PATH, 'utf8');
+const source = fs.readFileSync(process.env.API_JS_PATH, 'utf8');
 function extractFunction(name) {
   const asyncStart = source.indexOf(`async function ${name}(`);
   const start = asyncStart >= 0 ? asyncStart : source.indexOf(`function ${name}(`);
@@ -245,14 +245,14 @@ class ErrorPrivacyContractTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the synthetic correlation toast contract")
     def test_api_correlation_reference_uses_accessible_text_toast(self):
-        core_js = HUB_DIR / "static" / "js" / "01-core.js"
+        api_js = HUB_DIR / "static" / "js" / "01-api.js"
         result = subprocess.run(
             ["node", "-e", NODE_API_PRIVACY_HARNESS],
             capture_output=True,
             text=True,
             timeout=10,
             check=False,
-            env={"PATH": os.environ.get("PATH", ""), "CORE_JS_PATH": str(core_js)},
+            env={"PATH": os.environ.get("PATH", ""), "API_JS_PATH": str(api_js)},
         )
         self.assertEqual(result.returncode, 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}")
         self.assertIn("correlation toast runtime contract OK", result.stdout)
