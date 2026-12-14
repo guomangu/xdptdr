@@ -105,7 +105,16 @@ _SOCMINT_CALLBACK_ENABLED = _socmint_callback_endpoint_is_local()
 # Une seule recherche (/api/investigate) à la fois, avec état exposé pour que l'UI
 # puisse toujours ré-afficher une recherche en cours (même après rechargement de page).
 _INVESTIGATE_LOCK = threading.Lock()
-_INVESTIGATE_STATE = {"running": False, "target": "", "inv_id": "", "started_at": "", "finished_at": "", "ok": None, "error": ""}
+_INVESTIGATE_STATE = {
+    "running": False,
+    "target": "",
+    "inv_id": "",
+    "started_at": "",
+    "finished_at": "",
+    "ok": None,
+    "error": "",
+    "enrichment_job_id": "",
+}
 _ENRICHMENT_JOB_REGISTRY = EnrichmentJobRegistry()
 
 # Lot 4 : Pool dédié aux micro-actions asynchrones (distinct de _INVESTIGATE_LOCK -> jamais 409 busy)
@@ -479,7 +488,48 @@ def dispatch_async_action(body):
 
 def investigate_status():
     with _INV_LOCK:
-        return dict(_INVESTIGATE_STATE)
+        state = dict(_INVESTIGATE_STATE)
+
+    # Keep the legacy status endpoint useful for a page reloaded while the
+    # blocking investigate POST is still running. Once that POST returns, the
+    # tracked workers may outlive it, so retain the opaque token until the
+    # registry reports a terminal or missing job.
+    job_id = state.pop("enrichment_job_id", "")
+    if not job_id:
+        return state
+    try:
+        projection = _ENRICHMENT_JOB_REGISTRY.get(job_id)
+    except Exception:
+        projection = None
+    if not projection or projection.get("tracked_enrichment_status") not in {"pending", "running"}:
+        with _INV_LOCK:
+            if _INVESTIGATE_STATE.get("enrichment_job_id") == job_id:
+                _INVESTIGATE_STATE["enrichment_job_id"] = ""
+        return state
+
+    with _INV_LOCK:
+        # A newer single-flight investigation may have replaced this token
+        # between the snapshot and registry lookup. Never return the old one.
+        if _INVESTIGATE_STATE.get("enrichment_job_id") == job_id:
+            state["enrichment_job_id"] = job_id
+    return state
+
+
+def set_investigate_enrichment_job(job_id):
+    """Attach only the opaque active enrichment token to legacy status."""
+    if not isinstance(job_id, str) or not job_id:
+        return False
+    try:
+        projection = _ENRICHMENT_JOB_REGISTRY.get(job_id)
+    except Exception:
+        projection = None
+    if not projection or projection.get("tracked_enrichment_status") not in {"pending", "running"}:
+        return False
+    with _INV_LOCK:
+        if not _INVESTIGATE_STATE.get("running"):
+            return False
+        _INVESTIGATE_STATE["enrichment_job_id"] = job_id
+    return True
 
 
 def create_enrichment_job():
@@ -562,6 +612,7 @@ def _investigate_begin(target, inv_id=""):
             "finished_at": "",
             "ok": None,
             "error": "",
+            "enrichment_job_id": "",
         })
     return True
 
