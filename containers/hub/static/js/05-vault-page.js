@@ -157,6 +157,9 @@ function renderVaultArchivesFiltered() {
   box.innerHTML = list.length
     ? list.map(a => {
         const shortTarget = String(a.target || '').slice(0, 46) + (String(a.target || '').length > 46 ? '…' : '');
+        const sealLabel = typeof archiveStoredSealLabel === 'function'
+          ? archiveStoredSealLabel(a)
+          : (a.hmac_seal ? 'HMAC présente · version inconnue' : 'HMAC absente · non vérifiée');
         return `
         <div class="result-item">
           <div class="title">${esc(a.title || a.url)}</div>
@@ -164,7 +167,8 @@ function renderVaultArchivesFiltered() {
           ${a.text_excerpt ? `<div class="snippet" style="display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">${esc(a.text_excerpt)}</div>` : ''}
           <div class="meta">
             <span class="badge b-info" title="${esc(a.target || '')}">${esc(shortTarget)}</span>
-            <span class="muted">${esc(String(a.captured_at || '').slice(0, 16))} · ${Math.round((a.size_bytes || 0) / 1024)} Ko · <code>${esc((a.sha256 || '').slice(0, 10))}…</code>${a.hmac_seal ? ' · HMAC ✓' : ''}</span>
+            <span class="muted">${esc(String(a.captured_at || '').slice(0, 16))} · ${Math.round((a.size_bytes || 0) / 1024)} Ko · <code>${esc((a.sha256 || '').slice(0, 10))}…</code></span>
+            <span class="badge b-info" aria-label="Scellement déclaré : ${esc(sealLabel)}; présence seule non vérifiée">${esc(sealLabel)}</span>
             <button type="button" class="sm" data-action="run-registered" data-reg="${regAction(() => openOfflineArchive(a.id, a.title || a.url || ''))}">Lire hors-ligne</button>
             <a href="/api/archives/${encodeURIComponent(a.id)}/view?mode=html" target="_blank"><button class="sec sm" type="button">HTML ↗</button></a>
             ${a.screenshot_path ? `<a href="/api/archives/${encodeURIComponent(a.id)}/view?mode=png" target="_blank"><button class="sec sm" type="button">PNG ↗</button></a>` : ''}
