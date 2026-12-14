@@ -133,9 +133,11 @@ function renderInvestigationProgress(progress = {}) {
     line.className = 'outcome-enrichment';
     summary.append(line);
   }
+  const untrackedEnrichmentStatus = typeof progress.untracked_enrichment_status === 'string'
+    ? progress.untracked_enrichment_status.trim().toLowerCase() : '';
   const activeCount = jobStatuses.filter(status => ['pending', 'running', 'unknown'].includes(status)).length +
     Object.values(progress.untracked_monitor_states || {}).filter(status => ['pending', 'running', 'unknown'].includes(normalizedEnrichmentState(status))).length +
-    (['pending', 'running', 'unknown'].includes(normalizedEnrichmentState(progress.untracked_enrichment_status)) ? 1 : 0);
+    (['pending', 'running', 'unknown'].includes(untrackedEnrichmentStatus) ? 1 : 0);
   line.textContent = 'Enrichissements : ';
   const statusText = document.createElement('strong');
   statusText.textContent = enrichmentStateLabels[overallStatus];
