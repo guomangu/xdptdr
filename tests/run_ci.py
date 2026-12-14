@@ -15,6 +15,7 @@ TEST_ROOT = Path(__file__).resolve().parent
 SAFE_MODULES = (
     "test_ci_network_guard",
     "test_compose_compat",
+    "test_apikeys_configuration",
     "test_contact_render_runtime",
     "test_contact_review_journey",
     "test_drawer_focus_runtime",
