@@ -322,18 +322,6 @@ async function syncServerRejections(invId) {
   } catch (e) {}
 }
 
-async function syncExecutedQueries(invId) {
-  if (!invId) return;
-  try {
-    const res = await api('/api/vault/executed-queries?inv_id=' + encodeURIComponent(invId));
-    if (!res || !res.ok) return;
-    if (!HubState.executedQueries) HubState.executedQueries = new Set();
-    (res.items || []).forEach(it => {
-      if (it && it.query_norm) HubState.executedQueries.add(String(it.query_norm));
-    });
-  } catch (e) {}
-}
-
 function countValidatedLinksForFinding(lf) {
   const valTokens = (HubState.tokens || []).filter(t => t.mode !== 'exclude');
   if (!valTokens.length || !lf) return {count: 0, matchedTokens: []};
