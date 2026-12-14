@@ -329,20 +329,29 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(process.env.QUICK_TOOLS_JS, 'utf8');
 const start = source.indexOf('const ARCHIVE_VERIFICATION_LABELS');
-const end = source.indexOf('\nasync function verifyAllArchives()', start);
-assert.ok(start >= 0 && end > start, 'archive verification helpers must be present');
-const context = {};
-vm.runInNewContext(source.slice(start, end) +
-  '\n;globalThis.helpers = {archiveVerificationStatus, archiveVerificationPresentation, archiveVerificationCounts};', context);
-const h = context.helpers;
+const end = source.indexOf('\nfunction runQuickWebCheck()', start);
+assert.ok(start >= 0 && end > start, 'archive verification helpers and batch renderer must be present');
 const fixtures = [
-  [{verification_status:'verified', valid:true}, 'verified', 'Vérifiée (v2)'],
-  [{verification_status:'legacy_content_only', valid:false}, 'legacy_content_only', 'Legacy v1 · portée limitée'],
-  [{verification_status:'unsigned_legacy', valid:false}, 'unsigned_legacy', 'Legacy non scellée'],
-  [{verification_status:'tampered', tampered:true}, 'tampered', 'Altération détectée'],
-  [{verification_status:'unsupported_version'}, 'unsupported_version', 'Version non prise en charge'],
-  [{verification_status:'invalid'}, 'invalid', 'Vérification impossible'],
+  [{verification_status:'verified', valid:true, hmac_sealed:true, title:'Verified fixture'}, 'verified', 'Vérifiée (v2)'],
+  [{verification_status:'legacy_content_only', valid:false, hmac_sealed:true, verification_scope:'v1_content_and_legacy_fields', title:'Signed legacy fixture'}, 'legacy_content_only', 'Legacy v1 · portée limitée'],
+  [{verification_status:'unsigned_legacy', valid:false, hmac_sealed:false, title:'Unsigned legacy fixture'}, 'unsigned_legacy', 'Legacy non scellée'],
+  [{verification_status:'tampered', tampered:true, title:'Tampered fixture'}, 'tampered', 'Altération détectée'],
+  [{verification_status:'unsupported_version', title:'Unsupported fixture'}, 'unsupported_version', 'Version non prise en charge'],
+  [{verification_status:'invalid', title:'Invalid fixture'}, 'invalid', 'Vérification impossible'],
 ];
+const modals = [];
+const context = {
+  document: {getElementById: () => ({value: 'synthetic-investigation'})},
+  openInspectModal: (title, html) => modals.push({title, html}),
+  api: async path => {
+    assert.equal(path, '/api/archives/verify-all');
+    return {ok:true, total:fixtures.length, results:fixtures.map(fixture => fixture[0])};
+  },
+  esc: value => String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;'),
+};
+vm.runInNewContext(source.slice(start, end) +
+  '\n;globalThis.helpers = {archiveVerificationStatus, archiveVerificationPresentation, archiveVerificationCounts, verifyAllArchives};', context);
+const h = context.helpers;
 for (const [result, status, label] of fixtures) {
   assert.equal(h.archiveVerificationStatus(result), status);
   assert.equal(h.archiveVerificationPresentation(result).label, label);
@@ -353,6 +362,24 @@ for (const status of ['verified','legacy_content_only','unsigned_legacy','tamper
 }
 assert.equal(h.archiveVerificationStatus({seal_version:1, sha256_match:true, hmac_sealed:false}), 'unsigned_legacy');
 assert.equal(h.archiveVerificationStatus({seal_version:47}), 'unsupported_version');
+h.verifyAllArchives().then(() => {
+  const modal = modals.at(-1);
+  assert.ok(modal, 'batch verification should render a results modal');
+  const cards = [...modal.html.matchAll(/class="result-item archive-verification-card"/g)];
+  assert.equal(cards.length, 6, 'all verification states should render as stacked result cards');
+  assert.doesNotMatch(modal.html, /<table\b/, 'batch results should not use the cramped table layout');
+  for (const [, , label] of fixtures) assert.ok(modal.html.includes(label), `missing card label: ${label}`);
+  for (const [result] of fixtures) assert.ok(modal.html.includes(result.title), `missing archive title: ${result.title}`);
+  assert.ok(modal.html.includes('HMAC v1 valide sur SHA-256'), 'signed legacy card should explain its limited proof');
+  for (const counterText of [
+    'Vérifiées v2 : 1',
+    'HMAC v1, portée limitée : 1',
+    'Legacy sans HMAC : 1',
+    'Altérations constatées : 1',
+    'Versions inconnues : 1',
+    'Vérification impossible : 1',
+  ]) assert.ok(modal.html.includes(counterText), `missing batch counter: ${counterText}`);
+}).catch(error => { console.error(error); process.exitCode = 1; });
 """
         env = dict(os.environ, QUICK_TOOLS_JS=str(js_path))
         completed = subprocess.run(
