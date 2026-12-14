@@ -147,16 +147,19 @@ Implémentée dans `containers/hub/vault.py` :
 
 1. **Clé secrète locale (`hub-data/vault_secret.key`)** :
    - Générée automatiquement (`os.urandom(32).hex()`, 64 caractères hexadécimaux) au premier démarrage avec permissions POSIX **`0600`**.
-2. **Formule de scellement déterministe (`compute_hmac_seal`)** :
+2. **Formules de scellement déterministes** :
+   - Le sceau historique **v1** (`compute_hmac_seal`) couvre seulement le SHA-256 du HTML, l’horodatage, l’IP VPN et la cible :
    ```python
    msg = f"{sha256_content}|{utc_timestamp}|{vpn_ip}|{target}".encode("utf-8")
    hmac_seal = hmac.new(secret_key, msg, hashlib.sha256).hexdigest()
    ```
+   - Le sceau **v2** (JSON canonique avec séparation de domaine) couvre le hash du HTML, les hashes texte/capture, la date, l’IP VPN, la cible, l’URL, le titre, le dossier, l’identifiant d’archive, les chemins HTML/texte/capture et le chemin du snapshot source.
 3. **Périmètre couvert** :
-   - **Archives hors-ligne** (`hub-data/archives/<target_slug>/<arch_id>.{html,txt,png}`) : `sha256` calculé sur les octets bruts HTML, `hmac_seal` stocké en SQLite ET inscrit dans le bloc `=== PREUVE D'INTÉGRITÉ OSINT HUB ===` du fichier `.txt`.
+   - **Archives hors-ligne** (`hub-data/archives/<target_slug>/<arch_id>.{html,txt,png}`) : `sha256` calculé sur les octets bruts HTML, `hmac_seal` stocké en SQLite et inscrit dans le bloc `=== PREUVE D'INTÉGRITÉ OSINT HUB ===` du fichier `.txt`. Les archives v2 scellent le contenu, les fichiers annexes et les métadonnées décrites ci-dessus. Les archives v1 restent lisibles selon leur portée historique, mais une URL, un titre, un dossier, les chemins et les sidecars ne sont pas prouvés par le HMAC v1.
    - **Exports de dossiers** (`/api/investigations/<id>/export?format=md|json`) : scellés via `vault.seal_export_content(raw_bytes, vpn_ip, target)` (bloc texte en fin de `.md`, objet `integrity_seal` en `.json`).
 4. **Audit & vérification (`verify_archive`, `verify_all_archives`)** :
-   - Recalcule le `SHA-256` réel sur disque, compare en temps constant (`hmac.compare_digest`), recalcule le `HMAC-SHA256` attendu et vérifie la présence du sceau dans le fichier `.txt`. Accessible via `POST /api/archives/<id>/verify` et `POST /api/archives/verify-all`.
+   - Les statuts sont explicites : `verified` (v2 entièrement vérifiée), `legacy_content_only` (HMAC v1 vérifié dans sa portée limitée), `unsigned_legacy` (SHA-256 éventuellement correspondant, mais aucune preuve HMAC), `tampered` (incohérence attestée), `unsupported_version` et `invalid` (éléments absents ou illisibles). Seul `verified` donne `valid: true`; l’absence d’une preuve n’est pas assimilée à une altération établie. `verify-all` sépare les compteurs par état. Accessible via `POST /api/archives/<id>/verify` et `POST /api/archives/verify-all`.
+   - La vérification est en lecture seule : elle ne modifie ni ne re-signe une archive historique. Une ancienne archive non vérifiée reste inchangée; l’opérateur conserve l’original et choisit explicitement toute nouvelle capture.
 
 ---
 

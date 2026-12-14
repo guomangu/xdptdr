@@ -44,7 +44,7 @@ Sur mobile, les actions principales passent à la ligne et la navigation fixe re
 
 ## 7. Autres vues
 
-- **Coffre & Archives** permet de rechercher dans les découvertes déjà enregistrées et les pages archivées.
+- **Coffre & Archives** permet de rechercher dans les découvertes déjà enregistrées et les pages archivées. Dans la liste, la mention d’un sceau décrit seulement ce qui est enregistré; utilisez **Vérifier** pour obtenir son état réel. Une archive **v2 vérifiée** confirme les empreintes du contenu, des fichiers annexes et les métadonnées couvertes. Une **legacy v1 à portée limitée** a un HMAC valide sur son empreinte, sa date, son IP VPN et sa cible, mais pas sur l’URL, le titre, le dossier ou les chemins. Une **legacy non scellée** peut avoir un SHA-256 correspondant sans preuve HMAC : elle n’est ni vérifiée cryptographiquement ni déclarée altérée pour autant. Les états **altérée**, **version non prise en charge** et **vérification impossible** sont affichés séparément. La vérification ne réécrit pas et ne re-signe pas les anciennes archives; conserver ou remplacer l’original est une décision explicite de l’opérateur.
 - **Graphe & Timeline** organise les liens entre les résultats.
 - **Scans SpiderFoot**, **Dossiers & Rapports** et **Outils Connectés** ouvrent les fonctions spécialisées correspondantes.
 

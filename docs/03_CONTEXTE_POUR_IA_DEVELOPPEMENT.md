@@ -143,7 +143,7 @@ L’enrichissement des entreprises utilise l’API officielle Recherche d’Entr
 | `POST` | `/api/vault/sync-spiderfoot` | `{scan_id, inv_id?, target?}` | Importe et classifie jusqu'à 500 événements SpiderFoot dans le Coffre. |
 | `POST` | `/api/archive` / `/api/archive/batch` | `{url, title?, inv_id?, target?, visual_capture?}` ou `{urls: [...], inv_id?, target?}` | Capture hors-ligne via VPN (HTML + texte + PNG optionnel), scellement HMAC-SHA256, tag `qual:archived_offline`, envoi ArchiveBox. |
 | `GET` | `/api/archives` / `/api/archives/<id>/view` | `inv_id?` / `mode=text\|html\|png` | Liste ou lecture 100 % hors-ligne des archives capturées. |
-| `POST` | `/api/archives/<id>/verify` / `verify-all` | `{inv_id?}` | Contrôle d'intégrité cryptographique SHA-256 + HMAC-SHA256 sur disque. |
+| `POST` | `/api/archives/<id>/verify` / `verify-all` | `{inv_id?}` | Retourne `verification_status` (`verified`, `legacy_content_only`, `unsigned_legacy`, `tampered`, `unsupported_version` ou `invalid`), `valid` (vrai uniquement pour une v2 entièrement vérifiée), `tampered`, les correspondances SHA/HMAC et la portée déclarée. v1 signée reste à portée limitée (empreinte, date, IP VPN, cible; métadonnées et sidecars non scellés comme en v2); v1 sans HMAC reste non vérifiée même si son SHA-256 correspond. `verify-all` fournit des compteurs distincts pour chaque état. Les versions inconnues échouent fermées. Ces routes sont en lecture seule : aucune archive historique n’est automatiquement modifiée ou re-signée. |
 
 ### C. Dossiers, Exports scellés, Clés API, Ponts & Passerelle MCP
 | Méthode | Endpoint | Description |
