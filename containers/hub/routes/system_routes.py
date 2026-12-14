@@ -268,7 +268,9 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
         handler._send_json({"ok": res["ok"], "count": len(rows), "results": formatted, "error": res.get("error", "")})
         return True
     if parsed.path == "/api/settings/apikeys":
-        handler._send_json({"ok": True, **apikeys.get_masked_keys()})
+        # L'état invalid est une condition de configuration à afficher dans
+        # l'interface, pas une erreur interne du Hub.
+        handler._send_json(apikeys.get_masked_keys())
         return True
     if parsed.path == "/api/cache/stats":
         handler._send_json(vault.get_call_cache_stats())
@@ -319,6 +321,9 @@ def handle_post(handler, parsed, body, A=None) -> bool:
     if parsed.path == "/api/settings/apikeys":
         saved = apikeys.save_keys(body)
         if not saved.get("ok"):
+            if saved.get("state") == "invalid":
+                handler._send_json(saved, status=409)
+                return True
             code = 500 if "fichier" in str(saved.get("error", "")).lower() or "stockage" in str(saved.get("error", "")).lower() else 400
             handler._send_json(saved, status=code)
             return True
