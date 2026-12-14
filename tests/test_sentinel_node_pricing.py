@@ -2348,6 +2348,178 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
         self.assertNotIn("profile_rejection_kind", webui.HTML_PAGE)
         popen.assert_not_called()
 
+    def test_autoconnect_status_projects_allowlisted_scalars_without_mutating_state(self):
+        markers = {
+            "host": "candidate.private-host-marker.synthetic.invalid",
+            "ip": "198.51.100.77",
+            "public_ip": "public-ip-secret-marker",
+            "profile": "raw-profile-secret-marker",
+            "remote": "remote-directive-secret-marker",
+            "crypto": "inline-private-key-secret-marker",
+            "log": "private-autoconnect-log-marker",
+        }
+        state = {
+            "running": False,
+            "attempt": 1,
+            "max_attempts": 1,
+            "connected": False,
+            "active_tunnel": {
+                "hostname": markers["host"],
+                "ip": markers["ip"],
+                "public_ip": markers["public_ip"],
+                "ovpn_profile": markers["profile"],
+                "remote": markers["remote"],
+                "crypto": markers["crypto"],
+            },
+            "error_kind": "profile_rejected",
+            "profile_rejection_kind": "directive_rejected",
+            "log": [markers["log"], markers["host"], markers["ip"]],
+        }
+        before = json.loads(json.dumps(state))
+        captured = []
+        handler = webui.Handler.__new__(webui.Handler)
+        handler.path = "/api/autoconnect/status"
+        handler._send_json = lambda payload, status=200: captured.append((payload, status))
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        with mock.patch.object(webui, "AUTOCONNECT_STATE", state), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            handler.do_GET()
+
+        self.assertEqual(len(captured), 1)
+        payload, status = captured[0]
+        self.assertEqual(status, 200)
+        self.assertIsNot(payload, state)
+        self.assertEqual(
+            set(payload),
+            {
+                "running",
+                "attempt",
+                "max_attempts",
+                "connected",
+                "error_kind",
+                "profile_rejection_kind",
+            },
+        )
+        self.assertIs(type(payload["running"]), bool)
+        self.assertIs(type(payload["connected"]), bool)
+        self.assertIs(type(payload["attempt"]), int)
+        self.assertIs(type(payload["max_attempts"]), int)
+        self.assertGreaterEqual(payload["attempt"], 0)
+        self.assertLessEqual(payload["attempt"], payload["max_attempts"])
+        self.assertGreaterEqual(payload["max_attempts"], 1)
+        self.assertLessEqual(payload["max_attempts"], 15)
+        self.assertIn(payload["error_kind"], webui.AUTOCONNECT_ERROR_KINDS)
+        self.assertEqual(payload["error_kind"], "profile_rejected")
+        self.assertIn(
+            payload["profile_rejection_kind"],
+            webui.VPNGATE_PROFILE_REJECTION_KINDS,
+        )
+        self.assertEqual(payload["profile_rejection_kind"], "directive_rejected")
+
+        status_json = json.dumps(payload, sort_keys=True)
+        for marker in markers.values():
+            self.assertNotIn(marker, status_json)
+            self.assertNotIn(marker, stdout.getvalue())
+            self.assertNotIn(marker, stderr.getvalue())
+            self.assertNotIn(marker, webui.HTML_PAGE)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertIn("profile_rejected:", webui.HTML_PAGE)
+        self.assertNotIn("profile_rejection_kind", webui.HTML_PAGE)
+        self.assertEqual(state, before)
+
+    def test_autoconnect_post_projects_nested_state_and_generic_message(self):
+        markers = (
+            "candidate.private-host-marker.synthetic.invalid",
+            "198.51.100.77",
+            "public-ip-secret-marker",
+            "raw-profile-secret-marker",
+            "remote-directive-secret-marker",
+            "inline-private-key-secret-marker",
+            "private-autoconnect-log-marker",
+        )
+        state = {
+            "running": True,
+            "attempt": 0,
+            "max_attempts": 1,
+            "connected": False,
+            "active_tunnel": {
+                "hostname": markers[0],
+                "ip": markers[1],
+                "public_ip": markers[2],
+                "ovpn_profile": markers[3],
+                "remote": markers[4],
+                "crypto": markers[5],
+            },
+            "error_kind": "none",
+            "profile_rejection_kind": "none",
+            "log": [markers[6], markers[0], markers[1]],
+        }
+        before = json.loads(json.dumps(state))
+        request_body = json.dumps({"country": "", "max_attempts": 1}).encode()
+        captured = []
+        handler = webui.Handler.__new__(webui.Handler)
+        handler.path = "/api/autoconnect"
+        handler.headers = {"Content-Length": str(len(request_body))}
+        handler.rfile = io.BytesIO(request_body)
+        handler._send_json = lambda payload, status=200: captured.append((payload, status))
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        start = {
+            "ok": True,
+            "started": True,
+            "message": "Connexion automatique lancée (jusqu'à 1 essais).",
+            "state": state,
+        }
+
+        with mock.patch.object(webui, "start_autoconnect", return_value=start) as mocked_start, \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            handler.do_POST()
+
+        mocked_start.assert_called_once_with(country="", max_attempts=1)
+        self.assertEqual(len(captured), 1)
+        payload, status = captured[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(set(payload), {"ok", "started", "message", "state"})
+        self.assertIs(payload["ok"], True)
+        self.assertIs(payload["started"], True)
+        self.assertEqual(
+            payload["message"],
+            "Connexion automatique lancée (jusqu'à 1 essais).",
+        )
+        self.assertEqual(
+            set(payload["state"]),
+            {
+                "running",
+                "attempt",
+                "max_attempts",
+                "connected",
+                "error_kind",
+                "profile_rejection_kind",
+            },
+        )
+        self.assertIs(type(payload["state"]["running"]), bool)
+        self.assertIs(type(payload["state"]["connected"]), bool)
+        self.assertIs(type(payload["state"]["attempt"]), int)
+        self.assertIs(type(payload["state"]["max_attempts"]), int)
+        self.assertIn(payload["state"]["error_kind"], webui.AUTOCONNECT_ERROR_KINDS)
+        self.assertIn(
+            payload["state"]["profile_rejection_kind"],
+            webui.VPNGATE_PROFILE_REJECTION_KINDS,
+        )
+
+        serialized = json.dumps(payload, sort_keys=True)
+        for marker in markers:
+            self.assertNotIn(marker, serialized)
+            self.assertNotIn(marker, stdout.getvalue())
+            self.assertNotIn(marker, stderr.getvalue())
+            self.assertNotIn(marker, webui.HTML_PAGE)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(state, before)
+
     def test_unknown_profile_rejection_kind_becomes_generic_enum(self):
         marker = f"{self.CANDIDATE_IP} {self.CANDIDATE_HOST} {self.PRIVATE_MARKER}"
         state = {"profile_rejection_kind": "none"}
