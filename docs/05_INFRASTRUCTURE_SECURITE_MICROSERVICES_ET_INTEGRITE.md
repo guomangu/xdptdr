@@ -62,6 +62,14 @@ Les six services de support (SOCMINT, Renderer, Forensics, Tor, Darkweb et NetRe
 - **Aucun port interne** (`darkweb:8094`, `socmint:8091`, `renderer:8092`, `forensics:8093`, `netrecon:8095`, `tor:9050/9051`) n'est publié sur l'hôte ; seuls les ports opérateur de `sentinel-dvpn` sont publiés sur `127.0.0.1`.
 - LOT 6 : `renderer` monte `./hub-data:/data` (snapshots SingleFile) et `forensics` monte `./hub-data:/data:ro` (lecture des snapshots).
 
+### Capture ArchiveBox : TLS à l’acquisition et intégrité après capture
+
+Le service ArchiveBox du profil `full` reçoit `CHECK_SSL_VALIDITY=True` depuis `compose.yml`. Pour l’image épinglée `archivebox/archivebox:0.9.77`, ce réglage demande la validation des certificats HTTPS et de la chaîne de confiance HSTS aux extracteurs qui utilisent le réglage commun ([documentation ArchiveBox 0.9.77](https://docs.archivebox.io/v0.9.77/Configuration.html#check_ssl_validity)). Cela authentifie le pair TLS selon la chaîne de confiance et protège le transport de cette capture. Cela ne prouve pas que le site ou son contenu est honnête, qu’un site correctement certifié n’a pas été compromis, ni que les captures plus anciennes ont été téléchargées avec validation.
+
+Cette validation du transport est distincte du sceau SHA-256/HMAC-SHA256 du Coffre Hub décrit en §3. Le sceau vérifie après capture que les fichiers et métadonnées couvertes n’ont pas changé depuis leur scellement. Il ne prouve ni l’identité du serveur contacté au moment de la capture ni l’absence d’interception avant le scellement. Les fichiers gérés directement par ArchiveBox sous `archivebox-data/` ne sont pas automatiquement couverts par le sceau du Hub.
+
+ArchiveBox 0.9.77 résout la configuration depuis les valeurs par défaut, `ArchiveBox.conf`, l’environnement, puis les niveaux machine/persona/crawl/snapshot et les overrides explicites. L’environnement Compose prévaut donc sur un ancien `CHECK_SSL_VALIDITY=False` dans `ArchiveBox.conf`, mais un override plus spécifique ou par extracteur (par exemple `WGET_CHECK_SSL_VALIDITY`) peut encore désactiver la validation dans son périmètre. Les réglages de crawl déjà gelés et les snapshots existants ne sont pas recalculés ni revalidés par cette modification; elle ne touche pas leurs fichiers ou leurs métadonnées. Si la validation est requise pour un parcours précis, vérifiez aussi ses overrides persistés et ceux de l’extracteur employé.
+
 ## 2ter. Préflight, healthchecks et empreinte des images
 
 - `osint-stack.sh up` et `update` vérifient Podman **4.6.0 minimum** et un fournisseur Compose compatible : `podman-compose` **1.3.0 minimum** ou Docker Compose **2.0.0 minimum**.
