@@ -206,6 +206,7 @@ CREATE TABLE IF NOT EXISTS executed_queries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     inv_id TEXT NOT NULL,
     engine TEXT NOT NULL DEFAULT 'searxng',
+    -- query_norm stores a scoped HMAC fingerprint after migration, never query text.
     query_norm TEXT NOT NULL,
     query_raw TEXT NOT NULL,
     result_count INTEGER DEFAULT 0,
@@ -213,6 +214,11 @@ CREATE TABLE IF NOT EXISTS executed_queries (
     UNIQUE(inv_id, engine, query_norm)
 );
 CREATE INDEX IF NOT EXISTS idx_executed_queries_inv ON executed_queries(inv_id, engine);
+
+CREATE TABLE IF NOT EXISTS vault_schema_migrations (
+    name TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS rejected_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -259,6 +265,7 @@ MIGRATION_COLUMNS = (
     ("archives", "text_sha256", "TEXT DEFAULT ''"),
     ("archives", "screenshot_sha256", "TEXT DEFAULT ''"),
     ("archives", "source_snapshot_path", "TEXT DEFAULT ''"),
+    ("executed_queries", "query_raw", "TEXT NOT NULL DEFAULT ''"),
 )
 
 SECONDARY_INDEXES = (
@@ -287,6 +294,86 @@ def ensure_column(conn, table_name: str, column_name: str, column_def: str) -> N
             current = {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
             if column_name not in current:
                 raise
+
+
+def migrate_executed_queries(conn, digest_query) -> bool:
+    """Replace legacy query text with scoped HMAC fingerprints, preserving dedup.
+
+    ``digest_query`` accepts ``(inv_id, engine, query_text)`` and must return the
+    versioned fingerprint for that investigation and engine. The caller owns the
+    local key and injects the callback so this schema module never reads secrets.
+    Colliding legacy canonical queries merge result counts and retain the latest
+    execution timestamp. Query text is removed from the live rows atomically.
+    """
+    migration_name = "executed_queries_scoped_hmac_v1"
+    if conn.execute(
+        "SELECT 1 FROM vault_schema_migrations WHERE name = ?", (migration_name,)
+    ).fetchone():
+        return False
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        # Recheck after acquiring the write lock for concurrent startup.
+        if conn.execute(
+            "SELECT 1 FROM vault_schema_migrations WHERE name = ?", (migration_name,)
+        ).fetchone():
+            conn.commit()
+            return False
+
+        rows = conn.execute(
+            """SELECT id, inv_id, engine, query_norm, query_raw, result_count, executed_at
+               FROM executed_queries ORDER BY id"""
+        ).fetchall()
+        merged = {}
+        for row in rows:
+            row_id, inv_id, engine, query_norm, query_raw, result_count, executed_at = row
+            inv_id = str(inv_id or "")
+            engine = str(engine or "searxng")
+            query_norm = str(query_norm or "")
+            query_raw = str(query_raw or "")
+
+            # Before this migration query_norm is already the canonical value
+            # used by the dedup key. Prefer it over query_raw, which older
+            # writers truncated to 500 characters. The marker makes rehashing
+            # unnecessary on subsequent initializations.
+            source_query = query_norm or query_raw
+            fingerprint = digest_query(inv_id, engine, source_query) if source_query else ""
+            if not fingerprint:
+                # Empty/invalid legacy entries have no useful dedup key.
+                continue
+
+            key = (inv_id, engine, fingerprint)
+            current = merged.get(key)
+            if current is None:
+                merged[key] = [
+                    row_id,
+                    inv_id,
+                    engine,
+                    fingerprint,
+                    max(0, int(result_count or 0)),
+                    str(executed_at or ""),
+                ]
+            else:
+                current[4] = max(current[4], max(0, int(result_count or 0)))
+                current[5] = max(current[5], str(executed_at or ""))
+
+        conn.execute("DELETE FROM executed_queries")
+        conn.executemany(
+            """INSERT INTO executed_queries
+               (id, inv_id, engine, query_norm, query_raw, result_count, executed_at)
+               VALUES (?, ?, ?, ?, '', ?, ?)""",
+            merged.values(),
+        )
+        conn.execute(
+            """INSERT INTO vault_schema_migrations (name, applied_at)
+               VALUES (?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))""",
+            (migration_name,),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def migrate_term_index_scope(conn) -> None:
