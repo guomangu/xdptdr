@@ -181,6 +181,26 @@ def get_or_create_secret_key():
     return vault_crypto.get_or_create_secret_key(DATA_DIR, SECRET_KEY_PATH)
 
 
+def _executed_query_digest(inv_id, engine, query, secret_key):
+    """Return a deterministic, dossier-and-engine scoped pseudonymous key.
+
+    This HMAC supports deduplication; it is still a pseudonymous identifier,
+    not anonymization. SQLite WAL files and backups can also retain prior pages.
+    """
+    canonical = vault_correlator.canonical_query_norm(query)
+    if not canonical:
+        return ""
+    payload = json.dumps(
+        ["v1", str(inv_id or ""), str(engine or "searxng"), canonical],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hmac.new(
+        bytes(secret_key), b"xdptdr:executed-query:v1\0" + payload, hashlib.sha256
+    ).hexdigest()
+    return f"hmac-sha256:v1:{digest}"
+
+
 def compute_hmac_seal(sha256_content, utc_timestamp, vpn_ip, target):
     """Calcule le scellement HMAC-SHA256 sur (sha256_contenu + utc_timestamp + vpn_ip + target)."""
     return vault_crypto.compute_hmac_seal(sha256_content, utc_timestamp, vpn_ip, target, get_or_create_secret_key())
@@ -203,10 +223,20 @@ def _ensure_column(conn, table_name, column_name, column_def):
 
 
 def init_db():
-    get_or_create_secret_key()
+    secret_key = get_or_create_secret_key()
     with _DB_LOCK:
         # LOT 5 : schéma & migrations délégués à vault_storage (idempotent)
         vault_storage.init_db(DB_PATH, DATA_DIR)
+        conn = _connect()
+        try:
+            vault_schema.migrate_executed_queries(
+                conn,
+                lambda inv_id, engine, query: _executed_query_digest(
+                    inv_id, engine, query, secret_key
+                ),
+            )
+        finally:
+            conn.close()
 
 
 def slugify(text):
