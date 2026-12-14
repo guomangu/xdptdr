@@ -317,7 +317,7 @@ function renderSearchStatus() {
       const el = document.getElementById('search-elapsed');
       if (el && r.startedAt) el.textContent = Math.max(0, Math.round((Date.now() - r.startedAt) / 1000)) + 's';
     };
-    b.innerHTML = `<span class="spinner">⏳</span><strong>Recherche en cours</strong><span class="ss-target">« ${esc(r.target)} »</span><span class="badge b-info">1 recherche max à la fois</span><span class="muted">depuis <span id="search-elapsed">0s</span></span><button type="button" class="sec sm" onclick="saveDossierNow()" title="Sauvegarder un dossier maintenant (reprise plus tard)">💾 Sauvegarder le dossier</button>`;
+    b.innerHTML = `<span class="spinner" aria-hidden="true">⏳</span><strong>Recherche en cours</strong><span class="ss-target">« ${esc(r.target)} »</span><span class="badge b-info">1 recherche max à la fois</span><span class="muted">depuis <span id="search-elapsed">0s</span></span><button type="button" class="sec sm" aria-label="Sauvegarder le dossier de la recherche en cours" onclick="saveDossierNow()" title="Sauvegarder un dossier maintenant (reprise plus tard)">💾 Sauvegarder le dossier</button>`;
     paint();
     registerTimer('searchStatus', paint, 1000);
     if (btn) { btn.disabled = true; btn.textContent = 'Recherche en cours…'; }
@@ -332,10 +332,12 @@ function renderSearchStatus() {
     if (stopBtn && !currentLinkedSfId) {
       stopBtn.disabled = true;
       stopBtn.textContent = 'Aucun scan SpiderFoot actif';
+      stopBtn.setAttribute('aria-label', 'Aucun scan SpiderFoot actif à arrêter');
       stopBtn.title = 'La recherche principale ne peut pas être interrompue une fois lancée. Les recherches complémentaires et les scans SpiderFoot ont leur propre arrêt.';
     } else if (stopBtn && currentLinkedSfId) {
       stopBtn.disabled = false;
       stopBtn.textContent = 'Arrêter le scan SpiderFoot';
+      stopBtn.setAttribute('aria-label', 'Arrêter le scan SpiderFoot associé à cette recherche');
       stopBtn.title = 'Arrête le scan SpiderFoot lié, sans annuler la recherche principale.';
     }
   } else {
@@ -344,14 +346,18 @@ function renderSearchStatus() {
     if (btn) { btn.disabled = false; btn.textContent = 'Rechercher'; }
     // Reset the main-search badge without overwriting a still-linked SpiderFoot scan.
     if (badge && !currentLinkedSfId) {
-      badge.textContent = 'INACTIF';
+      badge.textContent = 'Recherche au repos';
       badge.className = 'badge';
     }
     // État inactif explicite : le bouton stop indique qu'aucune recherche n'est active
     if (typeof renderStopIdle === 'function') renderStopIdle();
     else {
       const stopBtn = document.getElementById('btn-stop-live-scan');
-      if (stopBtn && !currentLinkedSfId) { stopBtn.disabled = true; stopBtn.textContent = '⏹️ Aucune recherche active'; }
+      if (stopBtn && !currentLinkedSfId) {
+        stopBtn.disabled = true;
+        stopBtn.textContent = 'Aucune recherche active';
+        stopBtn.setAttribute('aria-label', 'Aucune recherche ni scan SpiderFoot actif à arrêter');
+      }
     }
   }
 }

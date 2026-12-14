@@ -52,10 +52,13 @@
   }
   .search-outcome-summary[hidden], .search-contact-results[hidden], .inv-search-meta-fields[hidden], .engine-drawer[hidden] { display: none !important; }
   .outcome-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .outcome-enrichment, .outcome-note { margin: 6px 0 0; font-size: 0.82rem; }
+  .outcome-enrichment-results, .outcome-tracking-summary, .outcome-note { margin: 6px 0 0; font-size: 0.82rem; }
   .engine-status-list { display: grid; gap: 5px; list-style: none; margin: 8px 0 0; padding: 0; }
   .engine-status-list li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px; font-size: 0.78rem; }
   .engine-status-list li > span:first-child { min-width: 150px; color: var(--text); }
+  .outcome-enrichment-tasks { display: grid; gap: 5px; list-style: none; margin: 8px 0 0; padding: 0; }
+  .outcome-enrichment-tasks li { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 10px; font-size: 0.78rem; }
+  .outcome-enrichment-tasks li > span:first-child { color: var(--text); }
   .outcome-details { margin-top: 8px; font-size: 0.8rem; }
   .outcome-details summary { cursor: pointer; color: var(--warn); }
   .outcome-details ul { margin: 6px 0 0; padding-left: 20px; overflow-wrap: anywhere; }

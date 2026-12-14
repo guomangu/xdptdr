@@ -2,7 +2,7 @@
 <html lang="fr" data-theme="dim">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>OSINT Command Center — Hub Central (8090)</title>
   <link rel="stylesheet" href="/static/css/01-base.css">
   <link rel="stylesheet" href="/static/css/02-layout.css">
@@ -142,16 +142,16 @@
       <!-- Journal en direct : replié par défaut en 1 ligne, s'ouvre automatiquement pendant un scan -->
       <div class="live-console-bar" id="live-scan-console">
         <div class="live-console-hdr">
-          <button type="button" class="live-console-toggle" aria-expanded="false" aria-controls="live-scan-body" onclick="this.parentElement.parentElement.classList.toggle('open'); this.setAttribute('aria-expanded', this.parentElement.parentElement.classList.contains('open') ? 'true' : 'false')">
+          <button type="button" class="live-console-toggle" aria-label="Afficher ou masquer le journal de recherche" aria-expanded="false" aria-controls="live-scan-body" onclick="this.parentElement.parentElement.classList.toggle('open'); this.setAttribute('aria-expanded', this.parentElement.parentElement.classList.contains('open') ? 'true' : 'false')">
           <span class="row" style="gap:8px;">
             <strong style="color:var(--accent);">Journal en direct</strong>
-            <span id="live-scan-badge" class="badge b-info">PRÊT</span>
+            <span id="live-scan-badge" class="badge b-info">Recherche au repos</span>
             <span id="live-scan-meta" class="muted">En attente d'une recherche…</span>
           </span>
           <span class="muted live-console-chevron" aria-hidden="true">▾</span>
           </button>
           <div class="row" style="gap:6px;">
-            <button type="button" id="btn-stop-live-scan" class="danger sm" onclick="event.stopPropagation();stopLiveScan()" disabled>Arrêter</button>
+            <button type="button" id="btn-stop-live-scan" class="danger sm" aria-label="Contrôler le scan SpiderFoot associé à la recherche" onclick="event.stopPropagation();stopLiveScan()" disabled>Arrêter</button>
           </div>
         </div>
         <div class="live-console-body" id="live-scan-body">
@@ -374,7 +374,7 @@
   <button data-tab="flux" aria-label="Recherche" onclick="switchTab('flux', this)"><span class="ric" aria-hidden="true">🔍</span>Recherche</button>
   <button data-tab="dossiers" aria-label="Dossiers et reprise" onclick="switchTab('dossiers', this)"><span class="ric" aria-hidden="true">📁</span>Dossiers</button>
   <button data-tab="vault" aria-label="Coffre et archives" onclick="switchTab('vault', this)"><span class="ric" aria-hidden="true">📚</span>Coffre</button>
-  <button id="btn-mobile-more" aria-controls="mobile-more-panel" aria-expanded="false" onclick="toggleMobileMore()"><span class="ric" aria-hidden="true">⋯</span>Plus</button>
+  <button id="btn-mobile-more" aria-label="Plus de vues et informations du dossier" aria-controls="mobile-more-panel" aria-expanded="false" onclick="toggleMobileMore()"><span class="ric" aria-hidden="true">⋯</span>Plus</button>
 </nav>
 
 <div class="drawer" id="drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawer-title" tabindex="-1" inert>

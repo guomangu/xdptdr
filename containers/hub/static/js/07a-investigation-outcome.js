@@ -18,9 +18,17 @@ const enrichmentTaskLabels = Object.freeze({
 const enrichmentStateLabels = Object.freeze({
   pending: 'En attente',
   running: 'En cours',
-  complete: 'Terminé',
-  failed: 'Échec',
+  complete: 'Tâche terminée',
+  failed: 'Tâche en échec',
   unknown: 'Suivi indisponible',
+});
+
+const enrichmentGroupStateLabels = Object.freeze({
+  pending: 'Enrichissements en attente',
+  running: 'Enrichissements en cours',
+  complete: 'Enrichissements terminés',
+  failed: 'Enrichissements terminés avec échec',
+  unknown: 'Suivi des enrichissements indisponible',
 });
 
 const autonomousMonitorLabels = Object.freeze({
@@ -30,7 +38,8 @@ const autonomousMonitorLabels = Object.freeze({
 
 function normalizedEnrichmentState(value) {
   const state = String(value || '').toLowerCase();
-  return Object.prototype.hasOwnProperty.call(enrichmentStateLabels, state) ? state : 'unknown';
+  const normalized = state === 'completed' ? 'complete' : state;
+  return Object.prototype.hasOwnProperty.call(enrichmentStateLabels, normalized) ? normalized : 'unknown';
 }
 
 function renderInvestigationProgress(progress = {}) {
@@ -67,10 +76,10 @@ function renderInvestigationProgress(progress = {}) {
     const monitorStates = job.monitor_statuses && typeof job.monitor_statuses === 'object'
       ? job.monitor_statuses : {};
     const jobPrefix = jobs ? `Recherche ${index + 1} · ` : '';
-    const taskRows = Array.from(taskMap, ([name, status]) => ({label: `${jobPrefix}${enrichmentTaskLabels[name]}`, status}));
+    const taskRows = Array.from(taskMap, ([name, status]) => ({label: `${jobPrefix}${enrichmentTaskLabels[name]}`, status, kind: 'task'}));
     Object.entries(autonomousMonitorLabels).forEach(([name, label]) => {
       if (autonomous[`${name}_requested`] !== true) return;
-      taskRows.push({label: `${jobPrefix}${label}`, status: normalizedEnrichmentState(monitorStates[name] || 'unknown')});
+      taskRows.push({label: `${jobPrefix}${label}`, status: normalizedEnrichmentState(monitorStates[name] || 'unknown'), kind: 'task'});
     });
 
     const appStatus = normalizedEnrichmentState(
@@ -81,18 +90,18 @@ function renderInvestigationProgress(progress = {}) {
       ? (allJobStates.includes('unknown') ? 'unknown' : (allJobStates.includes('running') ? 'running' : 'pending'))
       : (allJobStates.includes('failed') ? 'failed' : 'complete');
     jobStatuses.push(jobStatus);
-    rows.push({label: `${jobPrefix}Enrichissements`, status: jobStatus});
+    rows.push({label: `${jobPrefix}Suivi des enrichissements`, status: jobStatus, kind: 'group'});
     rows.push(...taskRows);
   });
 
   if (progress.untracked_monitor_states && typeof progress.untracked_monitor_states === 'object') {
     Object.entries(autonomousMonitorLabels).forEach(([name, label]) => {
       const status = progress.untracked_monitor_states[name];
-      if (status) rows.push({label, status: normalizedEnrichmentState(status)});
+      if (status) rows.push({label, status: normalizedEnrichmentState(status), kind: 'task'});
     });
   }
   if (progress.untracked_enrichment_status) {
-    rows.push({label: 'Autres enrichissements', status: normalizedEnrichmentState(progress.untracked_enrichment_status)});
+    rows.push({label: 'Autres enrichissements', status: normalizedEnrichmentState(progress.untracked_enrichment_status), kind: 'group'});
   }
 
   const allStates = rows.length ? rows.map(row => row.status) : jobStatuses;
@@ -108,7 +117,6 @@ function renderInvestigationProgress(progress = {}) {
   if (summary.dataset.enrichmentSignature === signature) return;
 
   summary.hidden = false;
-  summary.dataset.enrichmentStatus = overallStatus;
   summary.dataset.enrichmentSignature = signature;
   summary.dataset.trackingStatus = overallStatus;
   let trackingHeading = summary.querySelector('.outcome-tracking-heading');
@@ -116,7 +124,7 @@ function renderInvestigationProgress(progress = {}) {
     trackingHeading = document.createElement('div');
     trackingHeading.className = 'outcome-heading outcome-tracking-heading';
     const title = document.createElement('strong');
-    title.textContent = 'Suivi global';
+    title.textContent = 'Suivi des tâches demandées';
     const badge = document.createElement('span');
     badge.className = 'badge b-info';
     trackingHeading.append(title, badge);
@@ -124,13 +132,15 @@ function renderInvestigationProgress(progress = {}) {
   }
   const globalBadge = trackingHeading.querySelector('.badge');
   if (globalBadge) {
-    globalBadge.textContent = enrichmentStateLabels[overallStatus];
+    globalBadge.textContent = enrichmentGroupStateLabels[overallStatus];
     globalBadge.className = `badge ${overallStatus === 'complete' ? 'b-ok' : (overallStatus === 'failed' ? 'b-err' : 'b-info')}`;
+    globalBadge.setAttribute('aria-label', `État du suivi : ${enrichmentGroupStateLabels[overallStatus]}`);
   }
-  let line = summary.querySelector('.outcome-enrichment');
+  let line = summary.querySelector('.outcome-tracking-summary');
   if (!line) {
     line = document.createElement('p');
-    line.className = 'outcome-enrichment';
+    line.className = 'outcome-tracking-summary';
+    line.setAttribute('aria-label', 'Résumé du suivi des enrichissements asynchrones');
     summary.append(line);
   }
   const untrackedEnrichmentStatus = typeof progress.untracked_enrichment_status === 'string'
@@ -138,11 +148,11 @@ function renderInvestigationProgress(progress = {}) {
   const activeCount = jobStatuses.filter(status => ['pending', 'running', 'unknown'].includes(status)).length +
     Object.values(progress.untracked_monitor_states || {}).filter(status => ['pending', 'running', 'unknown'].includes(normalizedEnrichmentState(status))).length +
     (['pending', 'running', 'unknown'].includes(untrackedEnrichmentStatus) ? 1 : 0);
-  line.textContent = 'Enrichissements : ';
+  line.textContent = 'Suivi des enrichissements demandés : ';
   const statusText = document.createElement('strong');
-  statusText.textContent = enrichmentStateLabels[overallStatus];
+  statusText.textContent = enrichmentGroupStateLabels[overallStatus];
   line.append(statusText);
-  if (activeCount) line.append(document.createTextNode(` · ${activeCount} suivi(s) non terminé(s)`));
+  if (activeCount) line.append(document.createTextNode(` · ${activeCount} suivi(s) actif(s) ou indisponible(s)`));
 
   let taskList = summary.querySelector('.outcome-enrichment-tasks');
   if (!taskList) {
@@ -152,7 +162,7 @@ function renderInvestigationProgress(progress = {}) {
     line.after(taskList);
   }
   taskList.innerHTML = rows.map(row =>
-    `<li><span>${esc(row.label)}</span><strong>${esc(enrichmentStateLabels[row.status])}</strong></li>`
+    `<li><span>${esc(row.label)}</span><strong>${esc((row.kind === 'group' ? enrichmentGroupStateLabels : enrichmentStateLabels)[row.status])}</strong></li>`
   ).join('');
 
   let refresh = summary.querySelector('[data-action="refresh-enrichment-status"]');
@@ -200,9 +210,9 @@ function renderInvestigationOutcome(response, phase = 'complete') {
 
   const data = response || {};
   const statusLabels = {
-    running: 'Recherche en cours', pending: 'En cours', complete: 'Terminé', completed: 'Terminé',
-    results: 'Résultats disponibles', no_results: 'Aucun résultat', not_run: 'Non lancé',
-    degraded: 'Partiel', failed: 'Échec', error: 'Échec', unavailable: 'Indisponible',
+    running: 'Recherche en cours', pending: 'Recherche en attente', complete: 'Recherche terminée', completed: 'Recherche terminée',
+    results: 'Résultats reçus', no_results: 'Aucun résultat reçu', not_run: 'Recherche non lancée',
+    degraded: 'Résultats partiels', failed: 'Recherche en échec', error: 'Recherche en échec', unavailable: 'Recherche indisponible',
   };
   const statusLabel = value => {
     const key = String(value || '').toLowerCase();
@@ -226,8 +236,25 @@ function renderInvestigationOutcome(response, phase = 'complete') {
   const pending = asItems(data.pending_enrichments);
   const incomplete = asItems(data.incomplete_enrichments);
   const errors = asItems(data.errors);
-  const statusClass = String(enrichStatus).toLowerCase() === 'degraded' || incomplete.length || errors.length ? 'b-warn' :
-    (['complete', 'completed'].includes(String(enrichStatus).toLowerCase()) ? 'b-ok' : 'b-info');
+  const enrichmentKey = String(enrichStatus).toLowerCase();
+  const searchKey = String(rawSearchStatus).toLowerCase();
+  const hasIncompleteEnrichments = incomplete.length > 0 || errors.length > 0;
+  const hasPendingEnrichments = pending.length > 0 || ['pending', 'running'].includes(enrichmentKey);
+  const searchStatusClass = ['failed', 'error'].includes(searchKey) ? 'b-err' :
+    (['degraded', 'unavailable'].includes(searchKey) ? 'b-warn' :
+      (['complete', 'completed', 'results', 'no_results'].includes(searchKey) ? 'b-ok' : 'b-info'));
+  const enrichmentResultClass = hasIncompleteEnrichments || enrichmentKey === 'degraded' ? 'b-warn' :
+    (hasPendingEnrichments ? 'b-info' : (['complete', 'completed'].includes(enrichmentKey) ? 'b-ok' : 'b-info'));
+  const enrichmentLabels = {
+    running: 'Enrichissements en cours', pending: 'Enrichissements en attente',
+    complete: 'Enrichissements terminés', completed: 'Enrichissements terminés',
+    results: 'Résultats d’enrichissement reçus', no_results: 'Aucun résultat d’enrichissement reçu',
+    not_run: 'Enrichissements non lancés', degraded: 'Résultats d’enrichissement partiels',
+    failed: 'Enrichissements en échec', error: 'Enrichissements en échec', unavailable: 'Enrichissements indisponibles',
+  };
+  const enrichmentLabel = pending.length
+    ? 'La réponse signale des tâches à suivre'
+    : (hasIncompleteEnrichments ? 'Résultats d’enrichissement partiels' : (enrichmentLabels[enrichmentKey] || 'État des enrichissements indisponible'));
 
   if (String(rawSearchStatus).toLowerCase() === 'not_run' && phase !== 'running') {
     summary.hidden = true;
@@ -248,15 +275,17 @@ function renderInvestigationOutcome(response, phase = 'complete') {
   summary.dataset.enrichmentStatus = String(enrichStatus);
   delete summary.dataset.enrichmentSignature;
   summary.innerHTML = `
-    <div class="outcome-heading"><strong>Recherche principale</strong><span class="badge ${statusClass}">${esc(statusLabel(rawSearchStatus))}</span></div>
+    <div class="outcome-heading"><strong>Recherche principale</strong><span class="badge ${searchStatusClass}">${esc(statusLabel(rawSearchStatus))}</span></div>
     ${identityMessage ? `<p class="outcome-identity-status contact-match-note" data-identity-status="${esc(identityStatus)}"><strong>Rattachement :</strong> ${esc(identityMessage)}</p>` : ''}
-    <p class="outcome-enrichment">Enrichissements : <strong>${esc(statusLabel(enrichStatus))}</strong>${pending.length ? ` · ${pending.length} tâche(s) en cours` : ''}</p>
+    <p class="outcome-enrichment-results" aria-label="État des résultats d’enrichissement">Réponse d’enrichissement : <span class="badge ${enrichmentResultClass}">${esc(enrichmentLabel)}</span>${pending.length ? ` · ${pending.length} tâche(s) signalée(s)` : ''}</p>
     ${engines.length ? `<ul class="engine-status-list" aria-label="État des sources utilisées">${engines.map(([name, value]) => {
       const state = value && typeof value === 'object' ? (value.status || (value.ok === false ? 'degraded' : value.ok === true ? 'complete' : value.state)) : value;
       const detail = value && typeof value === 'object' ? (value.error || value.message || '') : '';
-      return `<li><span>${esc(labelEngine(name))}</span><strong>${esc(statusLabel(state))}</strong>${detail ? `<span class="muted">${esc(detail)}</span>` : ''}</li>`;
+      const sourceStatusLabels = {complete: 'Réponse reçue', completed: 'Réponse reçue', results: 'Résultats reçus', no_results: 'Aucun résultat reçu', running: 'Source en cours', pending: 'Source en attente', degraded: 'Réponse partielle', failed: 'Source en échec', error: 'Source en échec', unavailable: 'Source indisponible', not_run: 'Source non lancée'};
+      const sourceStatus = String(state || '').toLowerCase();
+      return `<li><span>${esc(labelEngine(name))}</span><strong>${esc(sourceStatusLabels[sourceStatus] || statusLabel(state))}</strong>${detail ? `<span class="muted">${esc(detail)}</span>` : ''}</li>`;
     }).join('')}</ul>` : ''}
-    ${pending.length ? `<p class="outcome-note">En cours : ${pending.map(item => esc(toText(item))).join(', ')}</p>` : ''}
+    ${pending.length ? `<p class="outcome-note">Tâches signalées dans la réponse : ${pending.map(item => esc(toText(item))).join(', ')}</p>` : ''}
     ${incomplete.length || errors.length ? `<details class="outcome-details"><summary>Voir ${incomplete.length + errors.length} élément(s) incomplet(s)</summary><ul>${[...incomplete, ...errors].map(item => `<li>${esc(toText(item))}</li>`).join('')}</ul></details>` : ''}
   `;
 
