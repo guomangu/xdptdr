@@ -226,19 +226,16 @@ def init_db():
     secret_key = get_or_create_secret_key()
     with _DB_LOCK:
         # LOT 5 : schéma & migrations délégués à vault_storage (idempotent)
-        vault_storage.init_db(DB_PATH, DATA_DIR)
-        # Keep initialization/migration outside the public _connect seam: callers
-        # may patch that helper to exercise a later domain operation's DB failure.
-        conn = vault_storage.connect(DB_PATH, DATA_DIR)
-        try:
-            vault_schema.migrate_executed_queries(
+        vault_storage.init_db(
+            DB_PATH,
+            DATA_DIR,
+            post_schema_callback=lambda conn: vault_schema.migrate_executed_queries(
                 conn,
                 lambda inv_id, engine, query: _executed_query_digest(
                     inv_id, engine, query, secret_key
                 ),
-            )
-        finally:
-            conn.close()
+            ),
+        )
 
 
 def slugify(text):
