@@ -20,6 +20,10 @@ API_KEYS_FILE = DATA_DIR / "api_keys.json"
 _KEYS_LOCK = threading.Lock()
 
 PROVIDERS = ("github", "virustotal", "shodan", "hunter", "hibp")
+INVALID_KEYS_MESSAGE = (
+    "La configuration des clés API est invalide ou illisible. "
+    "Corrigez localement le fichier de configuration avant de réessayer."
+)
 
 # Correspondance souple entre nos noms de fournisseurs et les modules SpiderFoot
 _SF_MODULE_HINTS = {
@@ -42,23 +46,49 @@ def _secure_data_dir():
     os.chmod(DATA_DIR, 0o700)
 
 
-def _load_raw():
-    _secure_data_dir()
-    if not API_KEYS_FILE.exists():
-        return {}
+def _load_raw_state():
+    """Retourne un état explicite sans exposer de détails du fichier."""
     try:
-        if not stat.S_ISREG(API_KEYS_FILE.lstat().st_mode):
-            return None
+        _secure_data_dir()
         try:
-            os.chmod(API_KEYS_FILE, 0o600)
-        except OSError:
-            pass
-        data = json.loads(API_KEYS_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return None
-        return data
+            file_stat = API_KEYS_FILE.lstat()
+        except FileNotFoundError:
+            # exists() suit les symlinks et confond un symlink dangling avec
+            # une absence. lexists() garde ces deux états distincts.
+            return ("invalid", None) if os.path.lexists(API_KEYS_FILE) else ("absent", {})
+        if not stat.S_ISREG(file_stat.st_mode):
+            return "invalid", None
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(API_KEYS_FILE, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return "invalid", None
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "r", encoding="utf-8") as key_file:
+                fd = -1
+                data = json.load(key_file)
+            if not isinstance(data, dict):
+                return "invalid", None
+            return "valid", data
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except Exception:
+        # Ne jamais laisser remonter un chemin, un message OS ou un détail JSON
+        # à l'API: l'état invalide est volontairement générique.
+        return "invalid", None
+
+
+def _load_raw():
+    """Compatibilité interne: dictionnaire chargé, ou None si invalide."""
+    state, data = _load_raw_state()
+    if state == "invalid":
         return None
+    return data
 
 
 def _save_raw(data):
@@ -98,22 +128,31 @@ def get_raw_key(provider):
 
 
 def get_masked_keys():
-    raw = _load_raw() or {}
+    state, raw = _load_raw_state()
+    if state == "invalid":
+        return {"ok": False, "state": "invalid", "error": INVALID_KEYS_MESSAGE}
+
     masked = {}
     configured = {}
     for p in PROVIDERS:
         val = str(raw.get(p, "") or "").strip()
         masked[p] = mask_key(val)
         configured[p] = bool(val)
-    return {"keys": masked, "configured": configured, "providers": list(PROVIDERS)}
+    return {
+        "ok": True,
+        "state": state,
+        "keys": masked,
+        "configured": configured,
+        "providers": list(PROVIDERS),
+    }
 
 
 def save_keys(payload):
     if not isinstance(payload, dict):
         return {"ok": False, "error": "Payload invalide."}
-    raw = _load_raw()
-    if raw is None:
-        return {"ok": False, "error": "Le fichier de clés est invalide; il a été conservé sans modification."}
+    state, raw = _load_raw_state()
+    if state == "invalid":
+        return {"ok": False, "state": "invalid", "error": INVALID_KEYS_MESSAGE}
     changed = []
     for p in PROVIDERS:
         if p not in payload:
@@ -130,7 +169,6 @@ def save_keys(payload):
             changed.append(p)
     _save_raw(raw)
     res = get_masked_keys()
-    res["ok"] = True
     res["changed"] = changed
     return res
 
