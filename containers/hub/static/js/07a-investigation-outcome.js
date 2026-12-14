@@ -105,6 +105,23 @@ function renderInvestigationProgress(progress = {}) {
   summary.hidden = false;
   summary.dataset.enrichmentStatus = overallStatus;
   summary.dataset.enrichmentSignature = signature;
+  summary.dataset.trackingStatus = overallStatus;
+  let trackingHeading = summary.querySelector('.outcome-tracking-heading');
+  if (!trackingHeading) {
+    trackingHeading = document.createElement('div');
+    trackingHeading.className = 'outcome-heading outcome-tracking-heading';
+    const title = document.createElement('strong');
+    title.textContent = 'Suivi global';
+    const badge = document.createElement('span');
+    badge.className = 'badge b-info';
+    trackingHeading.append(title, badge);
+    summary.prepend(trackingHeading);
+  }
+  const globalBadge = trackingHeading.querySelector('.badge');
+  if (globalBadge) {
+    globalBadge.textContent = enrichmentStateLabels[overallStatus];
+    globalBadge.className = `badge ${overallStatus === 'complete' ? 'b-ok' : (overallStatus === 'failed' ? 'b-err' : 'b-info')}`;
+  }
   let line = summary.querySelector('.outcome-enrichment');
   if (!line) {
     line = document.createElement('p');

@@ -1,7 +1,7 @@
 // À chaque clic sur « Rechercher », SEULE la saisie neuve de #flux-input est parsée
 // et ajoutée en tags validés (jamais les tokens déjà exclus/refusés de la barre).
 const ENRICHMENT_JOB_STORAGE_KEY = 'xdptdr_enrichment_job_ids_v1';
-const MAX_TRACKED_ENRICHMENT_JOBS = 16;
+const MAX_TRACKED_ENRICHMENT_JOBS = 128;
 const _trackedEnrichmentJobs = new Map();
 const _untrackedMonitorStatuses = {};
 let _enrichmentPollTimer = null;
