@@ -1114,6 +1114,7 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
         for result, expected_kind in cases:
             with self.subTest(expected_kind=expected_kind):
                 self.process.reset_mock()
+                self.process.side_effect = None
                 if isinstance(result, BaseException):
                     self.process.side_effect = result
                 else:
@@ -1162,7 +1163,7 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
 
     def test_decompression_limit_is_classified_as_size_limit(self):
         body = gzip.compress(b"x" * 33)
-        with self.feed_limits(decompressed=32, chunk=8), \
+        with self.feed_limits(compressed=64, decompressed=32, chunk=8), \
              mock.patch.object(webui.time, "monotonic", return_value=0.0):
             with self.assertRaises(webui.VPNGateFeedError) as caught:
                 webui._decode_vpngate_body(body, "gzip", 10.0)
@@ -1297,7 +1298,7 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
                 return b"y"
 
         decoder = ExpansionBoundedDecoder()
-        with self.feed_limits(decompressed=32, chunk=64), \
+        with self.feed_limits(compressed=64, decompressed=32, chunk=64), \
              mock.patch.object(webui.zlib, "decompressobj", return_value=decoder):
             decoded = webui._decode_vpngate_body(b"\x1f\x8bsynthetic", "gzip", 1e100)
 
@@ -1340,7 +1341,7 @@ class VPNGateFetchBoundsTests(unittest.TestCase):
 
         decoder = OneByteOverDecoder()
         TrackingBuffer.instances.clear()
-        with self.feed_limits(decompressed=32, chunk=64), \
+        with self.feed_limits(compressed=64, decompressed=32, chunk=64), \
              mock.patch.object(webui.zlib, "decompressobj", return_value=decoder), \
              mock.patch.object(webui, "bytearray", TrackingBuffer, create=True):
             with self.assertRaises(webui.VPNGateFeedError):
