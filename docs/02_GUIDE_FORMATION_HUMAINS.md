@@ -16,14 +16,15 @@ Vous pouvez essayer les données fictives `Aster Example` ou `contact@example.in
 
 ## 3. Vérifier les résultats
 
-- Consultez **État de la recherche** pour suivre la recherche principale et les enrichissements gérés jusqu’à leur état terminal. Après un rechargement, l’interface reprend le suivi lorsqu’une tâche active est retrouvée. Les scans SpiderFoot et les recherches complémentaires gardent leurs propres indicateurs.
+- Lisez les trois états séparément : **Recherche principale** décrit la requête qui vient de répondre (« Résultats reçus », « Aucun résultat reçu » ou « Recherche en échec »); **Réponse d’enrichissement** résume ce que la réponse initiale a signalé; **Suivi des tâches demandées** montre la progression actuelle des enrichissements asynchrones. Une recherche principale terminée ne signifie donc pas que tous les enrichissements sont terminés. Une tâche affiche « Tâche terminée » ou « Tâche en échec »; l’agrégat affiche « Enrichissements terminés » seulement quand les tâches et moniteurs suivis ont atteint un état terminal.
+- Si l’état dit **Suivi des enrichissements indisponible**, le résultat reste à vérifier : utilisez **Actualiser le suivi**. Après un rechargement, l’interface reprend les tâches actives retrouvées. Les scans SpiderFoot et les recherches complémentaires gardent leurs propres lignes de suivi.
 - Pour les adresses et numéros extraits, lisez la provenance, l’extrait et ouvrez le lien de la source. Une mention de nom dans une page est un indice à vérifier, pas une confirmation d’identité.
 - Dans **Pistes à examiner**, ouvrez les sources avant de choisir **Garder** ou **Refuser**. **Passer** affiche une autre piste sans prendre de décision. Les résultats restent visibles dans les sources, même après un choix.
 - Utilisez **Relancer la recherche** pour continuer avec les informations gardées. Les refus restent exclus des recherches suivantes, sauf si vous les réintégrez explicitement.
 
 ## 4. Enregistrer et reprendre un dossier
 
-Cliquez sur **Sauvegarder** pour créer ou mettre à jour le dossier. Le bouton reste disponible pendant la recherche afin d’enregistrer un dossier reprenable. Les dossiers récents apparaissent dans la colonne latérale; sélectionnez-en un pour le rouvrir. Sur petit écran, la barre du bas donne accès à Recherche, Dossiers et Coffre; **Plus** ouvre les autres vues.
+Cliquez sur **Sauvegarder** pour créer ou mettre à jour le dossier. Le bouton reste disponible pendant la recherche afin d’enregistrer un dossier reprenable. Les dossiers récents apparaissent dans la colonne latérale; sélectionnez-en un pour le rouvrir. Sur petit écran, la barre fixe donne accès à Recherche, Dossiers et Coffre; **Plus** ouvre les autres vues et les informations du dossier. La page conserve un dégagement sous le contenu et le focus pour que la navigation ne masque pas les commandes en bas de l’écran.
 
 ## 5. Mettre fin à une opération
 
