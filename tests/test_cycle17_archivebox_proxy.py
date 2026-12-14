@@ -59,6 +59,14 @@ def _environment(block: str) -> dict[str, str]:
     return values
 
 
+def _section_body(block: str, section: str) -> str:
+    match = re.search(
+        rf"(?m)^    {re.escape(section)}:\n(?P<body>(?:^ {{6,}}[^\n]*\n)*)",
+        block,
+    )
+    return match.group("body") if match else ""
+
+
 class _SyntheticUpstream:
     def __init__(self, response: bytes):
         self.response = response
@@ -154,6 +162,46 @@ class FilteringProxyRuntimeTests(unittest.TestCase):
                 hub_app._run_hub_server(http_server_factory=http_server_factory)
         http_server_factory.assert_not_called()
 
+    def test_sigterm_closes_http_server_and_filtering_proxy(self):
+        import app as hub_app
+
+        events = []
+
+        class FakeProxy:
+            url = "http://127.0.0.1:8096"
+
+            def start(self):
+                events.append("proxy-start")
+                return self
+
+            def close(self):
+                events.append("proxy-close")
+
+        class FakeHTTPServer:
+            def serve_forever(self):
+                events.append("http-serve")
+                handler = hub_app.signal.getsignal(hub_app.signal.SIGTERM)
+                handler(hub_app.signal.SIGTERM, None)
+
+            def shutdown(self):
+                events.append("http-shutdown")
+
+            def server_close(self):
+                events.append("http-close")
+
+        fake_proxy = FakeProxy()
+
+        with (
+            mock.patch.object(hub_app.url_security, "FilteringProxy", return_value=fake_proxy),
+            mock.patch.object(hub_app, "initialize_runtime_storage"),
+        ):
+            hub_app._run_hub_server(http_server_factory=lambda address, handler: FakeHTTPServer())
+
+        self.assertIn("http-close", events)
+        self.assertIn("http-shutdown", events)
+        self.assertEqual(events[0], "proxy-start")
+        self.assertEqual(events[-1], "proxy-close")
+
 
 class ArchiveBoxProxyComposeTests(unittest.TestCase):
     @classmethod
@@ -163,9 +211,8 @@ class ArchiveBoxProxyComposeTests(unittest.TestCase):
 
     def test_archivebox_waits_for_hub_health(self):
         archivebox = self.services["archivebox"]
-        depends = re.search(r"(?ms)^    depends_on:\n(?P<body>(?:^ {6,}.*\n)*)", archivebox)
-        self.assertIsNotNone(depends, "ArchiveBox must declare an osint-hub health dependency")
-        body = depends.group("body")
+        body = _section_body(archivebox, "depends_on")
+        self.assertTrue(body, "ArchiveBox must declare an osint-hub health dependency")
         self.assertRegex(body, r"(?m)^      osint-hub:\s*$")
         self.assertRegex(body, r"(?m)^        condition:\s*service_healthy\s*$")
 
@@ -189,11 +236,11 @@ class ArchiveBoxProxyComposeTests(unittest.TestCase):
         self.assertIn("--proxy-server=http://127.0.0.1:8096", chrome_args)
         self.assertIn("--proxy-bypass-list=<-loopback>", chrome_args)
 
-        port_blocks = re.findall(
-            r"(?ms)^    ports:\n(?P<body>(?:^ {6,}.*\n)*)",
-            self.compose,
-        )
-        self.assertTrue(port_blocks, "Expected Compose to keep its existing published ports explicit")
+        port_blocks = [
+            _section_body(self.services[name], "ports")
+            for name in ("sentinel-dvpn", "portainer")
+        ]
+        self.assertTrue(any(port_blocks), "Expected existing host port publications to stay explicit")
         self.assertFalse(
             any(re.search(r"(?<!\d)8096(?!\d)", block) for block in port_blocks),
             "The filtering proxy must not be published on the host",
