@@ -353,7 +353,11 @@ class FakeElement {{
   remove() {{ if (!this.parentNode) return; const siblings = this.parentNode.children; const index = siblings.indexOf(this); if (index >= 0) siblings.splice(index, 1); this.parentNode = null; }}
   setAttribute(name, value) {{ this.attributes[name] = String(value); }}
   addEventListener() {{}}
-  set innerHTML(value) {{ this._html = String(value); this.children = []; this._text = ''; }}
+  set innerHTML(value) {{
+    this._html = String(value); this.children = []; this._text = '';
+    const classes = Array.from(this._html.matchAll(/class="([^"]+)"/g), match => match[1]);
+    classes.forEach(className => {{ const child = new FakeElement('div'); child.className = className; this._append(child); }});
+  }}
   get innerHTML() {{ return this._html; }}
   set textContent(value) {{ this._text = String(value); this._html = ''; this.children = []; }}
   get textContent() {{ return this._text + this.children.map(node => node.textContent || '').join(''); }}
@@ -378,7 +382,7 @@ class FakeElement {{
 }}
 class FakeText {{ constructor(value) {{ this.textContent = String(value); this.parentNode = null; }} }}
 const elements = new Map();
-['search-outcome-summary', 'search-status-banner', 'btn-flux-complete', 'live-scan-badge', 'live-scan-console', 'live-scan-meta', 'btn-stop-live-scan'].forEach(id => elements.set(id, new FakeElement(id)));
+['search-outcome-summary', 'search-contact-results', 'search-contact-list', 'search-contact-heading', 'search-contact-help', 'search-status-banner', 'btn-flux-complete', 'live-scan-badge', 'live-scan-console', 'live-scan-meta', 'btn-stop-live-scan'].forEach(id => elements.set(id, new FakeElement(id)));
 const summary = elements.get('search-outcome-summary');
 const mainBadge = elements.get('live-scan-badge');
 const stored = new Map();
@@ -435,6 +439,13 @@ let lastProgress = null;
 const actualRenderProgress = sandbox.renderInvestigationProgress;
 sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; return actualRenderProgress(progress);}};
 (async () => {{
+  sandbox.renderInvestigationOutcome({{
+    ok: true,
+    search_status: 'complete',
+    enrichment_status: 'pending',
+    pending_enrichments: ['synthetic_source_check'],
+  }}, 'complete');
+  const mainResponseNodeIndex = summary.children.findIndex(node => String(node.className || '').split(/\\s+/).includes('outcome-enrichment-results'));
   // Reload while the main POST is active; the status endpoint provides its opaque job ID.
   await sandbox.reattachInvestigation();
   const badgeWhileActive = mainBadge.textContent;
@@ -444,6 +455,7 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
   const pendingHeading = summary.querySelector('.outcome-tracking-heading');
   const pendingLine = summary.querySelector('.outcome-tracking-summary');
   const pendingBadge = pendingHeading && pendingHeading.querySelector('.badge');
+  const trackingGroup = summary.querySelector('.outcome-tracking');
   const progressWhileEnrichmentsRun = {{
     heading: pendingHeading && pendingHeading.querySelector('strong') && pendingHeading.querySelector('strong').textContent,
     badge: pendingBadge && pendingBadge.textContent,
@@ -482,6 +494,9 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
     main_idle_while_enrichment_runs: badgeAfterMainTerminal === 'Recherche au repos' &&
       progressWhileEnrichmentsRun.badge === 'Enrichissements en cours',
     pending_enrichment_state: progressWhileEnrichmentsRun,
+    main_response_precedes_tracking_group: mainResponseNodeIndex >= 0 && summary.children.indexOf(trackingGroup) > mainResponseNodeIndex,
+    tracking_heading_is_inside_group: !!trackingGroup && !!pendingHeading && pendingHeading.parentNode === trackingGroup,
+    main_response_has_pending_enrichment_copy: summary.innerHTML.includes('La réponse signale des tâches à suivre'),
     global_heading: terminalHeading,
     global_status: terminalStatus,
     outcome_line: terminalLine,
@@ -516,6 +531,9 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
         self.assertTrue(result["main_idle_while_enrichment_runs"], result)
         self.assertEqual(result["pending_enrichment_state"]["heading"], "Suivi des tâches demandées", result)
         self.assertIn("Enrichissements en cours", result["pending_enrichment_state"]["line"], result)
+        self.assertTrue(result["main_response_precedes_tracking_group"], result)
+        self.assertTrue(result["tracking_heading_is_inside_group"], result)
+        self.assertTrue(result["main_response_has_pending_enrichment_copy"], result)
         self.assertEqual(result["global_heading"], "Suivi des tâches demandées", result)
         self.assertEqual(result["global_status"], "Enrichissements terminés", result)
         self.assertIn("Enrichissements terminés", result["outcome_line"], result)
@@ -634,6 +652,82 @@ process.stdout.write(JSON.stringify({{
         self.assertEqual(result["enrichment_status"], "pending", result)
         self.assertRegex(result["html"], r"Recherche principale</strong><span[^>]*>(?:Recherche terminée|Résultats reçus)</span>")
         self.assertIn("La réponse signale des tâches à suivre", result["html"])
+
+    def test_stop_control_accessible_name_matches_idle_and_running_states(self):
+        self.assertIn("btn-stop-live-scan", self.elements)
+        _, initial_stop = self.elements["btn-stop-live-scan"]
+        self.assertIn("disabled", initial_stop)
+        self.assertEqual(initial_stop.get("aria-label"), "Aucune recherche ni scan SpiderFoot actif à arrêter")
+        idle_markup = re.search(r'<button\b(?=[^>]*id="btn-stop-live-scan")([^>]*)>([\s\S]*?)</button>', self.index_html)
+        self.assertIsNotNone(idle_markup)
+        self.assertIn("Aucune recherche active", idle_markup.group(2))
+
+        health_path = HUB_DIR / "static" / "js" / "02-health-sentinel.js"
+        runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
+        if not shutil.which("node"):
+            health = health_path.read_text(encoding="utf-8")
+            runner = runner_path.read_text(encoding="utf-8")
+            self.assertIn("stopBtn.setAttribute('aria-label', 'Aucune recherche ni scan SpiderFoot actif à arrêter')", health)
+            self.assertIn("stopBtn.setAttribute('aria-label', 'Aucun scan SpiderFoot actif à arrêter')", runner)
+            self.assertIn("stopBtn.setAttribute('aria-label', 'Arrêter le scan SpiderFoot associé à cette recherche')", runner)
+            return
+
+        script = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+class Element {{
+  constructor() {{ this.disabled = false; this.textContent = ''; this.title = ''; this.attributes = {{}}; this.style = {{}}; this.className = ''; }}
+  setAttribute(name, value) {{ this.attributes[name] = String(value); }}
+}}
+const elements = new Map(['btn-stop-live-scan', 'search-status-banner', 'btn-flux-complete', 'live-scan-badge', 'live-scan-console', 'live-scan-meta']
+  .map(id => [id, new Element()]));
+const consoleToggle = new Element();
+elements.get('live-scan-console').classList = {{
+  names: new Set(),
+  add(name) {{ this.names.add(name); }},
+  contains(name) {{ return this.names.has(name); }},
+}};
+const document = {{
+  getElementById: id => elements.get(id) || null,
+  querySelector: selector => selector === '.live-console-toggle' ? consoleToggle : null,
+}};
+const context = {{
+  document,
+  HubState: {{searchRunning: null}},
+  currentLinkedSfId: null,
+  clearRegisteredTimer: () => undefined,
+  registerTimer: () => undefined,
+  renderTopbarRunningBanner: () => undefined,
+  Date,
+  esc: value => String(value == null ? '' : value),
+}};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync({json.dumps(str(health_path))}, 'utf8') + '\\n' + fs.readFileSync({json.dumps(str(runner_path))}, 'utf8'), context);
+const stop = elements.get('btn-stop-live-scan');
+const state = () => ({{disabled: stop.disabled, text: stop.textContent, label: stop.attributes['aria-label']}});
+context.renderStopIdle();
+const idle = state();
+context.HubState.searchRunning = {{target: 'SYNTHETIC_TARGET', startedAt: Date.now()}};
+context.currentLinkedSfId = null;
+context.renderSearchStatus();
+const runningWithoutSpiderFoot = state();
+context.currentLinkedSfId = 'synthetic-scan';
+context.renderSearchStatus();
+const runningWithSpiderFoot = state();
+process.stdout.write(JSON.stringify({{idle, runningWithoutSpiderFoot, runningWithSpiderFoot}}));
+"""
+        completed = subprocess.run(
+            ["node", "-e", script], check=False, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertTrue(result["idle"]["disabled"], result)
+        self.assertIn("Aucune recherche active", result["idle"]["text"], result)
+        self.assertEqual(result["idle"]["label"], "Aucune recherche ni scan SpiderFoot actif à arrêter", result)
+        self.assertTrue(result["runningWithoutSpiderFoot"]["disabled"], result)
+        self.assertEqual(result["runningWithoutSpiderFoot"]["label"], "Aucun scan SpiderFoot actif à arrêter", result)
+        self.assertFalse(result["runningWithSpiderFoot"]["disabled"], result)
+        self.assertEqual(result["runningWithSpiderFoot"]["label"], "Arrêter le scan SpiderFoot associé à cette recherche", result)
 
     def test_enrichment_resume_storage_contains_only_bounded_opaque_ids(self):
         runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
