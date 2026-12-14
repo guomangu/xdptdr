@@ -157,6 +157,87 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("stopLiveScan", self.js)
         self.assertIn("/api/spiderfoot/stop", self.js)
 
+    def test_investigation_enrichment_polls_until_tracked_terminal_state(self):
+        runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
+        tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
+        tracking = tracking_paths[0].read_text(encoding="utf-8") if tracking_paths else runner_path.read_text(encoding="utf-8")
+        runner = runner_path.read_text(encoding="utf-8")
+        if tracking_paths:
+            scripts = re.findall(r'<script\s+src="/static/js/([^"]+)"', self.index_html)
+            self.assertLess(scripts.index("07a-investigation-outcome.js"), scripts.index(tracking_paths[0].name))
+            self.assertLess(scripts.index(tracking_paths[0].name), scripts.index(runner_path.name))
+        self.assertIn("async function pollInvestigationEnrichmentStatus(jobId, options = {})", tracking)
+        self.assertIn("/api/investigate/status?job_id=' + encodeURIComponent(jobId)", tracking)
+        self.assertIn("function trackedJobNeedsPolling(job)", tracking)
+        self.assertRegex(
+            tracking,
+            r"function trackedJobNeedsPolling\(job\)[\s\S]{0,300}\['pending',\s*'running'\]",
+        )
+        self.assertIn("function trackedJobIsTerminal(job)", tracking)
+        self.assertRegex(
+            tracking,
+            r"function trackedJobIsTerminal\(job\)[\s\S]{0,500}\['complete',\s*'failed'\]",
+        )
+        self.assertIn("function trackInvestigationEnrichment(response)", tracking)
+        self.assertRegex(
+            tracking,
+            r"trackInvestigationEnrichment\(response\)[\s\S]{0,800}\['pending',\s*'running'\][\s\S]{0,180}pollInvestigationEnrichmentStatus\(id\)",
+        )
+        # A completed POST schedules tracking; it cannot itself mark the tracked job complete.
+        self.assertIn("trackInvestigationEnrichment(res);", runner)
+        self.assertNotRegex(
+            runner,
+            r"trackInvestigationEnrichment\(res\);[\s\S]{0,100}tracked_enrichment_status\s*=\s*['\"]complete",
+        )
+
+    def test_enrichment_resume_storage_contains_only_bounded_opaque_ids(self):
+        runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
+        tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
+        tracking = tracking_paths[0].read_text(encoding="utf-8") if tracking_paths else runner_path.read_text(encoding="utf-8")
+        self.assertIn("const ENRICHMENT_JOB_STORAGE_KEY = 'xdptdr_enrichment_job_ids_v1'", tracking)
+        self.assertIn("const MAX_TRACKED_ENRICHMENT_JOBS = 128", tracking)
+        self.assertIn("function validEnrichmentJobId(value)", tracking)
+        self.assertIn("/^[A-Za-z0-9_-]+$/", tracking)
+
+        start = tracking.index("function persistTrackedEnrichmentJobIds()")
+        end = tracking.index("function createTrackedEnrichmentJob(", start)
+        persist = tracking[start:end]
+        self.assertIn(".map(job => job.id)", persist)
+        self.assertIn(".slice(-MAX_TRACKED_ENRICHMENT_JOBS)", persist)
+        self.assertIn("sessionStorage.setItem(ENRICHMENT_JOB_STORAGE_KEY, JSON.stringify(activeIds))", persist)
+        for forbidden in ("job.target", "job.query", "job.contact", "job.results", "job.profile"):
+            self.assertNotIn(forbidden, persist)
+
+        self.assertIn("function restoreTrackedInvestigationEnrichments()", tracking)
+        self.assertIn("const ids = readStoredEnrichmentJobIds()", tracking)
+        self.assertIn("ids.forEach(id => pollInvestigationEnrichmentStatus(id))", tracking)
+
+    def test_unknown_or_pending_enrichment_never_renders_as_complete(self):
+        outcome = (HUB_DIR / "static" / "js" / "07a-investigation-outcome.js").read_text(encoding="utf-8")
+        runner = (HUB_DIR / "static" / "js" / "07b-search-runner.js").read_text(encoding="utf-8")
+        self.assertIn("'pending', 'running', 'unknown'", outcome)
+        self.assertIn("const isNonFinal = allStates.some(status => ['pending', 'running', 'unknown'].includes(status))", outcome)
+        self.assertIn("function renderInvestigationProgress(progress = {})", outcome)
+        self.assertIn("title.textContent = 'Suivi global'", outcome)
+        self.assertIn("<strong>Recherche principale</strong>", outcome)
+        self.assertIn("delete summary.dataset.enrichmentSignature;", outcome)
+        self.assertIn("refresh.textContent = 'Actualiser le suivi'", outcome)
+        self.assertIn("refreshInvestigationEnrichmentStatuses()", outcome)
+        tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
+        tracking = tracking_paths[0].read_text(encoding="utf-8") if tracking_paths else (HUB_DIR / "static" / "js" / "07b-search-runner.js").read_text(encoding="utf-8")
+        self.assertIn("requested[`${name}_requested`] === true", tracking)
+        self.assertIn("monitorStatuses[name] = restored ? 'unknown' : 'pending'", tracking)
+        runner = (HUB_DIR / "static" / "js" / "07b-search-runner.js").read_text(encoding="utf-8")
+        flux_new = runner[runner.index("function fluxNew()") :]
+        self.assertRegex(flux_new, r"renderInvestigationOutcome\([\s\S]{0,180}renderTrackedInvestigationProgress\(\)")
+
+        operations = (HUB_DIR / "static" / "js" / "03c-operations-tools.js").read_text(encoding="utf-8")
+        autopivot_poll = operations[operations.index("async function pollAutoPivot(") :]
+        self.assertIn("const completeStates = ['complete', 'completed', 'finished', 'done', 'success', 'succeeded']", autopivot_poll)
+        self.assertIn("st.finished_at || completeStates.includes(rawState) ? 'complete' : 'unknown'", autopivot_poll)
+        self.assertIn("if (monitorStatus === 'unknown')", autopivot_poll)
+        self.assertIn("setTimeout(() => pollAutoPivot(invId, enrichmentJobId), 2500)", autopivot_poll)
+
     def test_mobile_focus_and_reduced_motion_contracts_are_present(self):
         self.assertRegex(self.index_html, r'<meta\s+name="viewport"\s+content="width=device-width')
         self.assertRegex(
