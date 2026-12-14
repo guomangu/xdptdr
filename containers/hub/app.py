@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import signal
+import stat
 import sys
 import threading
 import time
@@ -715,14 +716,37 @@ def http_json(url, method="GET", data=None, headers=None, timeout=12, follow_red
     return res
 
 
-def load_investigations():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if not INVESTIGATIONS_FILE.exists():
-        return []
+def load_investigations_result():
+    """Return ``(items, ok)`` for callers that must distinguish empty from unreadable.
+
+    A missing file is a normal empty state. An existing file that cannot be read,
+    parsed, or has an invalid top-level shape is a storage error. This deliberately
+    exposes no path or exception detail to the caller.
+    """
     try:
-        return json.loads(INVESTIGATIONS_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            INVESTIGATIONS_FILE.lstat()
+        except FileNotFoundError:
+            return [], True
+
+        # A dangling symlink or a non-regular file is present but unusable, not empty.
+        file_stat = INVESTIGATIONS_FILE.stat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            return [], False
+        items = json.loads(INVESTIGATIONS_FILE.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return [], False
+
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        return [], False
+    return items, True
+
+
+def load_investigations():
+    # Keep the legacy list-returning contract for existing in-process callers.
+    items, _ok = load_investigations_result()
+    return items
 
 
 def save_investigations(items):

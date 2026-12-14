@@ -78,7 +78,14 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
         handler._send_json({"ok": True, "status": st})
         return True
     if parsed.path == "/api/investigations":
-        handler._send_json({"ok": True, "items": A.load_investigations()})
+        items, readable = A.load_investigations_result()
+        if not readable:
+            handler._send_json(
+                {"ok": False, "error": "Impossible de charger les dossiers sauvegardés."},
+                status=500,
+            )
+            return True
+        handler._send_json({"ok": True, "items": items})
         return True
     if parsed.path.startswith("/api/investigations/") and parsed.path.endswith("/portrait"):
         parts = parsed.path.strip("/").split("/")
