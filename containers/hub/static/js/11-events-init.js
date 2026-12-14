@@ -349,7 +349,7 @@ function handleControlSseEvent(eventType, data, lastEventId) {
   } else if (eventType === 'control.ui.open_modal') {
     if (typeof openFluxDrawer === 'function' && HubState.selectedCardId) openFluxDrawer(HubState.selectedCardId);
   } else if (eventType === 'control.state.sync') {
-    api('/api/v1/control/ui/ack', {
+    api('/api/ui/ack', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({event_id: data.ack_event_id || lastEventId || 0, inv_id: HubState.invId || NAV_STATE.activeInvId || ''}),
