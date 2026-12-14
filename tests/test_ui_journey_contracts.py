@@ -311,6 +311,176 @@ vm.runInContext(tracker + '\\n' + runner, sandbox);
         self.assertTrue(result["main_monitor_stopped"], result)
         self.assertTrue(result["no_unexpected_api_call"], result)
 
+    def test_terminal_reattach_resets_main_badge_and_global_progress_to_complete(self):
+        runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
+        tracker_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
+        self.assertTrue(tracker_paths, "enrichment tracker script is required")
+        tracker_path = tracker_paths[0]
+        outcome_path = HUB_DIR / "static" / "js" / "07a-investigation-outcome.js"
+        if not shutil.which("node"):
+            self.assertIn("INACTIF", runner_path.read_text(encoding="utf-8"))
+            self.assertIn("Suivi global", outcome_path.read_text(encoding="utf-8"))
+            return
+
+        job_id = "opaqueTerminalFixture456"
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+class FakeElement {{
+  constructor(tagName = 'div') {{
+    this.tagName = tagName;
+    this.children = [];
+    this.parentNode = null;
+    this.dataset = {{}};
+    this.style = {{}};
+    this.attributes = {{}};
+    this.className = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.type = '';
+    this._text = '';
+    this._html = '';
+    this.classList = {{
+      add: name => {{ const names = new Set(this.className.split(/\\s+/).filter(Boolean)); names.add(name); this.className = Array.from(names).join(' '); }},
+      contains: name => this.className.split(/\\s+/).includes(name),
+    }};
+  }}
+  append(...nodes) {{ nodes.forEach(node => this._append(node)); }}
+  _append(node) {{ if (node == null) return; if (typeof node === 'string') node = new FakeText(node); node.parentNode = this; this.children.push(node); }}
+  prepend(...nodes) {{ nodes.reverse().forEach(node => {{ if (node == null) return; if (typeof node === 'string') node = new FakeText(node); node.parentNode = this; this.children.unshift(node); }}); }}
+  after(node) {{ if (!this.parentNode) return; const siblings = this.parentNode.children; const index = siblings.indexOf(this); if (index >= 0) {{ node.parentNode = this.parentNode; siblings.splice(index + 1, 0, node); }} }}
+  remove() {{ if (!this.parentNode) return; const siblings = this.parentNode.children; const index = siblings.indexOf(this); if (index >= 0) siblings.splice(index, 1); this.parentNode = null; }}
+  setAttribute(name, value) {{ this.attributes[name] = String(value); }}
+  addEventListener() {{}}
+  set innerHTML(value) {{ this._html = String(value); this.children = []; this._text = ''; }}
+  get innerHTML() {{ return this._html; }}
+  set textContent(value) {{ this._text = String(value); this._html = ''; this.children = []; }}
+  get textContent() {{ return this._text + this.children.map(node => node.textContent || '').join(''); }}
+  querySelector(selector) {{
+    const matches = node => selector.startsWith('.')
+      ? String(node.className || '').split(/\\s+/).includes(selector.slice(1))
+      : selector === '[data-action="refresh-enrichment-status"]'
+        ? node.dataset && node.dataset.action === 'refresh-enrichment-status'
+        : false;
+    const visit = node => {{
+      for (const child of node.children || []) {{
+        if (matches(child)) return child;
+        const found = visit(child);
+        if (found) return found;
+      }}
+      return null;
+    }};
+    return visit(this);
+  }}
+}}
+class FakeText {{ constructor(value) {{ this.textContent = String(value); this.parentNode = null; }} }}
+const elements = new Map();
+['search-outcome-summary', 'search-status-banner', 'btn-flux-complete', 'live-scan-badge', 'live-scan-console', 'live-scan-meta', 'btn-stop-live-scan'].forEach(id => elements.set(id, new FakeElement(id)));
+const summary = elements.get('search-outcome-summary');
+const mainBadge = elements.get('live-scan-badge');
+const stored = new Map();
+const timers = new Map();
+let trackerPoll = null;
+let mainPollCount = 0;
+let jobPollCount = 0;
+let apiDuringJobPoll = null;
+const sandbox = {{
+  document: {{getElementById: id => elements.get(id) || null, querySelector: () => null, createElement: tag => new FakeElement(tag), createTextNode: value => new FakeText(value)}},
+  window: {{scrollTo: () => undefined}},
+  sessionStorage: {{getItem: key => stored.has(key) ? stored.get(key) : null, setItem: (key, value) => stored.set(key, value)}},
+  HubState: {{searchRunning: null, invId: '', engines: {{}}}},
+  NAV_STATE: {{activeTab: 'flux'}},
+  currentLinkedSfId: null,
+  api: async path => {{
+    if (path === '/api/investigate/status') {{
+      mainPollCount++;
+      return mainPollCount === 1
+        ? {{ok: true, status: {{running: true, target: 'SYNTHETIC_TARGET_MARKER', enrichment_job_id: {json.dumps(job_id)}}}}}
+        : {{ok: true, status: {{running: false, target: 'SYNTHETIC_TARGET_MARKER', enrichment_job_id: {json.dumps(job_id)}}}}};
+    }}
+    if (path === '/api/investigate/status?job_id=' + encodeURIComponent({json.dumps(job_id)})) {{
+      jobPollCount++;
+      const state = jobPollCount === 1 ? 'running' : 'complete';
+      apiDuringJobPoll = {{
+        ok: true,
+        enrichment_job_id: {json.dumps(job_id)},
+        tracked_enrichment_status: state,
+        enrichment_tasks: [{{name: 'person_enrich', status: state, scheduled: 1, completed: state === 'complete' ? 1 : 0, failed: 0}}],
+        autonomous_monitors: {{spiderfoot_requested: false, autopivot_requested: false}},
+      }};
+      return apiDuringJobPoll;
+    }}
+    throw new Error('unexpected synthetic API path');
+  }},
+  clearRegisteredTimer: key => timers.delete(key),
+  registerTimer: (key, callback) => {{timers.set(key, callback); return key;}},
+  setTimeout: callback => {{trackerPoll = callback; return 1;}},
+  clearTimeout: () => undefined,
+  renderTopbarRunningBanner: () => undefined,
+  renderStopIdle: () => undefined,
+  refreshHealth: () => undefined,
+  loadFluxFeed: async () => undefined,
+  toast: () => undefined,
+  _markTabActivity: () => undefined,
+  esc: value => String(value == null ? '' : value),
+  Date,
+  console: {{error: () => undefined}},
+}};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync({json.dumps(str(outcome_path))}, 'utf8') + '\\n' + fs.readFileSync({json.dumps(str(tracker_path))}, 'utf8') + '\\n' + fs.readFileSync({json.dumps(str(runner_path))}, 'utf8'), sandbox);
+(async () => {{
+  // Reload while the main POST is active; the status endpoint provides its opaque job ID.
+  await sandbox.reattachInvestigation();
+  const badgeWhileActive = mainBadge.textContent;
+  const pollMain = timers.get('reattachInvestigate');
+  await pollMain(); // legacy no-ID status now says running=false, while the child job is still tracked
+  const badgeAfterMainTerminal = mainBadge.textContent;
+  const storedWhileRunning = JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]');
+  if (trackerPoll) await trackerPoll(); // child GET transitions running -> complete; monitors are false
+  const heading = summary.querySelector('.outcome-tracking-heading');
+  const line = summary.querySelector('.outcome-enrichment');
+  const globalBadge = heading && heading.querySelector('.badge');
+  globalThis.__result = {{
+    active_badge_seen: badgeWhileActive === 'EN COURS',
+    explicit_idle_badge: badgeAfterMainTerminal === 'INACTIF',
+    main_badge_not_stale: badgeAfterMainTerminal !== 'EN COURS',
+    global_heading: heading && heading.querySelector('strong') ? heading.querySelector('strong').textContent : '',
+    global_status: globalBadge ? globalBadge.textContent : '',
+    outcome_line: line ? line.textContent : '',
+    no_incomplete_count: !!line && !line.textContent.includes('suivi(s) non terminé(s)'),
+    empty_session_storage_after_terminal: JSON.stringify(JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]')) === '[]',
+    both_monitors_false: !!apiDuringJobPoll && apiDuringJobPoll.autonomous_monitors.spiderfoot_requested === false && apiDuringJobPoll.autonomous_monitors.autopivot_requested === false,
+    job_terminal: !!apiDuringJobPoll && apiDuringJobPoll.tracked_enrichment_status === 'complete',
+    id_was_persisted_while_active: storedWhileRunning.length === 1 && storedWhileRunning[0] === {json.dumps(job_id)},
+    no_extra_api_route: mainPollCount === 2 && jobPollCount === 2,
+  }};
+}})().then(() => process.stdout.write(JSON.stringify(globalThis.__result))).catch(error => {{
+  process.stderr.write(error && error.stack ? error.stack : String(error));
+  process.exitCode = 1;
+}});
+"""
+        completed = subprocess.run(
+            ["node", "-e", script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertTrue(result["active_badge_seen"], result)
+        self.assertTrue(result["explicit_idle_badge"], result)
+        self.assertTrue(result["main_badge_not_stale"], result)
+        self.assertEqual(result["global_heading"], "Suivi global", result)
+        self.assertEqual(result["global_status"], "Terminé", result)
+        self.assertIn("Terminé", result["outcome_line"], result)
+        self.assertTrue(result["no_incomplete_count"], result)
+        self.assertTrue(result["empty_session_storage_after_terminal"], result)
+        self.assertTrue(result["both_monitors_false"], result)
+        self.assertTrue(result["job_terminal"], result)
+        self.assertTrue(result["id_was_persisted_while_active"], result)
+        self.assertTrue(result["no_extra_api_route"], result)
+
     def test_enrichment_resume_storage_contains_only_bounded_opaque_ids(self):
         runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
         tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
