@@ -19,7 +19,7 @@ import sqlite3
 import threading
 import time
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import taxonomy
@@ -28,6 +28,50 @@ import vault_schema
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+EXTERNAL_CALL_CACHE_TTL = timedelta(hours=24)
+EXTERNAL_CALL_CACHE_MAX_ENTRIES = 512
+EXTERNAL_CALL_CACHE_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
+EXTERNAL_CALL_CACHE_MAX_ENTRY_BYTES = 400_000
+
+
+def _purge_external_call_cache(conn, now=None):
+    """Apply logical expiry and global payload budgets to the external-call cache."""
+    now = datetime.now(timezone.utc) if now is None else now
+    if now.tzinfo is None:
+        raise ValueError("cache purge time must be timezone-aware")
+    cutoff = (now.astimezone(timezone.utc) - EXTERNAL_CALL_CACHE_TTL).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expired = conn.execute(
+        "DELETE FROM external_call_cache "
+        "WHERE julianday(created_at) IS NULL OR julianday(created_at) <= julianday(?)",
+        (cutoff,),
+    )
+    deleted = max(0, expired.rowcount)
+
+    rows = conn.execute(
+        """
+        SELECT inv_id, call_key, length(CAST(response_json AS BLOB)) AS payload_bytes
+        FROM external_call_cache
+        ORDER BY COALESCE(julianday(last_hit_at), 0) ASC,
+                 COALESCE(julianday(created_at), 0) ASC,
+                 inv_id ASC, call_key ASC
+        """
+    ).fetchall()
+    remaining_bytes = sum(max(0, int(row["payload_bytes"] or 0)) for row in rows)
+    remaining_count = len(rows)
+    for row in rows:
+        if (remaining_count <= EXTERNAL_CALL_CACHE_MAX_ENTRIES and
+                remaining_bytes <= EXTERNAL_CALL_CACHE_MAX_PAYLOAD_BYTES):
+            break
+        conn.execute(
+            "DELETE FROM external_call_cache WHERE inv_id = ? AND call_key = ?",
+            (row["inv_id"], row["call_key"]),
+        )
+        remaining_count -= 1
+        remaining_bytes -= max(0, int(row["payload_bytes"] or 0))
+        deleted += 1
+    return deleted
 
 
 def _chmod_private_file(path):
@@ -269,6 +313,7 @@ def init_db(db_path, data_dir=None):
     conn = connect(db_path, data_dir)
     try:
         apply_schema(conn)
+        _purge_external_call_cache(conn)
         conn.commit()
         _chmod_database_files(db_path)
     finally:
@@ -790,6 +835,8 @@ def get_cached_call(db_path, engine, *parts, lock=None, inv_id=None, hmac_key=No
     with ctx:
         conn = connect(db_path)
         try:
+            if _purge_external_call_cache(conn):
+                conn.commit()
             row = conn.execute(
                 "SELECT response_json FROM external_call_cache WHERE inv_id = ? AND call_key = ?",
                 (scope, ckey),
@@ -821,8 +868,12 @@ def put_cached_call(db_path, engine, response_dict, result_count, *parts, lock=N
     ckey, query_fingerprint = make_call_cache_key(engine, *parts, key=hmac_key)
     scope = str(inv_id or "").strip()
     now = utc_now_iso()
-    payload = json.dumps(response_dict, ensure_ascii=False)
-    if len(payload) > 400_000:  # plafond 400 Ko par entrée (budget RAM/SQLite)
+    try:
+        payload = json.dumps(response_dict, ensure_ascii=False)
+        payload_bytes = len(payload.encode("utf-8"))
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return
+    if payload_bytes > EXTERNAL_CALL_CACHE_MAX_ENTRY_BYTES:
         return
     ctx = lock if lock is not None else threading.RLock()
     with ctx:
@@ -841,6 +892,7 @@ def put_cached_call(db_path, engine, response_dict, result_count, *parts, lock=N
                 """,
                 (ckey, scope, str(engine)[:40], query_fingerprint, payload, int(result_count or 0), now, now),
             )
+            _purge_external_call_cache(conn)
             conn.commit()
         finally:
             conn.close()
