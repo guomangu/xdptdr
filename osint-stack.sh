@@ -32,6 +32,7 @@ IMAGES_DIR="${SCRIPT_DIR}/images"
 
 # This helper is sourceable in isolated shell tests and has no startup effects.
 source "${SCRIPT_DIR}/compose_compat.sh"
+source "${SCRIPT_DIR}/stack_readiness.sh"
 
 IMG_SENTINEL="localhost/osint-sentinel-dvpn:local"
 IMG_SPIDERFOOT="localhost/osint-spiderfoot:local"
@@ -61,13 +62,15 @@ warn()  { printf "${YELLOW}[!]${NC} %s\n" "$*"; }
 err()   { printf "${RED}[✗]${NC} %s\n" "$*" >&2; }
 
 # ------------------------------------------------------------------------------
-# 1. Détection et installation des dépendances système (Podman + Compose)
+# 1. Détection et installation des dépendances système (Podman + Compose + curl)
 # ------------------------------------------------------------------------------
 install_host_dependencies() {
     local need_podman=0
     local need_compose=0
+    local need_curl=0
 
     command -v podman >/dev/null 2>&1 || need_podman=1
+    command -v curl >/dev/null 2>&1 || need_curl=1
 
     if ! command -v podman-compose >/dev/null 2>&1; then
         if ! (command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1); then
@@ -75,8 +78,8 @@ install_host_dependencies() {
         fi
     fi
 
-    if [ "${need_podman}" -eq 0 ] && [ "${need_compose}" -eq 0 ]; then
-        ok "Dépendances système déjà installées (podman & compose)."
+    if [ "${need_podman}" -eq 0 ] && [ "${need_compose}" -eq 0 ] && [ "${need_curl}" -eq 0 ]; then
+        ok "Dépendances système déjà installées (podman, compose et curl)."
         return 0
     fi
 
@@ -215,6 +218,11 @@ prepare_searxng_secret() {
 }
 
 prepare_workspace() {
+    local readiness_timeout_was_set="${HUB_READY_TIMEOUT_SECONDS+x}"
+    local readiness_timeout_value="${HUB_READY_TIMEOUT_SECONDS-}"
+    local readiness_interval_was_set="${HUB_READY_POLL_INTERVAL_SECONDS+x}"
+    local readiness_interval_value="${HUB_READY_POLL_INTERVAL_SECONDS-}"
+
     info "Préparation des répertoires locaux portables dans ${SCRIPT_DIR}..."
     mkdir -p \
         "${SCRIPT_DIR}/sentinel-data" \
@@ -252,6 +260,18 @@ prepare_workspace() {
     if [ -f "${ENV_FILE}" ]; then
         # shellcheck disable=SC1090
         source "${ENV_FILE}" 2>/dev/null || true
+        # These readiness controls are host environment overrides, not values
+        # persisted by prepare_workspace in the generated Compose .env file.
+        if [ "${readiness_timeout_was_set}" = "x" ]; then
+            HUB_READY_TIMEOUT_SECONDS="${readiness_timeout_value}"
+        else
+            unset HUB_READY_TIMEOUT_SECONDS
+        fi
+        if [ "${readiness_interval_was_set}" = "x" ]; then
+            HUB_READY_POLL_INTERVAL_SECONDS="${readiness_interval_value}"
+        else
+            unset HUB_READY_POLL_INTERVAL_SECONDS
+        fi
         hub_port="${HUB_PORT:-8090}"
         sentinel_port="${SENTINEL_PORT:-3845}"
         spiderfoot_port="${SPIDERFOOT_PORT:-5001}"
@@ -580,12 +600,32 @@ print_urls() {
     printf "${BOLD}${CYAN}======================================================================${NC}\n\n"
 }
 
+configured_hub_port() {
+    local port="${HUB_PORT:-8090}"
+    local key value
+    if [ -f "${ENV_FILE}" ]; then
+        while IFS='=' read -r key value; do
+            if [ "${key}" = "HUB_PORT" ]; then
+                port="${value}"
+                break
+            fi
+        done < "${ENV_FILE}"
+    fi
+    printf '%s' "${port}"
+}
+
+validate_stack_readiness_config() {
+    validate_hub_ready_config "$(configured_hub_port)"
+}
+
 cmd_up() {
+    validate_stack_readiness_config || return $?
     local profile="${1:-${STACK_PROFILE:-light}}"
     [ "${profile}" = "full" ] && export STACK_PROFILE=full || export STACK_PROFILE=light
     install_host_dependencies
     setup_podman_runtime
     prepare_workspace
+    validate_stack_readiness_config || return $?
     get_compose_cmd true
     provision_containers "false"
 
@@ -596,6 +636,7 @@ cmd_up() {
         info "Démarrage du cœur léger (profil par défaut : Hub + Sentinel/Auto-VPN + SearXNG + SOCMINT + Renderer + Forensics + Tor + DarkWeb + NetRecon)..."
         "${COMPOSE_CMD[@]}" up -d --no-build
     fi
+    wait_for_hub_ready "${HUB_PORT:-8090}"
     print_urls
 }
 
@@ -607,6 +648,7 @@ cmd_down() {
 }
 
 cmd_restart() {
+    validate_stack_readiness_config || return $?
     cmd_down
     cmd_up
 }
@@ -628,11 +670,13 @@ cmd_logs() {
 }
 
 cmd_update() {
+    validate_stack_readiness_config || return $?
     local profile="${1:-${STACK_PROFILE:-light}}"
     [ "${profile}" = "full" ] && export STACK_PROFILE=full || export STACK_PROFILE=light
     install_host_dependencies
     setup_podman_runtime
     prepare_workspace
+    validate_stack_readiness_config || return $?
     get_compose_cmd true
     provision_containers "true"
     info "Recréation des conteneurs avec les nouvelles images (profil ${STACK_PROFILE})..."
@@ -642,6 +686,7 @@ cmd_update() {
     else
         "${COMPOSE_CMD[@]}" up -d --no-build
     fi
+    wait_for_hub_ready "${HUB_PORT:-8090}"
     print_urls
 }
 
