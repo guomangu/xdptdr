@@ -2529,6 +2529,27 @@ class AutoConnectFailureClassificationTests(unittest.TestCase):
         for marker in markers:
             self.assertNotIn(marker, str(error))
 
+    def test_catalogue_failure_enum_matches_exact_contract(self):
+        expected_kinds = (
+            "none",
+            "timeout",
+            "fetch_failed",
+            "size_limit",
+            "parse_invalid",
+            "catalogue_empty",
+            "no_eligible_candidate",
+            "cleanup_failed",
+            "internal_error",
+        )
+
+        self.assertEqual(len(expected_kinds), len(set(expected_kinds)))
+        self.assertEqual(
+            set(expected_kinds), webui.VPNGATE_CATALOGUE_FAILURE_KINDS
+        )
+        self.assertEqual(
+            len(expected_kinds), len(webui.VPNGATE_CATALOGUE_FAILURE_KINDS)
+        )
+
     def test_candidate_failure_stages_have_stable_generic_classification(self):
         cases = {
             "profile_rejected": "profile_rejected",
