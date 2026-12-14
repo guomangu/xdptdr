@@ -726,12 +726,11 @@ def load_investigations_result():
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            INVESTIGATIONS_FILE.lstat()
+            file_stat = INVESTIGATIONS_FILE.lstat()
         except FileNotFoundError:
             return [], True
 
-        # A dangling symlink or a non-regular file is present but unusable, not empty.
-        file_stat = INVESTIGATIONS_FILE.stat()
+        # lstat rejects symlinks (including dangling ones) and other non-regular files.
         if not stat.S_ISREG(file_stat.st_mode):
             return [], False
         items = json.loads(INVESTIGATIONS_FILE.read_text(encoding="utf-8"))
