@@ -26,6 +26,7 @@ PATH_SECRET = "path-sentinel-a49d22"
 BODY_SECRET = "body-sentinel-5cd773"
 EXCEPTION_SECRET = "exception-sentinel-87b4a1"
 UPSTREAM_SECRET = "upstream-sentinel-1b938e"
+VALID_REGEX_SENTINEL = "SENTINEL_VALID_REGEX"
 
 NODE_API_PRIVACY_HARNESS = r"""
 const assert = require('node:assert/strict');
@@ -221,7 +222,7 @@ class ErrorPrivacyContractTests(unittest.TestCase):
 
     def _assert_private(self, value, *, correlation_id=None):
         serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-        for secret in (QUERY_SECRET, PATH_SECRET, BODY_SECRET, EXCEPTION_SECRET, UPSTREAM_SECRET):
+        for secret in (QUERY_SECRET, PATH_SECRET, BODY_SECRET, EXCEPTION_SECRET, UPSTREAM_SECRET, VALID_REGEX_SENTINEL):
             self.assertNotIn(secret, serialized)
         if correlation_id:
             self.assertIn(correlation_id, serialized)
@@ -299,6 +300,28 @@ class ErrorPrivacyContractTests(unittest.TestCase):
         corr = self._assert_generic_http_error(self._response(handler))
         output = stderr.getvalue()
         self._assert_private(output, correlation_id=corr)
+
+    def test_exception_class_marker_allowlist_does_not_log_regex_shaped_message(self):
+        import error_privacy
+
+        self.assertEqual(error_privacy._safe_exception_class(RuntimeError(VALID_REGEX_SENTINEL)), "RuntimeError")
+        self.assertEqual(error_privacy._safe_exception_class(VALID_REGEX_SENTINEL), "InternalError")
+        for marker in (
+            "ContactReviewFailure", "PivotPlaybookFailure", "PurgeIncomplete", "PurgeResultInvalid",
+            "RendererUnavailable", "StorageUnavailable", "TrackingUnavailable",
+        ):
+            with self.subTest(marker=marker):
+                self.assertEqual(error_privacy._safe_exception_class(marker), marker)
+
+        handler = CaptureHandler(f"/api/{PATH_SECRET}?token={QUERY_SECRET}")
+        with mock.patch.object(
+            self.http_router,
+            "dispatch_get",
+            side_effect=RuntimeError(VALID_REGEX_SENTINEL),
+        ):
+            self.http_router.handle_get_safe(handler)
+        corr = self._assert_generic_http_error(self._response(handler))
+        self._assert_correlated_activity(corr)
 
     def test_access_log_omits_request_path_and_query(self):
         output = io.StringIO()
@@ -624,6 +647,7 @@ class ErrorPrivacyContractTests(unittest.TestCase):
         corr_match = re.search(r"[0-9a-f]{16}", error_msg)
         self.assertIsNotNone(corr_match, error_msg)
         corr = corr_match.group(0)
+        self.assertEqual(error_msg, f"Une erreur interne est survenue. Corrélation : {corr}")
         progress = [event for event in published if event[1] == "pivot.progress"][-1][2]
         self.assertEqual(progress.get("error"), "Une erreur interne est survenue.")
         self.assertEqual(progress.get("correlation_id"), corr)
