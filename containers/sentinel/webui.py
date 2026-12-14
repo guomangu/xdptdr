@@ -548,6 +548,58 @@ def _set_profile_rejection_kind(kind):
     )
 
 
+def _project_autoconnect_status(state):
+    """Return only validated scalar status fields; never expose internal tunnel state."""
+    if not isinstance(state, dict):
+        return {
+            "running": False,
+            "attempt": 0,
+            "max_attempts": 1,
+            "connected": False,
+            "error_kind": "internal_error",
+            "profile_rejection_kind": "internal_error",
+        }
+
+    invalid = False
+    running = state.get("running")
+    if type(running) is not bool:
+        running = False
+        invalid = True
+    connected = state.get("connected")
+    if type(connected) is not bool:
+        connected = False
+        invalid = True
+
+    max_attempts = state.get("max_attempts")
+    if type(max_attempts) is not int or not 1 <= max_attempts <= 15:
+        max_attempts = 1
+        invalid = True
+    attempt = state.get("attempt")
+    if type(attempt) is not int or not 0 <= attempt <= max_attempts:
+        attempt = 0
+        invalid = True
+
+    error_kind = state.get("error_kind")
+    if not isinstance(error_kind, str) or error_kind not in AUTOCONNECT_ERROR_KINDS:
+        error_kind = "internal_error"
+        invalid = True
+    profile_kind = state.get("profile_rejection_kind")
+    if not isinstance(profile_kind, str) or profile_kind not in VPNGATE_PROFILE_REJECTION_KINDS:
+        profile_kind = "internal_error"
+        invalid = True
+    if invalid:
+        error_kind = "internal_error"
+
+    return {
+        "running": running,
+        "attempt": attempt,
+        "max_attempts": max_attempts,
+        "connected": connected,
+        "error_kind": error_kind,
+        "profile_rejection_kind": profile_kind,
+    }
+
+
 def run_cmd(args, timeout=15):
     try:
         proc = subprocess.run(
@@ -2275,7 +2327,7 @@ class Handler(BaseHTTPRequestHandler):
                 "autoconnect": AUTOCONNECT_STATE,
             })
         elif parsed.path == "/api/autoconnect/status":
-            self._send_json(AUTOCONNECT_STATE)
+            self._send_json(_project_autoconnect_status(AUTOCONNECT_STATE))
         elif parsed.path == "/api/nodes":
             qs = parse_qs(parsed.query, keep_blank_values=True)
             free_only = qs.get("free", ["1"])[0] == "1"
@@ -2299,7 +2351,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/autoconnect":
             country = str(body.get("country", "")).strip()
             max_attempts = int(body.get("max_attempts", 7))
-            self._send_json(start_autoconnect(country=country, max_attempts=max_attempts))
+            result = start_autoconnect(country=country, max_attempts=max_attempts)
+            if isinstance(result, dict) and "state" in result:
+                result = dict(result)
+                result["state"] = _project_autoconnect_status(result["state"])
+            self._send_json(result)
         elif self.path == "/api/connect":
             self._send_json(connect_node(str(body.get("address", "")).strip()))
         elif self.path == "/api/disconnect":
