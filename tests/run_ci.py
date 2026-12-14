@@ -32,6 +32,7 @@ SAFE_MODULES = (
     "test_phase5_mcp_security",
     "test_error_privacy_contracts",
     "test_phase5_startup_migration",
+    "test_cycle9_retention_privacy",
     "test_stack_readiness",
     "test_sentinel_node_pricing",
     "test_ui_journey_contracts",
