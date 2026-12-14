@@ -187,7 +187,8 @@
           <button class="sec sm" onclick="loadDossiers()">Actualiser</button>
         </div>
       </div>
-      <div id="dossiers-list" class="muted">Chargement...</div>
+      <div id="dossiers-load-status" class="view-load-state" role="status" aria-live="polite" hidden></div>
+      <div id="dossiers-list" class="muted"></div>
     </div>
   </div>
 
