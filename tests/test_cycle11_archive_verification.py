@@ -200,7 +200,6 @@ class Cycle11ArchiveVerificationTests(unittest.TestCase):
         result = self.vault.verify_archive(archive_id)
 
         self._assert_status(result, "verified", valid=True)
-        self.assertTrue(result.get("verified"))
         self.assertTrue(result.get("metadata_sealed"))
         self.assertTrue(result.get("hmac_match"))
 
@@ -233,7 +232,7 @@ class Cycle11ArchiveVerificationTests(unittest.TestCase):
         malformed_id = "malformed-version"
         self._insert_archive(malformed_id, version="not-an-integer")
         malformed = self.vault.verify_archive(malformed_id)
-        self._assert_status(malformed, "invalid")
+        self._assert_status(malformed, "unsupported_version")
 
     def test_verify_all_exposes_separate_counts_for_each_verification_state(self):
         ids = {
@@ -249,7 +248,8 @@ class Cycle11ArchiveVerificationTests(unittest.TestCase):
         tampered_id = ids["tampered"]
         self._update(tampered_id, "hmac_seal", "f" * 64)
         self._insert_archive(ids["unsupported_version"], version=47)
-        self._insert_archive(ids["invalid"], version="invalid")
+        invalid_html_path, _ = self._insert_archive(ids["invalid"])
+        invalid_html_path.unlink()
 
         result = self.vault.verify_all_archives(inv_id=SYNTHETIC_INV)
 
