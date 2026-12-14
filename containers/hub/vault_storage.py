@@ -308,13 +308,16 @@ def apply_schema(conn):
     vault_schema.apply_schema_and_migrations(conn)
 
 
-def init_db(db_path, data_dir=None):
+def init_db(db_path, data_dir=None, post_schema_callback=None):
     """Initialisation idempotente du schéma (migrations comprises)."""
     conn = connect(db_path, data_dir)
     try:
         apply_schema(conn)
         _purge_external_call_cache(conn)
         conn.commit()
+        if post_schema_callback is not None:
+            post_schema_callback(conn)
+            conn.commit()
         _chmod_database_files(db_path)
     finally:
         conn.close()
