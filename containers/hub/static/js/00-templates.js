@@ -5,6 +5,7 @@
   anchor.outerHTML = `
   <!-- ==================== TAB 1C : GRAPHE RELATIONNEL & TIMELINE ==================== -->
   <div id="tab-graph" class="tab-panel">
+    <div id="graph-load-status" class="view-load-state" role="status" aria-live="polite" hidden></div>
     <div id="graph-correlations-banner"></div>
     <div id="graph-conflicts-panel"></div>
     <div class="card">
@@ -29,6 +30,7 @@
       </div>
       <div class="grid-2">
         <div class="graph-wrap">
+          <div id="graph-empty-state" class="graph-empty-state" hidden>Aucune découverte à afficher dans ce graphe pour cette vue.</div>
           <canvas id="graph-canvas"></canvas>
         </div>
         <div class="card" style="margin-bottom:0; background:var(--deep);">
@@ -46,7 +48,7 @@
           </div>
         </div>
       </div>
-      <h3 style="margin-top:16px;">⏱️ Frise chronologique Chrono-OSINT (<span id="timeline-count">0</span>) <span id="chrono-profile-badge" class="badge" style="display:none; margin-left:8px;"></span></h3>
+      <h3 style="margin-top:16px;">⏱️ Frise chronologique Chrono-OSINT (<span id="timeline-count">—</span>) <span id="chrono-profile-badge" class="badge" style="display:none; margin-left:8px;"></span></h3>
       <div id="timeline-strip" class="timeline-strip">
         <span class="muted">Aucun événement chronologique chargé.</span>
       </div>

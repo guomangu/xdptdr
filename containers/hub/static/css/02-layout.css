@@ -166,6 +166,21 @@
   @keyframes shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
   .feed-empty { text-align: center; color: var(--muted); padding: 60px 20px; font-size: 0.92rem; }
   .feed-empty .big { font-size: 2rem; display: block; margin-bottom: 10px; }
+  .view-load-state {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 14px; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--deep); color: var(--text);
+  }
+  .view-load-state[hidden] { display: none !important; }
+  .view-load-state[data-state="error"] { border-color: var(--err); }
+  .view-load-state[data-state="warning"] { border-color: var(--warn); }
+  .view-load-message { flex: 1 1 220px; }
+  .view-load-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .graph-empty-state {
+    display: grid; place-items: center; min-height: 100%; padding: 24px; text-align: center;
+    color: var(--muted); font-size: 0.92rem;
+  }
+  .graph-empty-state[hidden] { display: none !important; }
   .kbd-hint { font-size: 0.7rem; color: var(--muted); }
   kbd {
     background: var(--deep); border: 1px solid var(--border); border-bottom-width: 2px;
@@ -185,6 +200,7 @@
   }
   .drawer-body { overflow-y: auto; padding: 14px 16px; flex: 1; font-size: 0.86rem; }
   .drawer-body pre { max-height: 46vh; }
+  .rail-sheet-header { display: none; }
 
   /* Bottom bar mobile */
   .bottom-bar {

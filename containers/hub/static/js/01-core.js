@@ -60,11 +60,13 @@ async function api(path, opts) {
   // Timeout adapté : 180 s pour /api/investigate, 60 s pour darkweb/deep/socmint, 30 s par défaut
   const defaultMs = String(path || '').startsWith('/api/investigate') ? 180000
     : (String(path || '').match(/^\/api\/(darkweb|deep|socmint|forensics)/) ? 60000 : 30000);
-  const timeoutMs = (opts && opts.timeoutMs) ? opts.timeoutMs : defaultMs;
+  const {requireHttpOk = false, timeoutMs: requestedTimeout, ...requestOpts} = opts || {};
+  const timeoutMs = requestedTimeout || defaultMs;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const r = await fetch(path, Object.assign({}, opts || {}, {signal: ctrl.signal}));
+    const r = await fetch(path, Object.assign({}, requestOpts, {signal: ctrl.signal}));
+    if (requireHttpOk && !r.ok) throw new Error('HTTP request failed');
     return await r.json();
   } finally {
     clearTimeout(timer);
@@ -144,7 +146,6 @@ function _markTabActivity(tabId) {
     dot.textContent = cnt > 99 ? '99+' : String(cnt);
   });
 }
-
 function _clearTabActivity(tabId) {
   const tab = _normalizeTabId(tabId);
   NAV_STATE.activityByTab[tab] = 0;
@@ -268,7 +269,7 @@ function switchTab(name, btnOrOpts) {
     if (isMobileMenuView) mobileMoreButton.setAttribute('aria-current', 'page');
     else mobileMoreButton.removeAttribute('aria-current');
   }
-  if (typeof closeMobileMore === 'function') closeMobileMore(!!(btn && btn.closest && btn.closest('.mobile-more-panel')));
+  if (typeof closeMobileMore === 'function') closeMobileMore(!!(btn && btn.closest && btn.closest('.mobile-more-panel')), true);
   const targetBtn = btn || document.querySelector(`.tab-btn[data-tab="${targetTab}"]`);
   if (targetBtn) targetBtn.classList.add('active');
   document.querySelectorAll(`.rail-btn[data-tab="${targetTab}"]`).forEach(b => b.classList.add('active'));
@@ -491,7 +492,6 @@ function fluxTokensQuery() {
   });
   return out.join(' ').trim();
 }
-
 function fluxComposeTarget() {
   const raw = (document.getElementById('flux-input') ? document.getElementById('flux-input').value.trim() : '');
   const q = fluxTokensQuery();

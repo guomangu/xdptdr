@@ -311,10 +311,12 @@
       </div>
     </div>
 
+    <div id="vault-load-status" class="view-load-state" role="status" aria-live="polite" hidden></div>
+
     <div class="vault-grid">
       <div class="card">
         <h2>
-          <span>Découvertes classées (<span id="vault-f-count">0</span>)</span>
+          <span>Découvertes classées (<span id="vault-f-count">—</span>)</span>
           <div class="row" id="vault-tree-controls">
             <button class="sec sm" onclick="expandAllTree('vault-tree-view', true)">Tout déplier</button>
             <button class="sec sm" onclick="expandAllTree('vault-tree-view', false)">Tout replier</button>
@@ -327,7 +329,7 @@
 
       <div class="card">
         <h2>
-          <span>Pages archivées hors-ligne (<span id="vault-a-count">0</span>)</span>
+          <span>Pages archivées hors-ligne (<span id="vault-a-count">—</span>)</span>
         </h2>
         <p class="muted" style="margin:0 0 10px; font-size:0.78rem;">Preuves capturées localement (SHA-256 + HMAC) consultables sans recontacter le site distant.</p>
         <input type="text" id="vault-archive-filter" placeholder="Filtrer les archives (titre, domaine, cible…)" oninput="renderVaultArchivesFiltered()" style="width:100%; margin-bottom:10px; padding:7px 10px; font-size:0.82rem;">
@@ -349,7 +351,11 @@
 
   <div id="secondary-tabs-mount"></div>
   </main>
-  <aside class="rail-right" id="rail-right">
+  <aside class="rail-right" id="rail-right" aria-label="Informations du dossier">
+    <div class="rail-sheet-header">
+      <strong>Informations du dossier</strong>
+      <button type="button" class="sec sm" id="btn-portrait-sheet-close" onclick="closePortraitSheet(true)">Fermer</button>
+    </div>
     <div class="rail-card" id="flux-opsec"><h4>État VPN / OpSec</h4><div class="muted" style="font-size:0.78rem;">Chargement…</div></div>
     <div class="rail-card"><h4>Clés uniques du dossier</h4><div id="flux-keys" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
     <div class="rail-card"><h4>Tendances du dossier</h4><div id="flux-top-tags" class="chips"><span class="muted" style="font-size:0.76rem;">—</span></div></div>
@@ -362,7 +368,7 @@
   <button type="button" data-tab="spiderfoot" onclick="switchTab('spiderfoot', this)">Scans SpiderFoot</button>
   <button type="button" data-tab="sentinel" onclick="switchTab('sentinel', this)">Sentinel</button>
   <button type="button" data-tab="tools" onclick="switchTab('tools', this)">Outils connectés</button>
-  <button type="button" aria-controls="rail-right" aria-expanded="false" onclick="togglePortraitSheet()">Informations du dossier</button>
+  <button type="button" id="btn-portrait-sheet-toggle" aria-controls="rail-right" aria-expanded="false" onclick="togglePortraitSheet()">Informations du dossier</button>
 </nav>
 <nav class="bottom-bar" id="bottom-bar" aria-label="Navigation mobile">
   <button data-tab="flux" aria-label="Recherche" onclick="switchTab('flux', this)"><span class="ric" aria-hidden="true">🔍</span>Recherche</button>

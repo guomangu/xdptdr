@@ -1,5 +1,7 @@
 // --- Dossiers ---
 let _dossiersCache = [];
+let _dossiersLoadState = 'loading';
+let _dossiersLoadSequence = 0;
 
 function _extractDossierTags(inv) {
   // Construit les tags structurés cohérents avec la page Investigation (#tab=flux)
@@ -51,6 +53,23 @@ function _renderDossierChip(item, isExcl) {
 function renderDossiersList() {
   const box = document.getElementById('dossiers-list');
   if (!box) return;
+  if (_dossiersLoadState === 'loading') {
+    box.setAttribute('aria-busy', 'true');
+    box.innerHTML = '<p class="muted" role="status">Chargement des dossiers…</p>';
+    return;
+  }
+  if (_dossiersLoadState === 'error') {
+    box.removeAttribute('aria-busy');
+    box.setAttribute('role', 'alert');
+    box.innerHTML = `
+      <div class="view-load-state" data-state="error">
+        <span class="view-load-message">Impossible de charger les dossiers. Vérifiez que le Hub est joignable, puis réessayez.</span>
+        <span class="view-load-actions"><button type="button" class="sec sm" onclick="loadDossiers()">Réessayer</button></span>
+      </div>`;
+    return;
+  }
+  box.removeAttribute('aria-busy');
+  box.removeAttribute('role');
   const qInp = document.getElementById('dossiers-filter-q');
   const q = qInp ? qInp.value.trim().toLowerCase() : '';
   const activeId = String((typeof NAV_STATE !== 'undefined' && NAV_STATE.activeInvId) || (typeof HubState !== 'undefined' && HubState.invId) || '');
@@ -59,7 +78,9 @@ function renderDossiersList() {
     return `${inv.id || ''} ${inv.name || ''} ${inv.target || ''} ${inv.notes || ''}`.toLowerCase().includes(q);
   });
   if (!items.length) {
-    box.innerHTML = '<p class="muted">Aucun dossier correspondant. Lancez une recherche dans le premier onglet.</p>';
+    box.innerHTML = q
+      ? `<p class="feed-empty">Aucun dossier ne correspond à « ${esc(q)} ».</p>`
+      : '<div class="feed-empty"><strong>Aucun dossier sauvegardé</strong><p>Les recherches sauvegardées apparaîtront ici.</p><button type="button" class="sec sm" onclick="switchTab(\'flux\')">Commencer une recherche</button></div>';
     return;
   }
   if (activeId) {
@@ -132,9 +153,30 @@ function renderDossiersList() {
 
 async function loadDossiers() {
   const box = document.getElementById('dossiers-list');
-  const data = await api('/api/investigations');
-  _dossiersCache = data.items || [];
+  if (!box) return false;
+  const sequence = ++_dossiersLoadSequence;
+  const panel = document.getElementById('tab-dossiers');
+  if (panel) panel.setAttribute('aria-busy', 'true');
+  _dossiersLoadState = 'loading';
   renderDossiersList();
+  try {
+    const data = await api('/api/investigations', {requireHttpOk: true});
+    if (sequence !== _dossiersLoadSequence) return false;
+    if (!data || data.ok !== true || !Array.isArray(data.items)) throw new Error('invalid dossiers response');
+    _dossiersCache = data.items;
+    _dossiersLoadState = 'success';
+    renderDossiersList();
+    return true;
+  } catch (e) {
+    if (sequence !== _dossiersLoadSequence) return false;
+    // Keep transport/response details out of the interface; a failed fetch is not an empty folder list.
+    _dossiersCache = [];
+    _dossiersLoadState = 'error';
+    renderDossiersList();
+    return false;
+  } finally {
+    if (sequence === _dossiersLoadSequence && panel) panel.removeAttribute('aria-busy');
+  }
 }
 
 async function relaunchDossier(invId) {
