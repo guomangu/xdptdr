@@ -91,6 +91,9 @@ function renderInvestigationProgress(progress = {}) {
       if (status) rows.push({label, status: normalizedEnrichmentState(status)});
     });
   }
+  if (progress.untracked_enrichment_status) {
+    rows.push({label: 'Autres enrichissements', status: normalizedEnrichmentState(progress.untracked_enrichment_status)});
+  }
 
   const allStates = rows.length ? rows.map(row => row.status) : jobStatuses;
   if (!allStates.length) allStates.push(normalizedEnrichmentState(progress.tracked_enrichment_status || progress.enrichment_status || 'unknown'));
@@ -99,6 +102,8 @@ function renderInvestigationProgress(progress = {}) {
   const overallStatus = isNonFinal
     ? (allStates.includes('unknown') ? 'unknown' : (allStates.includes('running') ? 'running' : 'pending'))
     : (hasFailed ? 'failed' : 'complete');
+  const staleNote = summary.querySelector('.outcome-note');
+  if (staleNote) staleNote.remove();
   const signature = JSON.stringify({overallStatus, rows, jobStatuses});
   if (summary.dataset.enrichmentSignature === signature) return;
 
@@ -129,7 +134,8 @@ function renderInvestigationProgress(progress = {}) {
     summary.append(line);
   }
   const activeCount = jobStatuses.filter(status => ['pending', 'running', 'unknown'].includes(status)).length +
-    Object.values(progress.untracked_monitor_states || {}).filter(status => ['pending', 'running', 'unknown'].includes(normalizedEnrichmentState(status))).length;
+    Object.values(progress.untracked_monitor_states || {}).filter(status => ['pending', 'running', 'unknown'].includes(normalizedEnrichmentState(status))).length +
+    (['pending', 'running', 'unknown'].includes(normalizedEnrichmentState(progress.untracked_enrichment_status)) ? 1 : 0);
   line.textContent = 'Enrichissements : ';
   const statusText = document.createElement('strong');
   statusText.textContent = enrichmentStateLabels[overallStatus];
