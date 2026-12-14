@@ -117,6 +117,8 @@ Ces digests sont ceux des manifests Docker produits par le build QA, pas des art
 | **🧅 osint-tor** | `127.0.0.1:9050` *(interne)* | Démon Tor SOCKS5h confiné `Tor-over-VPN` pour recherche & archivage `.onion` v3 (`96m` RAM, read-only) |
 | **🐳 Portainer CE** | `http://127.0.0.1:9000` | Administration visuelle des conteneurs (profil `full`) |
 
+> **Frontière d’accès ArchiveBox (profil `full`).** Le Compose standard publie son port hôte uniquement sur `127.0.0.1:${ARCHIVEBOX_PORT:-8000}` via `sentinel-dvpn`. Cette liaison loopback n’ajoute pas d’authentification applicative : avec `PUBLIC_INDEX=True`, `PUBLIC_SNAPSHOTS=True` (alias historique de visibilité) et `PUBLIC_ADD_VIEW=True`, l’index, le contenu des snapshots dont la permission effective est publique et le formulaire d’ajout sont accessibles sans connexion depuis ce port local ([ArchiveBox 0.9.77, options d’accès](https://docs.archivebox.io/v0.9.77/Configuration.html)). Le Hub utilise `PUBLIC_ADD_VIEW` : il fait un `GET /add/` pour lire le jeton CSRF, puis un `POST /add/` pour soumettre l’URL (`containers/hub/vault_timeline.py`). Tout utilisateur ou processus ayant accès à l’hôte peut donc appeler ces vues anonymement. Le mapping Compose standard ne publie pas ce port sur l’adresse LAN; il ne permet pas de conclure à une exposition LAN ou Internet, ni à la configuration effective d’une instance en cours. Les permissions ArchiveBox peuvent être remplacées par une permission `PERMISSIONS` ou par des réglages persistés au niveau crawl/snapshot; ces overrides et les accès runtime n’ont pas été vérifiés.
+
 ---
 
 ## Données persistées et chiffrement au repos
