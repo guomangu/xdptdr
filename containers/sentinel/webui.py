@@ -2203,7 +2203,7 @@ HTML_PAGE = """<!DOCTYPE html>
   h1 { margin: 0; font-size: 1.4rem; }
   .links a { color: var(--accent); text-decoration: none; margin-left: 14px; font-size: 0.92rem; }
   .links a:hover { text-decoration: underline; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; margin-bottom: 20px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
   .card h2 { margin: 0 0 12px 0; font-size: 1.05rem; color: var(--accent); }
   .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 0.82rem; font-weight: 600; }
@@ -2211,7 +2211,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .b-err { background: rgba(239,68,68,.18); color: var(--err); }
   .b-warn { background: rgba(245,158,11,.18); color: var(--warn); }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
-  input[type=text] { flex: 1; min-width: 220px; background: #0b1220; border: 1px solid var(--border); color: var(--text); padding: 9px 12px; border-radius: 6px; font-family: monospace; }
+  input[type=text] { flex: 1; min-width: min(220px, 100%); max-width: 100%; background: #0b1220; border: 1px solid var(--border); color: var(--text); padding: 9px 12px; border-radius: 6px; font-family: monospace; }
   button { background: var(--accent); color: #0f172a; border: none; padding: 9px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
   button.sec { background: #334155; color: var(--text); }
   button.danger { background: var(--err); color: #fff; }
