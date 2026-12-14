@@ -63,6 +63,14 @@ Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree
 
 Le script installe les dépendances système manquantes (`podman`, un fournisseur Compose compatible et `curl`), prépare le runtime local, puis charge ou construit les 9 services du profil `light`. Sentinel tente de démarrer le tunnel dVPN; la disponibilité d’un fournisseur VPN dépend du réseau et des nœuds disponibles.
 
+Après `compose up -d`, `./osint-stack.sh` attend que le Hub réponde à `GET /api/health` sur `127.0.0.1` avant d’afficher les URL. Cela confirme uniquement que l’API du Hub répond : ce n’est pas un contrôle de disponibilité des moteurs externes ni du tunnel VPN. Le délai maximal est de 120 secondes par défaut; vous pouvez le régler entre 1 et 900 secondes avec `HUB_READY_TIMEOUT_SECONDS`. L’intervalle de vérification vaut 2 secondes par défaut et peut être réglé entre 1 et 10 avec `HUB_READY_POLL_INTERVAL_SECONDS`. Par exemple :
+
+```bash
+HUB_READY_TIMEOUT_SECONDS=300 ./osint-stack.sh up
+```
+
+En cas d’expiration, les conteneurs restent démarrés pour faciliter le diagnostic; utilisez `./osint-stack.sh status` et `./osint-stack.sh logs osint-hub`. `up`, `update` et `restart` attendent tous la réponse du Hub avant d’afficher ses URL.
+
 Pour lancer les 12 services, utilisez `./osint-stack.sh up full`. `./osint-stack.sh update` vérifie les sources locales, provisionne les images requises et recrée les services concernés. Ces commandes sont des opérations de déploiement : elles peuvent télécharger des images et démarrer les services.
 
 > **Mise à jour après un `git pull`** : relancez `./osint-stack.sh`. Le script compare l’empreinte SHA-256 du contexte (chemins, types, contenus et modes) avec le label de l’image locale; une empreinte différente déclenche sa reconstruction et le renouvellement du conteneur concerné. Les assets du front (`containers/hub/index.html` et `static/`) sont aussi montés en lecture seule et servis à la demande. Les images amont et les bases OCI sont référencées avec un tag de version et un digest SHA-256; le fingerprint local ne remplace pas ces verrous.
