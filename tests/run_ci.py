@@ -30,6 +30,7 @@ SAFE_MODULES = (
     "test_modular_ui",
     "test_phase4_storage_security",
     "test_cycle11_archive_verification",
+    "test_cycle17_archivebox_proxy",
     "test_phase5_mcp_security",
     "test_error_privacy_contracts",
     "test_phase5_startup_migration",
