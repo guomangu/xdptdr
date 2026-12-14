@@ -1,6 +1,6 @@
 # Stack OSINT locale : Hub central, Sentinel dVPN et services d’analyse
 
-`compose.yml` déclare **12 services** : le profil `light` en démarre 9, et le profil `full` ajoute SpiderFoot, ArchiveBox et Portainer. Neuf images sont construites depuis les Containerfiles du projet; SearXNG, ArchiveBox et Portainer utilisent des images amont. Le Hub fournit l’interface et l’API, le coffre SQLite FTS5, les connecteurs d’analyse, les archives scellées HMAC-SHA256 et une passerelle MCP.
+`compose.yml` déclare **12 services** : le profil `light` en démarre 9, et le profil `full` ajoute SpiderFoot, ArchiveBox et Portainer. Neuf images sont construites depuis les Containerfiles du projet; SearXNG, ArchiveBox et Portainer utilisent des images amont. Le Hub fournit l’interface et l’API, le coffre SQLite FTS5, les connecteurs d’analyse, les archives hors-ligne scellées HMAC-SHA256 v2 avec des états explicites pour les archives legacy v1, et une passerelle MCP.
 
 ---
 
@@ -104,7 +104,7 @@ Ces digests sont ceux des manifests Docker produits par le build QA, pas des art
 
 | Service | URL locale | Rôle |
 | :--- | :--- | :--- |
-| **🛰️ OSINT Command Center (Hub)** | **`http://127.0.0.1:8090`** | **Interface centrale modulaire (≤ 500 lignes/fichier)** : page **Investigation en 3 blocs** (1. Recherche + source/citation + Auto-Pivot 0–5 passes, 2. **Arbre Personnel** avec **Triage rapide par rareté** affichant le 1ᵉʳ résultat non validé par niveau + **Arbre Validé** & **Arbre Refusé**, 3. **Arbre Natif ordonné par rareté** paginé et filtrable), **Coffre & Archives** plein cadre (SQLite FTS5, arbre multi-axes, archives scellées HMAC-SHA256), Graphe & Timeline Canvas, SpiderFoot, Auto-VPN Sentinel, Clés API & passerelle MCP (`/api/mcp`). |
+| **🛰️ OSINT Command Center (Hub)** | **`http://127.0.0.1:8090`** | **Interface centrale modulaire (≤ 500 lignes/fichier)** : page **Investigation en 3 blocs** (1. Recherche + source/citation + Auto-Pivot 0–5 passes, 2. **Arbre Personnel** avec **Triage rapide par rareté** affichant le 1ᵉʳ résultat non validé par niveau + **Arbre Validé** & **Arbre Refusé**, 3. **Arbre Natif ordonné par rareté** paginé et filtrable), **Coffre & Archives** plein cadre (SQLite FTS5, arbre multi-axes, archives v2 scellées HMAC-SHA256 et vérification legacy explicitée), Graphe & Timeline Canvas, SpiderFoot, Auto-VPN Sentinel, Clés API & passerelle MCP (`/api/mcp`). |
 | **🛡️ Sentinel / Auto-VPN** | `http://127.0.0.1:3845` | Tunnel VPN gratuit auto-sélectionné (7 essais), nœuds Sentinel dVPN & Kill Switch `iptables` |
 | **🕷️ SpiderFoot OSINT** | `http://127.0.0.1:5001` | Moteur OSINT automatisé (+200 modules et graphes relationnels) |
 | **🔍 SearXNG** | `http://127.0.0.1:8080` | Métamoteur privé (70+ moteurs, Google Dorking & API JSON) |
