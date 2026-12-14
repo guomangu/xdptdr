@@ -355,7 +355,7 @@ function renderSearchStatus() {
       const stopBtn = document.getElementById('btn-stop-live-scan');
       if (stopBtn && !currentLinkedSfId) {
         stopBtn.disabled = true;
-        stopBtn.textContent = 'Aucune recherche active';
+        stopBtn.textContent = '⏹️ Aucune recherche active';
         stopBtn.setAttribute('aria-label', 'Aucune recherche ni scan SpiderFoot actif à arrêter');
       }
     }

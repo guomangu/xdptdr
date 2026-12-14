@@ -122,6 +122,7 @@ function renderStopIdle(force) {
   if (force || !currentLinkedSfId) {
     stopBtn.disabled = true;
     stopBtn.textContent = '⏹️ Aucune recherche active';
+    stopBtn.setAttribute('aria-label', 'Aucune recherche ni scan SpiderFoot actif à arrêter');
     stopBtn.title = 'Aucune recherche ni scan en cours — cliquez sur « Rechercher » pour démarrer';
   }
 }
