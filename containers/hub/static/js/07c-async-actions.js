@@ -204,7 +204,7 @@ function connectSseStream(invId) {
       'triage.item_queued', 'triage.item_resolved', 'triage.pipeline_done',
       'control.ui.navigate', 'control.ui.focus_node', 'control.ui.insight', 'control.ui.notify',
       'control.ui.set_search_query', 'control.ui.apply_filter', 'control.ui.open_modal', 'control.state.sync',
-      'job.started', 'job.progress', 'job.completed', 'job.failed', 'job.cancelled',
+      'job.started', 'job.progress', 'job.completed', 'job.failed', 'job.cancel_requested', 'job.cancelled',
       'connector.started', 'connector.entity_found', 'connector.completed', 'connector.failed', 'opsec.alert'];
     events.forEach(evName => {
       es.addEventListener(evName, ev => {

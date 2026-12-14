@@ -354,7 +354,13 @@ function handleControlSseEvent(eventType, data, lastEventId) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({event_id: data.ack_event_id || lastEventId || 0, inv_id: HubState.invId || NAV_STATE.activeInvId || ''}),
     }).catch(() => {});
-  } else if (eventType === 'job.completed' || eventType === 'job.failed' || eventType === 'job.cancelled') {
+  } else if (eventType === 'job.cancel_requested') {
+    const jobId = String(data.job_id || '').slice(0, 16);
+    toast('⏳ Annulation demandée pour le job ' + jobId + '. Une opération déjà démarrée peut encore finir.');
+  } else if (eventType === 'job.cancelled') {
+    const jobId = String(data.job_id || '').slice(0, 16);
+    toast('✅ Job ' + jobId + ' annulé.');
+  } else if (eventType === 'job.completed' || eventType === 'job.failed') {
     toast((eventType === 'job.failed' ? '⚠️ ' : '✅ ') + 'Job ' + String(data.job_id || '').slice(0, 16) + ' ' + eventType.replace('job.', ''));
   } else if (eventType === 'connector.failed' || eventType === 'opsec.alert') {
     toast('⚠️ ' + String(data.error || data.action || 'opsec') + (data.target ? ' — ' + String(data.target).slice(0, 60) : ''));
@@ -373,7 +379,7 @@ function connectControlStream() {
     _controlSseSource = es;
     ['control.ui.navigate', 'control.ui.focus_node', 'control.ui.insight', 'control.ui.notify',
      'control.ui.set_search_query', 'control.ui.apply_filter', 'control.ui.open_modal', 'control.state.sync',
-     'job.started', 'job.progress', 'job.completed', 'job.failed', 'job.cancelled',
+     'job.started', 'job.progress', 'job.completed', 'job.failed', 'job.cancel_requested', 'job.cancelled',
      'connector.started', 'connector.entity_found', 'connector.completed', 'connector.failed', 'opsec.alert',
     ].forEach(evName => {
       es.addEventListener(evName, ev => {
