@@ -315,11 +315,11 @@ async function fluxComplete(forceRelaunch = false) {
     renderCorrelationsBanner('search-correlations-banner', res.correlations || []);
     if (isDelta && res.delta) {
       fluxNotifyNew(res.delta.new_findings || 0, 'via +' + (res.delta.append_tokens || []).join(' +'));
-      toast(`Complément : +${res.delta.new_findings || 0} source(s) nouvelle(s), ${res.delta.reclassified || 0} re-scorées.`);
-      pushCmdLog(`investigate-done -> delta +${res.delta.new_findings || 0} source(s) (${res.delta.reclassified || 0} re-scorées)`);
+      toast(`Complément de la recherche principale : +${res.delta.new_findings || 0} source(s) nouvelle(s), ${res.delta.reclassified || 0} re-scorées.`);
+      pushCmdLog(`investigate-main-done -> delta +${res.delta.new_findings || 0} source(s) (${res.delta.reclassified || 0} re-scorées)`);
     } else {
       toast('Recherche lancée — dossier ' + (HubState.invId || ''));
-      pushCmdLog(`investigate-done -> dossier ${HubState.invId}`);
+      pushCmdLog(`investigate-main-done -> dossier ${HubState.invId}`);
     }
     if (res.searxng) {
       const sk = (res.searxng.skipped_queries || []).length;

@@ -225,6 +225,8 @@ function renderInvestigationOutcome(response, phase = 'complete') {
     summary.hidden = true;
     contactSection.hidden = true;
     summary.innerHTML = '';
+    delete summary.dataset.enrichmentSignature;
+    delete summary.dataset.trackingStatus;
     contactList.innerHTML = '';
     _contactCandidatesForDisplay = [];
     _contactReviewViewRestored = false;
@@ -238,7 +240,7 @@ function renderInvestigationOutcome(response, phase = 'complete') {
   summary.dataset.enrichmentStatus = String(enrichStatus);
   delete summary.dataset.enrichmentSignature;
   summary.innerHTML = `
-    <div class="outcome-heading"><strong>État de la recherche</strong><span class="badge ${statusClass}">${esc(statusLabel(rawSearchStatus))}</span></div>
+    <div class="outcome-heading"><strong>Recherche principale</strong><span class="badge ${statusClass}">${esc(statusLabel(rawSearchStatus))}</span></div>
     ${identityMessage ? `<p class="outcome-identity-status contact-match-note" data-identity-status="${esc(identityStatus)}"><strong>Rattachement :</strong> ${esc(identityMessage)}</p>` : ''}
     <p class="outcome-enrichment">Enrichissements : <strong>${esc(statusLabel(enrichStatus))}</strong>${pending.length ? ` · ${pending.length} tâche(s) en cours` : ''}</p>
     ${engines.length ? `<ul class="engine-status-list" aria-label="État des sources utilisées">${engines.map(([name, value]) => {
