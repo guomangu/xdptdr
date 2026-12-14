@@ -306,6 +306,11 @@ def _authorize_mcp_request(handler, payload):
 
 
 def handle_post(handler, parsed, body, A=None) -> bool:
+    if parsed.path == "/api/ui/ack":
+        inv_id = str(body.get("inv_id", "")) if isinstance(body, dict) else ""
+        event_id = body.get("event_id") if isinstance(body, dict) else None
+        handler._send_json(control_service.ui_ack(event_id, inv_id=inv_id))
+        return True
     if parsed.path == "/api/mcp":
         auth = _authorize_mcp_request(handler, body)
         if auth is None:
