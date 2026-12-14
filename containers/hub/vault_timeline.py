@@ -34,6 +34,7 @@ def archive_url(
     send_archivebox=True,
     visual_capture=False,
     run_webcheck_audit=True,
+    webcheck_on_complete=None,
 ):
     """Capture une page web hors-ligne via le tunnel VPN, scelle en HMAC-SHA256 et indexe dans FTS5."""
     A.init_db()
@@ -208,7 +209,7 @@ def archive_url(
     tree_engine.invalidate_tree_cache()
 
     if run_webcheck_audit:
-        _run_webcheck_async(url, inv_id, target_val)
+        _run_webcheck_async(url, inv_id, target_val, on_complete=webcheck_on_complete)
 
     return {
         "ok": True,
@@ -228,7 +229,7 @@ def archive_url(
     }
 
 
-def archive_batch_async(urls_items, inv_id="", target="", vpn_ip="Inconnue"):
+def archive_batch_async(urls_items, inv_id="", target="", vpn_ip="Inconnue", on_complete=None):
     """
     Archive en arrière-plan une liste d'URLs (ex: Top 5 d'une recherche ou branche d'arbre).
     Ne déclenche Web-Check automatique que si la cible est un domaine correspondant à l'hôte archivé
@@ -238,18 +239,48 @@ def archive_batch_async(urls_items, inv_id="", target="", vpn_ip="Inconnue"):
     t_reg = t_spec.get("registrable_domain", "") if (t_spec and t_spec.get("kind") == "domain") else ""
 
     def _worker():
-        for item in urls_items[:10]:
-            u = item.get("url", "")
-            t = item.get("title", "")
-            if u:
-                host_reg = taxonomy.extract_registrable_domain(u)
-                should_wc = bool(t_reg and host_reg and host_reg == t_reg)
-                archive_url(
-                    u, title=t, inv_id=inv_id, target=target, vpn_ip=vpn_ip,
-                    send_archivebox=True, run_webcheck_audit=should_wc,
-                )
+        failed = False
+        try:
+            for item in urls_items[:10]:
+                u = item.get("url", "")
+                t = item.get("title", "")
+                if u:
+                    host_reg = taxonomy.extract_registrable_domain(u)
+                    should_wc = bool(t_reg and host_reg and host_reg == t_reg)
+                    webcheck_done = threading.Event() if callable(on_complete) and should_wc else None
+                    webcheck_failed = False
 
-    threading.Thread(target=_worker, daemon=True).start()
+                    def _webcheck_complete(*, failed=False):
+                        nonlocal webcheck_failed
+                        webcheck_failed = bool(failed)
+                        if webcheck_done is not None:
+                            webcheck_done.set()
+
+                    result = archive_url(
+                        u, title=t, inv_id=inv_id, target=target, vpn_ip=vpn_ip,
+                        send_archivebox=True,
+                        run_webcheck_audit=should_wc,
+                        webcheck_on_complete=_webcheck_complete if webcheck_done is not None else None,
+                    )
+                    if not isinstance(result, dict) or result.get("ok") is not True:
+                        failed = True
+                    elif webcheck_done is not None:
+                        # The archive task stays active until its actual child audit ends.
+                        webcheck_done.wait()
+                        if webcheck_failed:
+                            failed = True
+        except Exception:
+            failed = True
+        finally:
+            if callable(on_complete):
+                try:
+                    on_complete(failed=failed)
+                except Exception:
+                    pass
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    return True
 
 
 def _send_to_archivebox(url, tags="osint"):
@@ -306,18 +337,29 @@ def _render_via_headless(url, screenshot=True):
     return None
 
 
-def _run_webcheck_async(url, inv_id, target):
+def _run_webcheck_async(url, inv_id, target, on_complete=None):
     def _worker():
+        failed = False
         try:
             wc = webcheck.run_webcheck(url, timeout=6.0)
-            if wc.get("ok"):
+            if isinstance(wc, dict) and wc.get("ok"):
                 wc_findings = webcheck.webcheck_to_findings(wc, target=target)
                 if wc_findings:
                     A.store_findings(inv_id or "webcheck", target or wc.get("host", ""), wc_findings)
+            else:
+                failed = True
         except Exception:
-            pass
+            failed = True
+        finally:
+            if callable(on_complete):
+                try:
+                    on_complete(failed=failed)
+                except Exception:
+                    pass
 
-    threading.Thread(target=_worker, daemon=True).start()
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    return True
 
 
 def verify_archive(arch_id):

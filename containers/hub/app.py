@@ -41,6 +41,7 @@ import taxonomy
 import tree_engine
 import vault
 import webcheck
+from enrichment_jobs import EnrichmentJobRegistry
 
 # Ré-export des connecteurs Deep Web V2.1 / V2.4 pour cohérence d'API
 enrich_git_identity_artifacts = deep_sources.enrich_git_identity_artifacts
@@ -105,6 +106,7 @@ _SOCMINT_CALLBACK_ENABLED = _socmint_callback_endpoint_is_local()
 # puisse toujours ré-afficher une recherche en cours (même après rechargement de page).
 _INVESTIGATE_LOCK = threading.Lock()
 _INVESTIGATE_STATE = {"running": False, "target": "", "inv_id": "", "started_at": "", "finished_at": "", "ok": None, "error": ""}
+_ENRICHMENT_JOB_REGISTRY = EnrichmentJobRegistry()
 
 # Lot 4 : Pool dédié aux micro-actions asynchrones (distinct de _INVESTIGATE_LOCK -> jamais 409 busy)
 _ACTION_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="osint-act")
@@ -478,6 +480,73 @@ def dispatch_async_action(body):
 def investigate_status():
     with _INV_LOCK:
         return dict(_INVESTIGATE_STATE)
+
+
+def create_enrichment_job():
+    return _ENRICHMENT_JOB_REGISTRY.create()
+
+
+def enrichment_job_status(job_id):
+    return _ENRICHMENT_JOB_REGISTRY.get(job_id)
+
+
+def seal_enrichment_job(job_id, *, failed=False):
+    return _ENRICHMENT_JOB_REGISTRY.seal(job_id, failed=failed)
+
+
+def set_enrichment_job_monitors(job_id, *, spiderfoot_requested=False, autopivot_requested=False):
+    return _ENRICHMENT_JOB_REGISTRY.set_monitors(
+        job_id,
+        spiderfoot_requested=spiderfoot_requested,
+        autopivot_requested=autopivot_requested,
+    )
+
+
+def _track_enrichment_callback(job_id, task_name):
+    """Register a real child-worker lifecycle and return an idempotent final callback."""
+    if not job_id:
+        return None
+    registry = _ENRICHMENT_JOB_REGISTRY
+    if not registry.register_and_start(job_id, task_name):
+        return None
+    callback_lock = threading.Lock()
+    finished = False
+
+    def finish(*, failed=False):
+        nonlocal finished
+        with callback_lock:
+            if finished:
+                return False
+            finished = True
+        return registry.finish(job_id, task_name, failed=failed)
+
+    return finish
+
+
+def _start_tracked_background(job_id, task_name, target, args=()):
+    """Run one worker and mark its real return, never merely its thread scheduling."""
+    finish = _track_enrichment_callback(job_id, task_name) if job_id else None
+    if job_id and finish is None:
+        return False
+
+    def worker():
+        failed = False
+        try:
+            result = target(*args)
+            failed = isinstance(result, dict) and result.get("ok") is False
+        except Exception:
+            failed = True
+        finally:
+            if finish:
+                finish(failed=failed)
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except Exception:
+        if finish:
+            finish(failed=True)
+        return False
+    return True
 
 
 def _investigate_begin(target, inv_id=""):
@@ -1825,9 +1894,10 @@ def query_orcid_public(target_spec, inv_id):
     return 0
 
 
-def run_person_enrichments_async(target_spec, inv_id, run_socmint=True):
+def run_person_enrichments_async(target_spec, inv_id, run_socmint=True, enrichment_job_id=None):
     """Lance en parallèle les connecteurs Open Data (Entreprises gouv.fr + ORCID) et les variantes dérivées SOCMINT."""
     def _worker():
+        failures = 0
         tasks = [
             lambda: query_opendata_gouv_entreprises(target_spec, inv_id),
             lambda: query_orcid_public(target_spec, inv_id),
@@ -1837,9 +1907,19 @@ def run_person_enrichments_async(target_spec, inv_id, run_socmint=True):
                 variants = taxonomy.generate_identity_variants(target_spec, max_variants=2)
                 for v in variants:
                     uname = v["username"]
-                    tasks.append(lambda u=uname: int((run_socmint_sync(u, mode="username", inv_id=inv_id, extra_tags=["qual:derived_variant"]) or {}).get("stored_findings") or 0))
+
+                    def _enrich_variant(u=uname):
+                        result = run_socmint_sync(
+                            u, mode="username", inv_id=inv_id,
+                            extra_tags=["qual:derived_variant"],
+                        ) or {}
+                        if isinstance(result, dict) and result.get("ok") is False:
+                            raise RuntimeError("SOCMINT variant enrichment failed")
+                        return int(result.get("stored_findings") or 0) if isinstance(result, dict) else 0
+
+                    tasks.append(_enrich_variant)
             except Exception:
-                pass
+                failures += 1
         added = 0
         with ThreadPoolExecutor(max_workers=min(4, len(tasks))) as pool:
             futs = [pool.submit(fn) for fn in tasks]
@@ -1847,14 +1927,15 @@ def run_person_enrichments_async(target_spec, inv_id, run_socmint=True):
                 try:
                     added += int(fut.result() or 0)
                 except Exception:
-                    pass
+                    failures += 1
         if added > 0:
             try:
                 vault.reclassify_investigation(inv_id=inv_id)
             except Exception:
-                pass
+                failures += 1
+        return {"ok": failures == 0}
 
-    threading.Thread(target=_worker, daemon=True).start()
+    return _start_tracked_background(enrichment_job_id, "person_enrich", _worker)
 
 
 def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_tags=None):
@@ -1961,22 +2042,19 @@ def run_socmint_sync(target, mode="auto", inv_id="", force_refresh=False, extra_
     return {"ok": True, "engine": "holehe", "target": target, "count": len(hits), "stored_findings": stored, "cached": from_cache, "results": hits}
 
 
-def run_socmint_async(target, inv_id):
+def run_socmint_async(target, inv_id, enrichment_job_id=None):
     """Appelle socmint-worker (:8091) en arrière-plan si cible = pseudo ou e-mail (fallback silencieux)."""
     ttype = detect_target_type(target)
     if ttype not in ("username", "email"):
-        return
+        return False
 
     def _worker():
-        try:
-            run_socmint_sync(target, mode=ttype, inv_id=inv_id)
-        except Exception:
-            pass
+        return run_socmint_sync(target, mode=ttype, inv_id=inv_id)
 
-    threading.Thread(target=_worker, daemon=True).start()
+    return _start_tracked_background(enrichment_job_id, "socmint", _worker)
 
 
-def run_auto_forensics_async(classified_results, inv_id, target):
+def run_auto_forensics_async(classified_results, inv_id, target, enrichment_job_id=None):
     """Analyse automatiquement en arrière-plan jusqu'aux 3 premiers PDF/documents trouvés via doc-forensics (:8093)."""
     doc_urls = []
     for r in classified_results or []:
@@ -1989,25 +2067,29 @@ def run_auto_forensics_async(classified_results, inv_id, target):
         if len(doc_urls) >= 3:
             break
     if not doc_urls:
-        return
+        return False
 
     def _worker():
+        failed = False
         for u in doc_urls:
             try:
                 res = run_forensics_inspect(u, inv_id=inv_id, target=target)
                 if res.get("ok"):
                     log_activity("forensics", f"Auto-analyse document {u[:60]} -> +{res.get('stored_findings', 0)} entités")
+                else:
+                    failed = True
             except Exception:
-                pass
+                failed = True
+        return {"ok": not failed}
 
-    threading.Thread(target=_worker, daemon=True).start()
+    return _start_tracked_background(enrichment_job_id, "forensics", _worker)
 
 
-def run_github_enrichment_async(target, inv_id):
+def run_github_enrichment_async(target, inv_id, enrichment_job_id=None):
     """Enrichit via l'API publique GitHub (avec token si configuré dans api_keys.json)."""
     token = apikeys.get_raw_key("github")
     if not token:
-        return
+        return False
 
     def _worker():
         try:
@@ -2021,7 +2103,7 @@ def run_github_enrichment_async(target, inv_id):
                 timeout=12,
             )
             if not res["ok"] or not isinstance(res["json"], dict):
-                return
+                return {"ok": False}
             to_store = []
             for u in (res["json"].get("items") or [])[:5]:
                 login = u.get("login", "")
@@ -2042,9 +2124,10 @@ def run_github_enrichment_async(target, inv_id):
             if to_store:
                 vault.store_findings(inv_id, target, to_store)
         except Exception:
-            pass
+            return {"ok": False}
+        return {"ok": True}
 
-    threading.Thread(target=_worker, daemon=True).start()
+    return _start_tracked_background(enrichment_job_id, "github", _worker)
 
 
 def run_forensics_inspect(url, inv_id="", target="", force_refresh=False):
@@ -2784,6 +2867,7 @@ def perform_investigation(
     append_tokens=None,
     run_external_enrichments=True,
     searxng_engines=None,
+    enrichment_job_id=None,
 ):
     """Orchestre une investigation complète ou limite ses enrichissements automatiques à SearXNG.
 
@@ -2931,6 +3015,8 @@ def perform_investigation(
                 sf_res = fut_sf.result()
                 if isinstance(sf_res, dict) and sf_res.get("ok") and sf_res.get("scan_id"):
                     pending_enrichments.append("spiderfoot")
+                    if enrichment_job_id:
+                        set_enrichment_job_monitors(enrichment_job_id, spiderfoot_requested=True)
                 if isinstance(sf_res, dict) and not sf_res.get("ok"):
                     sf_err = str(sf_res.get("error") or "service indisponible (profil 'full' requis)")
                     step_errors.append(f"spiderfoot: {sf_err}")
@@ -3074,15 +3160,30 @@ def perform_investigation(
             try:
                 high_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.85]
                 if high_signal:
-                    vault.archive_batch_async(high_signal[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip)
-                    pending_enrichments.append("archive")
+                    on_complete = _track_enrichment_callback(enrichment_job_id, "archive")
+                    try:
+                        started = vault.archive_batch_async(
+                            high_signal[:5], inv_id=inv_id, target=target, vpn_ip=vpn_ip,
+                            on_complete=on_complete,
+                        )
+                        if started is not False:
+                            pending_enrichments.append("archive")
+                        elif on_complete:
+                            on_complete(failed=True)
+                    except Exception:
+                        if on_complete:
+                            on_complete(failed=True)
+                        raise
             except Exception as exc:
                 step_errors.append(f"archive: {exc}")
         if run_external_enrichments and auto_forensics:
             try:
                 docs_signal = [r for r in classified_results if float(r.get("anchor_score") or 0.0) >= 0.70]
-                run_auto_forensics_async(docs_signal or classified_results, inv_id=inv_id, target=target)
-                if docs_signal or classified_results:
+                started = run_auto_forensics_async(
+                    docs_signal or classified_results, inv_id=inv_id, target=target,
+                    enrichment_job_id=enrichment_job_id,
+                )
+                if started:
                     pending_enrichments.append("forensics")
             except Exception as exc:
                 step_errors.append(f"forensics: {exc}")
@@ -3091,46 +3192,83 @@ def perform_investigation(
     if run_external_enrichments:
         try:
             if ttype == "domain":
-                vault._run_webcheck_async(target_spec["core_entity"], inv_id, target)
-                pending_enrichments.append("webcheck")
+                on_complete = _track_enrichment_callback(enrichment_job_id, "webcheck")
+                try:
+                    started = vault._run_webcheck_async(
+                        target_spec["core_entity"], inv_id, target, on_complete=on_complete,
+                    )
+                    if started is not False:
+                        pending_enrichments.append("webcheck")
+                    elif on_complete:
+                        on_complete(failed=True)
+                except Exception:
+                    if on_complete:
+                        on_complete(failed=True)
+                    raise
                 log_activity("webcheck", f"Audit passif TLS/HTTP lancé en arrière-plan pour {target_spec['core_entity']}")
             elif target_spec["domains"]:
-                vault._run_webcheck_async(target_spec["domains"][0], inv_id, target)
-                pending_enrichments.append("webcheck")
+                on_complete = _track_enrichment_callback(enrichment_job_id, "webcheck")
+                try:
+                    started = vault._run_webcheck_async(
+                        target_spec["domains"][0], inv_id, target, on_complete=on_complete,
+                    )
+                    if started is not False:
+                        pending_enrichments.append("webcheck")
+                    elif on_complete:
+                        on_complete(failed=True)
+                except Exception:
+                    if on_complete:
+                        on_complete(failed=True)
+                    raise
         except Exception as exc:
             step_errors.append(f"webcheck: {exc}")
 
     # Enrichissements asynchrones isolés un par un (une panne ne bloque jamais les autres)
     def _run_isolated(label, fn):
         try:
-            fn()
-            pending_enrichments.append(label)
+            started = fn()
+            if started is not False:
+                pending_enrichments.append(label)
         except Exception as exc:
             step_errors.append(f"{label}: {exc}")
 
     if run_external_enrichments and run_socmint and ttype in ("username", "email"):
-        _run_isolated("socmint", lambda: run_socmint_async(target_spec["core_entity"], inv_id))
+        _run_isolated("socmint", lambda: run_socmint_async(
+            target_spec["core_entity"], inv_id, enrichment_job_id=enrichment_job_id,
+        ))
     if run_external_enrichments and ttype == "email":
-        _run_isolated("gravatar", lambda: threading.Thread(
-            target=enrich_email_gravatar,
+        _run_isolated("gravatar", lambda: _start_tracked_background(
+            enrichment_job_id, "gravatar", enrich_email_gravatar,
             args=(target_spec["core_entity"], inv_id, target),
-            daemon=True,
-        ).start())
+        ))
     emails_to_enrich = target_spec["emails"][:2] if run_external_enrichments else []
     for em in emails_to_enrich:
         if em != target_spec["core_entity"]:
             if run_socmint:
-                _run_isolated("socmint", lambda e=em: run_socmint_async(e, inv_id))
-            _run_isolated("gravatar", lambda e=em: threading.Thread(target=enrich_email_gravatar, args=(e, inv_id, target), daemon=True).start())
+                _run_isolated("socmint", lambda e=em: run_socmint_async(
+                    e, inv_id, enrichment_job_id=enrichment_job_id,
+                ))
+            _run_isolated("gravatar", lambda e=em: _start_tracked_background(
+                enrichment_job_id, "gravatar", enrich_email_gravatar,
+                args=(e, inv_id, target),
+            ))
     if run_external_enrichments and run_socmint:
         for handle in target_spec["usernames"][:2]:
             if handle != target_spec["core_entity"]:
-                _run_isolated("socmint", lambda h=handle: run_socmint_async(h, inv_id))
+                _run_isolated("socmint", lambda h=handle: run_socmint_async(
+                    h, inv_id, enrichment_job_id=enrichment_job_id,
+                ))
     if run_external_enrichments and ttype == "person":
-        _run_isolated("person_enrich", lambda: run_person_enrichments_async(target_spec, inv_id, run_socmint=run_socmint))
+        _run_isolated("person_enrich", lambda: run_person_enrichments_async(
+            target_spec, inv_id, run_socmint=run_socmint, enrichment_job_id=enrichment_job_id,
+        ))
     if run_external_enrichments:
-        _run_isolated("github", lambda: run_github_enrichment_async(target_spec["core_entity"], inv_id))
-        _run_isolated("deep_sources", lambda: run_deep_sources_async(target_spec, inv_id, classified_results))
+        _run_isolated("github", lambda: run_github_enrichment_async(
+            target_spec["core_entity"], inv_id, enrichment_job_id=enrichment_job_id,
+        ))
+        _run_isolated("deep_sources", lambda: run_deep_sources_async(
+            target_spec, inv_id, classified_results, enrichment_job_id=enrichment_job_id,
+        ))
 
     if incremental and existing_inv is not None:
         # Mode incrémental : on réutilise le dossier existant (fusion, pas de nouveau dossier)
@@ -3217,11 +3355,26 @@ def perform_investigation(
                 min_confidence=0.55,
                 wait_for_enrichments=(not bool(classified_results)),
             )
-            if ap_res.get("started"):
+            if ap_res.get("started") or ap_res.get("already_running"):
                 pending_enrichments.append("autopivot")
+                if enrichment_job_id:
+                    set_enrichment_job_monitors(
+                        enrichment_job_id,
+                        spiderfoot_requested=bool(sf_res and sf_res.get("ok") and sf_res.get("scan_id")),
+                        autopivot_requested=True,
+                    )
             log_activity("autopivot", f"Auto-Pivot récursif automatique lancé ({ap_depth} niveaux) sur '{target_spec['core_entity']}'")
         except Exception as exc:
             step_errors.append(f"autopivot: {exc}")
+
+    enrichment_job_projection = None
+    if enrichment_job_id:
+        set_enrichment_job_monitors(
+            enrichment_job_id,
+            spiderfoot_requested=bool(sf_res and sf_res.get("ok") and sf_res.get("scan_id")),
+            autopivot_requested=bool(ap_res and (ap_res.get("started") or ap_res.get("already_running"))),
+        )
+        enrichment_job_projection = enrichment_job_status(enrichment_job_id)
 
     try:
         correlations = vault.get_critical_correlations(inv_id=inv_id)
@@ -3262,7 +3415,7 @@ def perform_investigation(
             "service_health_probes",
         ]
 
-    return {
+    response = {
         "ok": True,
         "investigation": inv,
         "searxng": searx_res,
@@ -3294,9 +3447,12 @@ def perform_investigation(
         "incremental": incremental,
         "errors": step_errors,
     }
+    if enrichment_job_projection:
+        response.update(enrichment_job_projection)
+    return response
 
 
-def run_deep_sources_async(target_spec, inv_id, classified_results=None):
+def run_deep_sources_async(target_spec, inv_id, classified_results=None, enrichment_job_id=None):
     """
     V2.1 & V2.4 — Enrichissement asynchrone Deep Web gratuit sans clé API :
       - PGP HKP (`keys.openpgp.org`) sur e-mail ou identité nominative
@@ -3312,9 +3468,11 @@ def run_deep_sources_async(target_spec, inv_id, classified_results=None):
             _worker_inner()
         except Exception as exc:
             try:
-                log_activity("deep_sources", f"Erreur deep web isolée : {exc}", level="error")
+                log_activity("deep_sources", "Erreur deep web isolée.", level="error")
             except Exception:
                 pass
+            return {"ok": False}
+        return {"ok": True}
 
     def _worker_inner():
         core = target_spec.get("core_entity", "")
@@ -3394,7 +3552,7 @@ def run_deep_sources_async(target_spec, inv_id, classified_results=None):
             vault.reclassify_investigation(inv_id=inv_id)
             log_activity("deep_sources", f"Deep Web V2 : +{total_added} artefact(s) enrichi(s) pour '{core}' (Chrono-OSINT recalculé)")
 
-    threading.Thread(target=_worker, daemon=True).start()
+    return _start_tracked_background(enrichment_job_id, "deep_sources", _worker)
 
 
 def run_zero_key_pivot(inv_id, entity_type, entity_value, max_depth=3, core_entity=""):
