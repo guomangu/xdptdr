@@ -2,8 +2,11 @@
 
 import ast
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import unittest
 
 
@@ -212,6 +215,85 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("const ids = readStoredEnrichmentJobIds()", tracking)
         self.assertIn("ids.forEach(id => pollInvestigationEnrichmentStatus(id))", tracking)
 
+    def test_enrichment_cap_preserves_active_jobs_and_evicts_only_terminal_jobs(self):
+        tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
+        tracking_path = tracking_paths[0] if tracking_paths else HUB_DIR / "static" / "js" / "07b-search-runner.js"
+        source = tracking_path.read_text(encoding="utf-8")
+        if not shutil.which("node"):
+            self.assertRegex(
+                source,
+                r"find\([^\n]*trackedJobIsTerminal|find\(\(\[,\s*job\]\)\s*=>\s*trackedJobIsTerminal\(job\)\)",
+                "Without Node, require the cap path to select terminal jobs explicitly.",
+            )
+            return
+
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const source = fs.readFileSync({json.dumps(str(tracking_path))}, 'utf8');
+const stored = new Map();
+const sandbox = {{
+  sessionStorage: {{
+    getItem: key => stored.get(key) || null,
+    setItem: (key, value) => stored.set(key, value),
+  }},
+  lastProgress: null,
+  setTimeout: () => 1,
+  clearTimeout: () => undefined,
+}};
+sandbox.renderInvestigationProgress = progress => {{ sandbox.lastProgress = progress; }};
+vm.createContext(sandbox);
+vm.runInContext(source + `
+  createTrackedEnrichmentJob('old-running', {{tracked_enrichment_status: 'running'}});
+  createTrackedEnrichmentJob('newer-terminal', {{tracked_enrichment_status: 'complete'}});
+  createTrackedEnrichmentJob('old-unknown', {{tracked_enrichment_status: 'unknown'}});
+  for (let index = 0; index < 125; index++) {{
+    createTrackedEnrichmentJob('active-' + index, {{tracked_enrichment_status: 'running'}});
+  }}
+  createTrackedEnrichmentJob('incoming-active', {{tracked_enrichment_status: 'running'}});
+  const persisted = JSON.parse(sessionStorage.getItem(ENRICHMENT_JOB_STORAGE_KEY));
+  trackInvestigationEnrichment({{enrichment_job_id: 'overflow-active', tracked_enrichment_status: 'running'}});
+  const afterOverflow = JSON.parse(sessionStorage.getItem(ENRICHMENT_JOB_STORAGE_KEY));
+  const result = {{
+    running_retained: _trackedEnrichmentJobs.has('old-running'),
+    unknown_retained: _trackedEnrichmentJobs.has('old-unknown'),
+    terminal_evicted: !_trackedEnrichmentJobs.has('newer-terminal'),
+    incoming_added: _trackedEnrichmentJobs.has('incoming-active'),
+    running_persisted: persisted.includes('old-running'),
+    unknown_persisted: persisted.includes('old-unknown'),
+    terminal_not_persisted: !persisted.includes('newer-terminal'),
+    incoming_persisted: persisted.includes('incoming-active'),
+    persisted_count: persisted.length,
+    overflow_rejected: !_trackedEnrichmentJobs.has('overflow-active'),
+    overflow_left_active_jobs_unchanged: afterOverflow.length === 128 && afterOverflow.includes('old-running'),
+    overflow_visible_unknown: lastProgress.untracked_enrichment_status === 'unknown',
+  }};
+  globalThis.__result = result;
+`, sandbox);
+process.stdout.write(JSON.stringify(sandbox.__result));
+"""
+        completed = subprocess.run(
+            ["node", "-e", script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertTrue(result["running_retained"], result)
+        self.assertTrue(result["unknown_retained"], result)
+        self.assertTrue(result["terminal_evicted"], result)
+        self.assertTrue(result["incoming_added"], result)
+        self.assertTrue(result["running_persisted"], result)
+        self.assertTrue(result["unknown_persisted"], result)
+        self.assertTrue(result["terminal_not_persisted"], result)
+        self.assertTrue(result["incoming_persisted"], result)
+        self.assertEqual(result["persisted_count"], 128)
+        self.assertTrue(result["overflow_rejected"], result)
+        self.assertTrue(result["overflow_left_active_jobs_unchanged"], result)
+        self.assertTrue(result["overflow_visible_unknown"], result)
+
     def test_unknown_or_pending_enrichment_never_renders_as_complete(self):
         outcome = (HUB_DIR / "static" / "js" / "07a-investigation-outcome.js").read_text(encoding="utf-8")
         runner = (HUB_DIR / "static" / "js" / "07b-search-runner.js").read_text(encoding="utf-8")
@@ -221,6 +303,12 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("title.textContent = 'Suivi global'", outcome)
         self.assertIn("<strong>Recherche principale</strong>", outcome)
         self.assertIn("delete summary.dataset.enrichmentSignature;", outcome)
+        self.assertIn('class="outcome-note"', outcome)
+        stale_note_clear = "const staleNote = summary.querySelector('.outcome-note');"
+        signature_guard = "if (summary.dataset.enrichmentSignature === signature) return;"
+        self.assertIn(stale_note_clear, outcome)
+        self.assertIn("if (staleNote) staleNote.remove();", outcome)
+        self.assertLess(outcome.index(stale_note_clear), outcome.index(signature_guard))
         self.assertIn("refresh.textContent = 'Actualiser le suivi'", outcome)
         self.assertIn("refreshInvestigationEnrichmentStatuses()", outcome)
         tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
