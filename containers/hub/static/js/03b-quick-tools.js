@@ -82,6 +82,71 @@ async function openVaultForInv(invId) {
   }
 }
 
+const ARCHIVE_VERIFICATION_LABELS = Object.freeze({
+  verified: {label: 'Vérifiée (v2)', tone: 'b-ok', message: 'Archive vérifiée par SHA-256 et HMAC v2; le contenu, les fichiers annexes et les métadonnées couverts par v2 correspondent.'},
+  legacy_content_only: {label: 'Legacy v1 · portée limitée', tone: 'b-warn', message: 'HMAC v1 valide sur SHA-256, date, IP de sortie VPN et cible. L’URL, le titre, le dossier, les chemins et les fichiers annexes ne sont pas scellés comme en v2.'},
+  unsigned_legacy: {label: 'Legacy non scellée', tone: 'b-warn', message: 'SHA-256 correspond, mais aucune preuve HMAC n’est présente. L’intégrité cryptographique n’est pas vérifiée; aucune altération n’est établie.'},
+  tampered: {label: 'Altération détectée', tone: 'b-err', message: 'Une empreinte, une signature ou un fichier annexe ne correspond pas à la preuve enregistrée.'},
+  unsupported_version: {label: 'Version non prise en charge', tone: 'b-warn', message: 'La version de scellement n’est pas prise en charge; l’archive n’est pas vérifiée.'},
+  invalid: {label: 'Vérification impossible', tone: 'b-err', message: 'Les éléments nécessaires à la vérification ne sont pas disponibles; l’archive n’est pas vérifiée.'},
+});
+
+function archiveVerificationStatus(result) {
+  const explicit = String(result && result.verification_status || '').trim().toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(ARCHIVE_VERIFICATION_LABELS, explicit)) return explicit;
+  if (!result || typeof result !== 'object') return 'invalid';
+
+  const versionValue = result.seal_version == null || result.seal_version === '' ? 1 : Number(result.seal_version);
+  if (!Number.isInteger(versionValue)) return 'unsupported_version';
+  if (versionValue !== 1 && versionValue !== 2) return 'unsupported_version';
+  // An unfamiliar state from a newer API must not be inferred as a successful verification.
+  if (explicit) return 'invalid';
+  if (versionValue === 1) {
+    if (result.tampered === true || result.sha256_match === false) return 'tampered';
+    const sealed = result.hmac_sealed === true || Boolean(result.hmac_seal);
+    if (!sealed) return result.sha256_match === true ? 'unsigned_legacy' : 'invalid';
+    if (result.hmac_match === false) return 'tampered';
+    return result.sha256_match === true && result.hmac_match === true ? 'legacy_content_only' : 'invalid';
+  }
+  if (versionValue === 2) {
+    if (result.tampered === true || result.sha256_match === false || result.hmac_match === false ||
+        result.text_sha256_match === false || result.screenshot_sha256_match === false) return 'tampered';
+    // Only the explicit backend status proves that the complete v2 scope was checked.
+    return 'invalid';
+  }
+  return 'unsupported_version';
+}
+
+function archiveVerificationPresentation(result) {
+  const status = archiveVerificationStatus(result);
+  const item = ARCHIVE_VERIFICATION_LABELS[status] || ARCHIVE_VERIFICATION_LABELS.invalid;
+  return {status, label: item.label, tone: item.tone, message: item.message};
+}
+
+function archiveStoredSealLabel(archive) {
+  const status = String(archive && archive.verification_status || '').trim().toLowerCase();
+  if (status === 'verified') return 'HMAC v2 présente';
+  if (status === 'legacy_content_only') return 'HMAC v1 présente · portée limitée';
+  if (status === 'unsigned_legacy') return 'Legacy v1 · HMAC absente';
+  const hasSeal = Boolean(archive && (archive.hmac_sealed === true || archive.hmac_seal));
+  if (!archive || archive.seal_version == null || archive.seal_version === '') {
+    return hasSeal ? 'HMAC présente · version non déclarée' : 'HMAC absente · non vérifiée';
+  }
+  const version = Number(archive.seal_version);
+  if (version === 2) return hasSeal ? 'HMAC v2 présente' : 'HMAC v2 absente · à vérifier';
+  if (version === 1) return hasSeal ? 'HMAC v1 présente · portée limitée' : 'Legacy v1 · HMAC absente';
+  return `Version de sceau ${String(archive.seal_version)} non prise en charge`;
+}
+
+function archiveVerificationCounts(results) {
+  const counts = {verified: 0, legacy_content_only: 0, unsigned_legacy: 0, tampered: 0, unsupported_version: 0, invalid: 0};
+  (Array.isArray(results) ? results : []).forEach(result => {
+    const status = archiveVerificationStatus(result);
+    counts[status] = (counts[status] || 0) + 1;
+  });
+  return counts;
+}
+
 async function verifyAllArchives() {
   const sel = document.getElementById('vault-inv-select');
   const invId = sel ? sel.value : '';
@@ -95,21 +160,31 @@ async function verifyAllArchives() {
     openInspectModal('🛡️ Audit cryptographique', '<span class="badge b-err">Échec de la vérification.</span>');
     return;
   }
-  const rows = (res.results || []).map(r => `
+  const results = Array.isArray(res.results) ? res.results : [];
+  const counts = archiveVerificationCounts(results);
+  const total = Number.isFinite(Number(res.total)) ? Number(res.total) : results.length;
+  const rows = results.map(r => {
+    const presentation = archiveVerificationPresentation(r);
+    return `
     <tr>
-      <td><span class="badge ${r.valid ? 'b-ok' : 'b-err'}">${r.valid ? 'INTÈGRE' : 'ALTÉRÉ'}</span></td>
+      <td><span class="badge ${presentation.tone}">${esc(presentation.label)}</span><div class="muted">${esc(presentation.message)}</div></td>
       <td>${esc(r.title || r.archive_id)}</td>
-      <td class="muted">${esc(r.hmac_sealed ? 'HMAC + SHA256' : 'SHA256 seul')}</td>
+      <td class="muted">${esc(archiveStoredSealLabel(r))}</td>
       <td class="muted">${esc(r.captured_at || '')}</td>
     </tr>
-  `).join('');
+  `;
+  }).join('');
   openInspectModal(
-    `🛡️ Audit cryptographique : ${esc(res.valid)}/${esc(res.total)} archive(s) intègre(s)`,
+    `🛡️ Audit des archives : ${esc(counts.verified)}/${esc(total)} vérifiée(s) en v2`,
     `<div class="chips" style="margin-bottom:10px;">
-       <span class="badge b-ok">Valides : ${esc(res.valid)}</span>
-       <span class="badge ${res.tampered ? 'b-err' : 'b-info'}">Altérées : ${esc(res.tampered)}</span>
+       <span class="badge b-ok">Vérifiées v2 : ${esc(counts.verified)}</span>
+       <span class="badge b-warn">HMAC v1, portée limitée : ${esc(counts.legacy_content_only)}</span>
+       <span class="badge b-warn">Legacy sans HMAC : ${esc(counts.unsigned_legacy)}</span>
+       <span class="badge ${counts.tampered ? 'b-err' : 'b-info'}">Altérations constatées : ${esc(counts.tampered)}</span>
+       <span class="badge b-warn">Versions inconnues : ${esc(counts.unsupported_version)}</span>
+       <span class="badge b-warn">Vérification impossible : ${esc(counts.invalid)}</span>
      </div>
-     ${rows ? `<table><thead><tr><th>Statut</th><th>Archive</th><th>Scellement</th><th>Date UTC</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="muted">Aucune archive dans ce périmètre.</p>'}`
+     ${rows ? `<table><thead><tr><th>État de vérification</th><th>Archive</th><th>Preuve enregistrée</th><th>Date UTC</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="muted">Aucune archive dans ce périmètre.</p>'}`
   );
 }
 
@@ -236,10 +311,24 @@ async function inspectDocumentForensics(url, invId, target, btn) {
 
 async function verifyArchiveIntegrity(archId, btn) {
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Vérif...'; }
-  const res = await api('/api/archives/' + encodeURIComponent(archId) + '/verify', {method: 'POST'});
-  if (btn) {
-    btn.disabled = false;
-    btn.textContent = res.valid ? '✅ Intègre' : '❌ Altéré';
+  try {
+    const res = await api('/api/archives/' + encodeURIComponent(archId) + '/verify', {method: 'POST'});
+    const presentation = archiveVerificationPresentation(res);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = presentation.label;
+      btn.title = presentation.message;
+      btn.setAttribute('aria-label', `${presentation.label} : ${presentation.message}`);
+    }
+    toast(presentation.message);
+  } catch (error) {
+    const presentation = ARCHIVE_VERIFICATION_LABELS.invalid;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = presentation.label;
+      btn.title = presentation.message;
+      btn.setAttribute('aria-label', presentation.message);
+    }
+    toast(presentation.message);
   }
-  toast(res.message || (res.valid ? 'Archive intègre !' : 'Erreur de vérification'));
 }
