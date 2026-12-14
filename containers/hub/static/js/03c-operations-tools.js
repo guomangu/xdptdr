@@ -153,7 +153,7 @@ async function stopAutoPivot(invId) {
   if (res.ok) toast('Arrêt des recherches complémentaires demandé.');
 }
 
-async function pauseAutoPivot(invId) {
+async function pauseAutoPivot(invId, enrichmentJobId = null) {
   if (!invId) return;
   try {
     const res = await api('/api/investigate/autopivot/pause', {
@@ -164,10 +164,10 @@ async function pauseAutoPivot(invId) {
     if (res.ok && res.paused) toast('⏸️ Recherches complémentaires mises en pause.');
     else if (res.ok) toast('Aucune recherche complémentaire en cours.');
   } catch (e) { toast('Erreur réseau (pause) : ' + (e.message || e)); }
-  pollAutoPivot(invId);
+  pollAutoPivot(invId, enrichmentJobId);
 }
 
-async function resumeAutoPivot(invId) {
+async function resumeAutoPivot(invId, enrichmentJobId = null) {
   if (!invId) return;
   try {
     const res = await api('/api/investigate/autopivot/resume', {
@@ -178,12 +178,34 @@ async function resumeAutoPivot(invId) {
     if (res.ok) toast('▶️ Recherches complémentaires reprises (sans répétition des précédentes).');
     else toast((res && res.error) || 'Reprise impossible.');
   } catch (e) { toast('Erreur réseau (reprise) : ' + (e.message || e)); }
-  pollAutoPivot(invId);
+  pollAutoPivot(invId, enrichmentJobId);
 }
 
-async function pollAutoPivot(invId) {
-  const res = await api('/api/investigate/autopivot/status?inv_id=' + encodeURIComponent(invId));
+async function pollAutoPivot(invId, enrichmentJobId = null) {
+  let res;
+  try {
+    res = await api('/api/investigate/autopivot/status?inv_id=' + encodeURIComponent(invId));
+  } catch (e) {
+    if (typeof updateInvestigationMonitorStatus === 'function') updateInvestigationMonitorStatus('autopivot', 'unknown', enrichmentJobId);
+    setTimeout(() => pollAutoPivot(invId, enrichmentJobId), 2500);
+    return;
+  }
+  if (!res || res.ok === false || !res.status || typeof res.status.running !== 'boolean') {
+    if (typeof updateInvestigationMonitorStatus === 'function') updateInvestigationMonitorStatus('autopivot', 'unknown', enrichmentJobId);
+    const unavailableBar = document.getElementById('autopivot-live-bar');
+    if (unavailableBar) {
+      unavailableBar.style.display = 'block';
+      unavailableBar.textContent = 'État des recherches complémentaires indisponible — suivi toujours en cours.';
+    }
+    setTimeout(() => pollAutoPivot(invId, enrichmentJobId), 2500);
+    return;
+  }
   const st = res.status || {};
+  if (typeof updateInvestigationMonitorStatus === 'function') {
+    const rawState = String(st.status || st.state || '').toLowerCase();
+    const monitorStatus = st.running ? 'running' : ((res.ok === false || ['failed', 'error', 'aborted'].includes(rawState)) ? 'failed' : 'complete');
+    updateInvestigationMonitorStatus('autopivot', monitorStatus, enrichmentJobId);
+  }
   const bar = document.getElementById('autopivot-live-bar');
   const added = st.findings_added || 0;
   const pivotsCount = (st.pivots || []).length;
@@ -194,8 +216,8 @@ async function pollAutoPivot(invId) {
       const currentLevel = Number.isFinite(Number(st.current_level)) ? Number(st.current_level) : 1;
       const maxDepth = Number.isFinite(Number(st.max_depth)) ? Number(st.max_depth) : 2;
       const safeAdded = Number.isFinite(Number(added)) ? Number(added) : 0;
-      const resumeAction = regAction(() => resumeAutoPivot(invId));
-      const pauseAction = regAction(() => pauseAutoPivot(invId));
+      const resumeAction = regAction(() => resumeAutoPivot(invId, enrichmentJobId));
+      const pauseAction = regAction(() => pauseAutoPivot(invId, enrichmentJobId));
       const stopAction = regAction(() => stopAutoPivot(invId));
       bar.innerHTML = `
         <div class="row" style="justify-content:space-between;">
@@ -239,7 +261,7 @@ async function pollAutoPivot(invId) {
   }
 
   if (st.running) {
-    setTimeout(() => pollAutoPivot(invId), 2500);
+    setTimeout(() => pollAutoPivot(invId, enrichmentJobId), 2500);
   } else {
     const lastLog = (Array.isArray(st.log) && st.log.length) ? st.log[st.log.length - 1] : '';
     const suffix = (pivotsCount === 0 && lastLog) ? ` — ${lastLog}` : '';
