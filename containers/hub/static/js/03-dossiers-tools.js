@@ -1,7 +1,34 @@
 // --- Dossiers ---
 let _dossiersCache = [];
-let _dossiersLoadState = 'loading';
+let _dossiersHasLoaded = false;
 let _dossiersLoadSequence = 0;
+
+function renderDossiersLoadStatus(state) {
+  const box = document.getElementById('dossiers-load-status');
+  if (!box) return;
+  if (state === 'success') {
+    box.hidden = true;
+    box.removeAttribute('data-state');
+    box.setAttribute('role', 'status');
+    box.setAttribute('aria-live', 'polite');
+    box.replaceChildren();
+    return;
+  }
+  const failed = state === 'error';
+  const stale = failed && _dossiersHasLoaded;
+  box.hidden = false;
+  box.dataset.state = failed ? (stale ? 'warning' : 'error') : 'loading';
+  box.setAttribute('role', failed && !stale ? 'alert' : 'status');
+  box.setAttribute('aria-live', failed && !stale ? 'assertive' : 'polite');
+  const message = failed
+    ? (stale
+      ? 'Impossible d’actualiser les dossiers. Les données précédentes restent affichées et peuvent être anciennes.'
+      : 'Impossible de charger les dossiers. Vérifiez que le Hub est joignable, puis réessayez.')
+    : (_dossiersHasLoaded ? 'Actualisation des dossiers…' : 'Chargement des dossiers…');
+  box.innerHTML = failed
+    ? `<span class="view-load-message">${message}</span><span class="view-load-actions"><button type="button" class="sec sm" onclick="loadDossiers()">Réessayer</button></span>`
+    : `<span class="view-load-message">${message}</span>`;
+}
 
 function _extractDossierTags(inv) {
   // Construit les tags structurés cohérents avec la page Investigation (#tab=flux)
@@ -52,24 +79,7 @@ function _renderDossierChip(item, isExcl) {
 
 function renderDossiersList() {
   const box = document.getElementById('dossiers-list');
-  if (!box) return;
-  if (_dossiersLoadState === 'loading') {
-    box.setAttribute('aria-busy', 'true');
-    box.innerHTML = '<p class="muted" role="status">Chargement des dossiers…</p>';
-    return;
-  }
-  if (_dossiersLoadState === 'error') {
-    box.removeAttribute('aria-busy');
-    box.setAttribute('role', 'alert');
-    box.innerHTML = `
-      <div class="view-load-state" data-state="error">
-        <span class="view-load-message">Impossible de charger les dossiers. Vérifiez que le Hub est joignable, puis réessayez.</span>
-        <span class="view-load-actions"><button type="button" class="sec sm" onclick="loadDossiers()">Réessayer</button></span>
-      </div>`;
-    return;
-  }
-  box.removeAttribute('aria-busy');
-  box.removeAttribute('role');
+  if (!box || !_dossiersHasLoaded) return;
   const qInp = document.getElementById('dossiers-filter-q');
   const q = qInp ? qInp.value.trim().toLowerCase() : '';
   const activeId = String((typeof NAV_STATE !== 'undefined' && NAV_STATE.activeInvId) || (typeof HubState !== 'undefined' && HubState.invId) || '');
@@ -157,22 +167,20 @@ async function loadDossiers() {
   const sequence = ++_dossiersLoadSequence;
   const panel = document.getElementById('tab-dossiers');
   if (panel) panel.setAttribute('aria-busy', 'true');
-  _dossiersLoadState = 'loading';
-  renderDossiersList();
+  renderDossiersLoadStatus('loading');
   try {
     const data = await api('/api/investigations', {requireHttpOk: true});
     if (sequence !== _dossiersLoadSequence) return false;
     if (!data || data.ok !== true || !Array.isArray(data.items)) throw new Error('invalid dossiers response');
     _dossiersCache = data.items;
-    _dossiersLoadState = 'success';
+    _dossiersHasLoaded = true;
     renderDossiersList();
+    renderDossiersLoadStatus('success');
     return true;
   } catch (e) {
     if (sequence !== _dossiersLoadSequence) return false;
-    // Keep transport/response details out of the interface; a failed fetch is not an empty folder list.
-    _dossiersCache = [];
-    _dossiersLoadState = 'error';
-    renderDossiersList();
+    // Keep the last successful list on screen; the separate status announces stale data without leaking error details.
+    renderDossiersLoadStatus('error');
     return false;
   } finally {
     if (sequence === _dossiersLoadSequence && panel) panel.removeAttribute('aria-busy');
