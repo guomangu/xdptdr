@@ -195,6 +195,19 @@ class Cycle11ArchiveVerificationTests(unittest.TestCase):
         self._assert_status(changed_metadata, "legacy_content_only")
         self.assertFalse(changed_metadata.get("metadata_sealed"))
 
+    def test_signed_v1_content_or_hmac_mismatch_is_tampered(self):
+        for change in ("content", "hmac"):
+            with self.subTest(change=change):
+                archive_id = f"signed-v1-{change}-tampered"
+                html_path, _ = self._insert_v1_signed_archive(archive_id)
+                if change == "content":
+                    html_path.write_bytes(html_path.read_bytes() + b"tampered")
+                else:
+                    self._update(archive_id, "hmac_seal", "0" * 64)
+
+                result = self.vault.verify_archive(archive_id)
+                self._assert_status(result, "tampered", tampered=True)
+
     def test_valid_v2_archive_is_the_only_verified_state(self):
         archive_id = self._create_v2_archive()
         result = self.vault.verify_archive(archive_id)
