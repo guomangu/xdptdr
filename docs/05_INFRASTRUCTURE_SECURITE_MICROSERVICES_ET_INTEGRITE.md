@@ -100,7 +100,7 @@ Tous ces éléments se trouvent sous `HUB_DATA_DIR` (par défaut `./hub-data` su
 | `osint_vault.db` et `-wal`, `-shm`, `-journal` | Findings, entités, URL/source, décisions de triage, graphe, index FTS5 et métadonnées des archives | SQLite ordinaire en mode WAL; permissions privées, sans chiffrement. FTS5 ajoute des tables d’ombre qui peuvent conserver des traces. |
 | `keyless_cache.db` et sidecars SQLite | Payloads JSON de réponses de fournisseurs, scope `inv_id`, source, TTL et compteur de hits | La requête normalisée n’est pas stockée en clair comme clé (son identifiant est un HMAC), mais les payloads restent en clair dans SQLite; permissions privées, sans chiffrement. |
 | `vault_secret.key` | Clé HMAC utilisée pour sceller les preuves et exports | Le secret lui-même est stocké en clair avec des permissions privées. HMAC ne chiffre ni les preuves ni ce fichier. Sa perte empêche de vérifier les anciens sceaux. |
-| `api_keys.json` | Clés API des fournisseurs configurés | Écrit atomiquement et en `0600`, mais valeurs en clair au repos. Le masquage s’applique aux réponses de l’API, pas au fichier. |
+| `api_keys.json` | Clés API des fournisseurs configurés | Écrit atomiquement et en `0600`, mais valeurs en clair au repos. Le masquage s’applique aux réponses de l’API, pas au fichier. La lecture durcit aussi le répertoire `HUB_DATA_DIR` à `0700`; ces modes peuvent gêner un autre utilisateur ou service qui partage le volume. |
 | `agent_tokens.json` | Hash des tokens d’agents, noms, scopes et dates de création | Les tokens présentés ne sont pas stockés en clair; le fichier reste non chiffré et protégé par permissions. |
 | `agent_audit.jsonl` | Horodatages, acteurs, outils, paramètres, résultats et erreurs d’actions de contrôle | Journal en clair avec permissions privées; ses champs peuvent exposer des requêtes, identifiants de dossier et détails d’activité. |
 | `investigations.json` | Cibles et état de reprise des investigations, résultats/résumés | JSON en clair, écrit atomiquement; pas de chiffrement. |
@@ -164,7 +164,10 @@ Implémentée dans `containers/hub/vault.py` :
 
 - Stockage local dans `hub-data/api_keys.json` avec écriture atomique (`.tmp` + `os.replace`) et permissions **`0600`**.
 - Fournisseurs supportés : `github`, `virustotal`, `shodan`, `hunter`, `hibp`.
-- **Lecture masquée** : `GET /api/settings/apikeys` ne renvoie jamais les clés en clair (`••••1234`).
+- La lecture du stockage durcit `HUB_DATA_DIR` à **`0700`** et `api_keys.json` à **`0600`**. Cela limite l’accès local, mais peut retirer l’accès à un autre utilisateur ou service si le volume est partagé.
+- **Lecture masquée et état explicite** : `GET /api/settings/apikeys` distingue `state: "absent"`, `"valid"` et `"invalid"`; une configuration valide ne renvoie jamais les clés en clair (`••••1234`). En cas de JSON illisible ou invalide, la réponse utilise `ok:false`, `state:"invalid"` et un message générique sans chemin local ni détail du parseur.
+- **Protection et récupération** : `POST /api/settings/apikeys` répond HTTP **409** avec `state:"invalid"` si le fichier n’est pas lisible/valide; il refuse l’écriture et conserve le fichier. Pour récupérer, corriger ou restaurer localement `hub-data/api_keys.json` avec un éditeur de confiance, puis rouvrir le panneau afin qu’il relise la configuration. Ne pas copier des secrets dans des tickets, dépôts ou conversations. Quand aucune clé n’est configurée, l’état `absent` reste utilisable et les champs peuvent être renseignés après le GET sain.
+- **Limite au repos** : `api_keys.json` reste un JSON en clair sur disque. Les permissions ne sont pas un chiffrement; l’ajout d’un chiffrement ou d’une migration de format est hors du correctif qui protège les fichiers invalides.
 - **Propagation SpiderFoot** : `POST /api/settings/apikeys` synchronise automatiquement les clés vers les modules SpiderFoot correspondants (`/optsraw` → `/savesettingsraw`), et la clé `github` active l'enrichissement asynchrone `run_github_enrichment_async` dans le Hub.
 
 ## 4bis. Origines HTTP, tokens de contrôle et requêtes sortantes
