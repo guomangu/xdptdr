@@ -323,6 +323,12 @@ function showInvalidApiKeysState() {
   setApiKeysStatus('Configuration de clés indisponible. Corrigez ou restaurez le fichier JSON local, puis rouvrez ce panneau.');
 }
 
+function showApiKeysVerificationFailure() {
+  setApiKeysFormLocked(true);
+  clearApiKeyFields();
+  setApiKeysStatus('Impossible de vérifier la configuration locale. Réessayez plus tard.');
+}
+
 function hasHealthyApiKeysResponse(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data) || data.ok !== true) return false;
   if (data.state !== 'absent' && data.state !== 'valid') return false;
@@ -340,8 +346,12 @@ async function openApiKeysModal() {
   else document.getElementById('apikeys-modal').classList.add('open');
   try {
     const data = await api('/api/settings/apikeys');
-    if (!hasHealthyApiKeysResponse(data)) {
+    if (data && typeof data === 'object' && !Array.isArray(data) && data.ok === false && data.state === 'invalid') {
       showInvalidApiKeysState();
+      return;
+    }
+    if (!hasHealthyApiKeysResponse(data)) {
+      showApiKeysVerificationFailure();
       return;
     }
     for (const provider of API_KEY_PROVIDER_FIELDS) {
@@ -351,7 +361,7 @@ async function openApiKeysModal() {
     setApiKeysFormLocked(false);
     setApiKeysStatus('Configuration de clés prête (valeurs masquées).');
   } catch (_error) {
-    showInvalidApiKeysState();
+    showApiKeysVerificationFailure();
   }
 }
 
@@ -377,7 +387,7 @@ async function saveApiKeys() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)
     });
-    if (res && res.state === 'invalid') {
+    if (res && res.ok === false && res.state === 'invalid') {
       showInvalidApiKeysState();
     } else if (res && res.ok === true) {
       setApiKeysStatus('Clés API enregistrées.');
