@@ -53,6 +53,7 @@
   .search-outcome-summary[hidden], .search-contact-results[hidden], .inv-search-meta-fields[hidden], .engine-drawer[hidden] { display: none !important; }
   .outcome-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .outcome-enrichment-results, .outcome-tracking-summary, .outcome-note { margin: 6px 0 0; font-size: 0.82rem; }
+  .outcome-tracking { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
   .engine-status-list { display: grid; gap: 5px; list-style: none; margin: 8px 0 0; padding: 0; }
   .engine-status-list li { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px; font-size: 0.78rem; }
   .engine-status-list li > span:first-child { min-width: 150px; color: var(--text); }

@@ -119,7 +119,13 @@ function renderInvestigationProgress(progress = {}) {
   summary.hidden = false;
   summary.dataset.enrichmentSignature = signature;
   summary.dataset.trackingStatus = overallStatus;
-  let trackingHeading = summary.querySelector('.outcome-tracking-heading');
+  let tracking = summary.querySelector('.outcome-tracking');
+  if (!tracking) {
+    tracking = document.createElement('div');
+    tracking.className = 'outcome-tracking';
+    summary.append(tracking);
+  }
+  let trackingHeading = tracking.querySelector('.outcome-tracking-heading');
   if (!trackingHeading) {
     trackingHeading = document.createElement('div');
     trackingHeading.className = 'outcome-heading outcome-tracking-heading';
@@ -128,7 +134,7 @@ function renderInvestigationProgress(progress = {}) {
     const badge = document.createElement('span');
     badge.className = 'badge b-info';
     trackingHeading.append(title, badge);
-    summary.prepend(trackingHeading);
+    tracking.append(trackingHeading);
   }
   const globalBadge = trackingHeading.querySelector('.badge');
   if (globalBadge) {
@@ -136,12 +142,12 @@ function renderInvestigationProgress(progress = {}) {
     globalBadge.className = `badge ${overallStatus === 'complete' ? 'b-ok' : (overallStatus === 'failed' ? 'b-err' : 'b-info')}`;
     globalBadge.setAttribute('aria-label', `État du suivi : ${enrichmentGroupStateLabels[overallStatus]}`);
   }
-  let line = summary.querySelector('.outcome-tracking-summary');
+  let line = tracking.querySelector('.outcome-tracking-summary');
   if (!line) {
     line = document.createElement('p');
     line.className = 'outcome-tracking-summary';
     line.setAttribute('aria-label', 'Résumé du suivi des enrichissements asynchrones');
-    summary.append(line);
+    tracking.append(line);
   }
   const untrackedEnrichmentStatus = typeof progress.untracked_enrichment_status === 'string'
     ? progress.untracked_enrichment_status.trim().toLowerCase() : '';
@@ -154,7 +160,7 @@ function renderInvestigationProgress(progress = {}) {
   line.append(statusText);
   if (activeCount) line.append(document.createTextNode(` · ${activeCount} suivi(s) actif(s) ou indisponible(s)`));
 
-  let taskList = summary.querySelector('.outcome-enrichment-tasks');
+  let taskList = tracking.querySelector('.outcome-enrichment-tasks');
   if (!taskList) {
     taskList = document.createElement('ul');
     taskList.className = 'outcome-enrichment-tasks';
@@ -165,7 +171,7 @@ function renderInvestigationProgress(progress = {}) {
     `<li><span>${esc(row.label)}</span><strong>${esc((row.kind === 'group' ? enrichmentGroupStateLabels : enrichmentStateLabels)[row.status])}</strong></li>`
   ).join('');
 
-  let refresh = summary.querySelector('[data-action="refresh-enrichment-status"]');
+  let refresh = tracking.querySelector('[data-action="refresh-enrichment-status"]');
   if (overallStatus === 'unknown') {
     if (!refresh) {
       refresh = document.createElement('button');
