@@ -9,16 +9,28 @@ Tests du contrat « 1 recherche max à la fois » côté Hub (containers/hub/app
 """
 
 import importlib
+import itertools
+import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "containers", "hub")))
 
+LOCAL_TEST_HEADERS = {
+    "Host": "127.0.0.1:8090",
+    "Origin": "http://127.0.0.1:8090",
+}
+
 
 class TestInvestigateSingleFlight(unittest.TestCase):
     def setUp(self):
+        self._previous_hub_port = os.environ.get("HUB_PORT")
+        self._previous_allowed_origins = os.environ.get("HUB_ALLOWED_ORIGINS")
+        os.environ["HUB_PORT"] = "8090"
+        os.environ["HUB_ALLOWED_ORIGINS"] = "http://127.0.0.1:8090"
         self._tmpdir = tempfile.TemporaryDirectory()
         os.environ["HUB_DATA_DIR"] = self._tmpdir.name
         import vault
@@ -40,6 +52,14 @@ class TestInvestigateSingleFlight(unittest.TestCase):
         except RuntimeError:
             pass
         self._tmpdir.cleanup()
+        if self._previous_hub_port is None:
+            os.environ.pop("HUB_PORT", None)
+        else:
+            os.environ["HUB_PORT"] = self._previous_hub_port
+        if self._previous_allowed_origins is None:
+            os.environ.pop("HUB_ALLOWED_ORIGINS", None)
+        else:
+            os.environ["HUB_ALLOWED_ORIGINS"] = self._previous_allowed_origins
 
     def test_lock_is_exclusive_and_status_is_exposed(self):
         self.assertTrue(self.app._investigate_begin("guillaume anguenot colmar", ""))
@@ -78,6 +98,7 @@ class TestInvestigateSingleFlight(unittest.TestCase):
         import urllib.parse
         handler = FakeHandler.__new__(FakeHandler)
         handler.path = "/api/investigate?" + urllib.parse.urlencode({})
+        handler.headers = dict(LOCAL_TEST_HEADERS)
         # contourner BaseHTTPRequestHandler.__init__
         handler.do_POST()
         self.assertEqual(sent.get("status"), 409)
@@ -101,12 +122,226 @@ class TestInvestigateSingleFlight(unittest.TestCase):
 
         handler = FakeHandler.__new__(FakeHandler)
         handler.path = "/api/investigate/status?"
+        handler.headers = dict(LOCAL_TEST_HEADERS)
         handler.do_GET()
         self.assertEqual(sent.get("status"), 200)
         self.assertIs(sent["payload"]["ok"], True)
         self.assertTrue(sent["payload"]["status"]["running"])
         self.assertEqual(sent["payload"]["status"]["target"], "cible status")
         app._investigate_end(ok=True)
+
+    def test_enrichment_status_waits_for_actual_worker_callback(self):
+        registry = self.app._ENRICHMENT_JOB_REGISTRY
+        job_id = registry.create()
+        self.assertTrue(job_id)
+        worker_started = threading.Event()
+        allow_worker_to_finish = threading.Event()
+        callback_done = threading.Event()
+        original_finish = registry.finish
+
+        def finish_and_signal(*args, **kwargs):
+            result = original_finish(*args, **kwargs)
+            callback_done.set()
+            return result
+
+        registry.finish = finish_and_signal
+
+        def synthetic_worker():
+            worker_started.set()
+            allow_worker_to_finish.wait(timeout=2)
+
+        try:
+            self.assertTrue(self.app._start_tracked_background(job_id, "person_enrich", synthetic_worker))
+            self.assertTrue(registry.seal(job_id))
+            self.assertTrue(worker_started.wait(timeout=2))
+
+            handler = self._status_handler(f"/api/investigate/status?job_id={job_id}")
+            handler.do_GET()
+            self.assertEqual(handler.sent["payload"]["tracked_enrichment_status"], "running")
+            self.assertEqual(handler.sent["payload"]["enrichment_tasks"][0]["status"], "running")
+
+            allow_worker_to_finish.set()
+            self.assertTrue(callback_done.wait(timeout=2))
+        finally:
+            allow_worker_to_finish.set()
+            registry.finish = original_finish
+        handler = self._status_handler(f"/api/investigate/status?job_id={job_id}")
+        handler.do_GET()
+        payload = handler.sent["payload"]
+        self.assertEqual(payload["tracked_enrichment_status"], "complete")
+        self.assertEqual(payload["enrichment_tasks"][0]["status"], "complete")
+        self.assertEqual(payload["enrichment_tasks"][0]["completed"], 1)
+        self.assertNotIn("target", payload)
+        self.assertNotIn("query", payload)
+        self.assertEqual(
+            payload["autonomous_monitors"],
+            {"spiderfoot_requested": False, "autopivot_requested": False},
+        )
+        self.assertNotIn("contact", json.dumps(payload).lower())
+        self.assertNotIn("SYNTHETIC_PRIVATE_MARKER", json.dumps(payload))
+
+    def test_enrichment_worker_failure_is_generic_and_terminal(self):
+        registry = self.app._ENRICHMENT_JOB_REGISTRY
+        job_id = registry.create()
+        callback_done = threading.Event()
+        original_finish = registry.finish
+
+        def finish_and_signal(*args, **kwargs):
+            result = original_finish(*args, **kwargs)
+            callback_done.set()
+            return result
+
+        registry.finish = finish_and_signal
+
+        def fail_synthetically():
+            raise RuntimeError("SYNTHETIC_PRIVATE_MARKER")
+
+        try:
+            self.assertTrue(self.app._start_tracked_background(job_id, "github", fail_synthetically))
+            self.assertTrue(registry.seal(job_id))
+            self.assertTrue(callback_done.wait(timeout=2))
+        finally:
+            registry.finish = original_finish
+
+        handler = self._status_handler(f"/api/investigate/status?job_id={job_id}")
+        handler.do_GET()
+        payload = handler.sent["payload"]
+        self.assertEqual(payload["tracked_enrichment_status"], "failed")
+        self.assertEqual(payload["enrichment_tasks"][0]["status"], "failed")
+        self.assertEqual(payload["enrichment_tasks"][0]["failed"], 1)
+        self.assertNotIn("SYNTHETIC_PRIVATE_MARKER", json.dumps(payload))
+
+    def test_unknown_enrichment_job_is_generic_and_does_not_echo_token(self):
+        marker = "opaque-unknown-fixture-token"
+        handler = self._status_handler(f"/api/investigate/status?job_id={marker}")
+        handler.do_GET()
+        self.assertEqual(handler.sent["status"], 404)
+        self.assertNotIn(marker, json.dumps(handler.sent["payload"]))
+
+    def test_ambiguous_enrichment_job_query_is_rejected_without_echo(self):
+        marker = "opaque-invalid-fixture-token"
+        handler = self._status_handler(
+            f"/api/investigate/status?job_id={marker}&job_id=opaque-second-fixture-token"
+        )
+        handler.do_GET()
+        self.assertEqual(handler.sent["status"], 400)
+        self.assertNotIn(marker, json.dumps(handler.sent["payload"]))
+
+    def _status_handler(self, path):
+        app = self.app
+
+        class FakeHandler(app.HubHandler):
+            def _send_json(self, payload, status=200):
+                self.sent = {"payload": payload, "status": status}
+
+        handler = FakeHandler.__new__(FakeHandler)
+        handler.path = path
+        handler.headers = dict(LOCAL_TEST_HEADERS)
+        handler.sent = {}
+        return handler
+
+
+class TestEnrichmentJobRegistry(unittest.TestCase):
+    def setUp(self):
+        from enrichment_jobs import EnrichmentJobRegistry
+
+        self.now = [0.0]
+        tokens = itertools.count(1)
+        self.registry = EnrichmentJobRegistry(
+            clock=lambda: self.now[0],
+            token_factory=lambda: f"opaque-fixture-{next(tokens)}",
+            ttl_seconds=1,
+            max_jobs=2,
+        )
+
+    def test_task_is_not_complete_until_registry_is_sealed(self):
+        job_id = self.registry.create()
+        self.assertTrue(self.registry.register(job_id, "person_enrich"))
+        self.assertTrue(self.registry.start(job_id, "person_enrich"))
+        self.assertTrue(self.registry.finish(job_id, "person_enrich"))
+
+        self.assertEqual(self.registry.get(job_id)["tracked_enrichment_status"], "running")
+        self.assertTrue(self.registry.seal(job_id))
+        projection = self.registry.get(job_id)
+        self.assertEqual(projection["tracked_enrichment_status"], "complete")
+        self.assertEqual(projection["enrichment_tasks"][0]["status"], "complete")
+
+    def test_failed_task_is_terminal_without_raw_error_fields(self):
+        job_id = self.registry.create()
+        self.assertTrue(self.registry.register(job_id, "deep_sources"))
+        self.assertTrue(self.registry.start(job_id, "deep_sources"))
+        self.assertTrue(self.registry.finish(job_id, "deep_sources", failed=True))
+        self.registry.seal(job_id)
+
+        projection = self.registry.get(job_id)
+        self.assertEqual(projection["tracked_enrichment_status"], "failed")
+        task = projection["enrichment_tasks"][0]
+        self.assertEqual(task["failed"], 1)
+        self.assertEqual(set(task), {"name", "status", "scheduled", "completed", "failed"})
+        self.assertNotIn("error", json.dumps(projection).lower())
+
+    def test_repeated_task_name_waits_for_every_scheduled_worker(self):
+        job_id = self.registry.create()
+        for _ in range(2):
+            self.assertTrue(self.registry.register(job_id, "gravatar"))
+            self.assertTrue(self.registry.start(job_id, "gravatar"))
+        self.assertTrue(self.registry.seal(job_id))
+
+        self.assertTrue(self.registry.finish(job_id, "gravatar"))
+        projection = self.registry.get(job_id)
+        task = projection["enrichment_tasks"][0]
+        self.assertEqual(projection["tracked_enrichment_status"], "running")
+        self.assertEqual(task["scheduled"], 2)
+        self.assertEqual(task["completed"], 1)
+
+        self.assertTrue(self.registry.finish(job_id, "gravatar"))
+        self.assertEqual(self.registry.get(job_id)["tracked_enrichment_status"], "complete")
+
+    def test_requested_autonomous_monitors_are_projected_as_boolean_flags(self):
+        job_id = self.registry.create()
+        self.assertTrue(self.registry.set_monitors(job_id, spiderfoot_requested=True))
+        self.assertTrue(self.registry.seal(job_id))
+
+        projection = self.registry.get(job_id)
+        self.assertEqual(projection["tracked_enrichment_status"], "complete")
+        self.assertEqual(
+            projection["autonomous_monitors"],
+            {"spiderfoot_requested": True, "autopivot_requested": False},
+        )
+
+    def test_unknown_task_names_are_rejected(self):
+        job_id = self.registry.create()
+        self.assertFalse(self.registry.register(job_id, "SYNTHETIC_QUERY_MARKER"))
+        self.assertEqual(self.registry.get(job_id)["enrichment_tasks"], [])
+
+    def test_ttl_keeps_active_jobs_and_cap_evicts_only_terminal_jobs(self):
+        active_job_ids = [self.registry.create() for _ in range(2)]
+        for job_id in active_job_ids:
+            self.assertTrue(self.registry.register(job_id, "github"))
+            self.assertTrue(self.registry.start(job_id, "github"))
+            self.assertTrue(self.registry.seal(job_id))
+
+        self.now[0] = 0.5
+        self.assertIsNone(self.registry.create())
+        self.assertEqual(self.registry.prune(), 0)
+        for job_id in active_job_ids:
+            self.assertEqual(self.registry.get(job_id)["tracked_enrichment_status"], "running")
+
+        self.assertTrue(self.registry.finish(active_job_ids[0], "github"))
+        replacement = self.registry.create()
+        self.assertTrue(replacement)
+        self.assertIsNone(self.registry.get(active_job_ids[0]))
+        self.assertEqual(self.registry.get(active_job_ids[1])["tracked_enrichment_status"], "running")
+        self.assertTrue(self.registry.seal(replacement))
+
+        self.now[0] = 1.1
+        self.assertEqual(self.registry.prune(), 0)
+        self.assertEqual(self.registry.get(active_job_ids[1])["tracked_enrichment_status"], "running")
+
+        self.now[0] = 1.6
+        self.assertEqual(self.registry.prune(), 1)
+        self.assertIsNone(self.registry.get(replacement))
+        self.assertEqual(self.registry.get(active_job_ids[1])["tracked_enrichment_status"], "running")
 
 
 if __name__ == "__main__":

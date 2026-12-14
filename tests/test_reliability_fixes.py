@@ -23,12 +23,22 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "containers", "hub")))
+
+LOCAL_TEST_HEADERS = {
+    "Host": "127.0.0.1:8090",
+    "Origin": "http://127.0.0.1:8090",
+}
 
 
 class ReliabilityTestBase(unittest.TestCase):
     def setUp(self):
+        self._previous_hub_port = os.environ.get("HUB_PORT")
+        self._previous_allowed_origins = os.environ.get("HUB_ALLOWED_ORIGINS")
+        os.environ["HUB_PORT"] = "8090"
+        os.environ["HUB_ALLOWED_ORIGINS"] = "http://127.0.0.1:8090"
         self._tmpdir = tempfile.TemporaryDirectory()
         os.environ["HUB_DATA_DIR"] = self._tmpdir.name
         os.environ["STACK_PROFILE"] = "light"
@@ -68,6 +78,14 @@ class ReliabilityTestBase(unittest.TestCase):
         except RuntimeError:
             pass
         self._tmpdir.cleanup()
+        if self._previous_hub_port is None:
+            os.environ.pop("HUB_PORT", None)
+        else:
+            os.environ["HUB_PORT"] = self._previous_hub_port
+        if self._previous_allowed_origins is None:
+            os.environ.pop("HUB_ALLOWED_ORIGINS", None)
+        else:
+            os.environ["HUB_ALLOWED_ORIGINS"] = self._previous_allowed_origins
 
     def make_handler(self, path, body=None):
         app = self.app
@@ -83,7 +101,7 @@ class ReliabilityTestBase(unittest.TestCase):
 
         handler = FakeHandler.__new__(FakeHandler)
         handler.path = path
-        handler.headers = {}
+        handler.headers = dict(LOCAL_TEST_HEADERS)
         sent["handler"] = handler
         return sent
 
@@ -171,6 +189,121 @@ class TestInvestigationFaultTolerance(ReliabilityTestBase):
                 {"name": "deep_sources", "status": "pending"},
             ],
         )
+
+    def test_investigate_response_stays_pending_until_tracked_worker_finishes(self):
+        started = threading.Event()
+        release = threading.Event()
+        callback_done = threading.Event()
+        registry = self.app._ENRICHMENT_JOB_REGISTRY
+        original_finish = registry.finish
+
+        def finish_and_signal(*args, **kwargs):
+            result = original_finish(*args, **kwargs)
+            callback_done.set()
+            return result
+
+        def synthetic_worker(*args, **kwargs):
+            started.set()
+            release.wait(timeout=3)
+
+        original_person_launcher = self.app.run_person_enrichments_async
+        self.app.run_person_enrichments_async = lambda target_spec, inv_id, run_socmint=True, enrichment_job_id=None: (
+            self.app._start_tracked_background(
+                enrichment_job_id, "person_enrich", synthetic_worker,
+            )
+        )
+        registry.finish = finish_and_signal
+        request = self.make_handler("/api/investigate", {
+            "target": "Aster Example",
+            "run_searxng": False,
+            "run_spiderfoot": False,
+            "run_external_enrichments": True,
+            "run_socmint": False,
+            "auto_archive": False,
+            "auto_forensics": False,
+            "autopivot_depth": 0,
+        })
+        try:
+            with mock.patch.object(self.app, "_investigate_begin", return_value=True), \
+                 mock.patch.object(self.app, "_investigate_end"):
+                request["handler"].do_POST()
+            payload = request["payload"]
+            job_id = payload["enrichment_job_id"]
+            self.assertTrue(started.wait(timeout=2))
+            self.assertEqual(payload["tracked_enrichment_status"], "running")
+            self.assertEqual(payload["enrichment_status"], "pending")
+            self.assertEqual(payload["enrichment_tasks"][0]["status"], "running")
+
+            status = self.make_handler(f"/api/investigate/status?job_id={job_id}")
+            status["handler"].do_GET()
+            self.assertEqual(status["payload"]["tracked_enrichment_status"], "running")
+
+            release.set()
+            self.assertTrue(callback_done.wait(timeout=2))
+            status = self.make_handler(f"/api/investigate/status?job_id={job_id}")
+            status["handler"].do_GET()
+            self.assertEqual(status["payload"]["tracked_enrichment_status"], "complete")
+            self.assertNotIn("SYNTHETIC_PRIVATE_MARKER", json.dumps(status["payload"]))
+        finally:
+            release.set()
+            self.app.run_person_enrichments_async = original_person_launcher
+            registry.finish = original_finish
+
+    def test_archive_tracking_waits_for_nested_webcheck_callback(self):
+        import vault_timeline
+
+        registry = self.app._ENRICHMENT_JOB_REGISTRY
+        job_id = registry.create()
+        finish = self.app._track_enrichment_callback(job_id, "archive")
+        self.assertTrue(registry.seal(job_id))
+        child_started = threading.Event()
+        release_child = threading.Event()
+        archive_finished = threading.Event()
+        original_finish = registry.finish
+
+        def finish_and_signal(*args, **kwargs):
+            result = original_finish(*args, **kwargs)
+            archive_finished.set()
+            return result
+
+        registry.finish = finish_and_signal
+
+        def fake_archive_url(url, *, run_webcheck_audit, webcheck_on_complete, **kwargs):
+            archive_fixture["run_webcheck_audit"] = run_webcheck_audit
+            archive_fixture["has_webcheck_callback"] = callable(webcheck_on_complete)
+
+            def synthetic_webcheck_child():
+                child_started.set()
+                if release_child.wait(timeout=3):
+                    webcheck_on_complete(failed=False)
+                else:
+                    webcheck_on_complete(failed=True)
+
+            threading.Thread(target=synthetic_webcheck_child, daemon=True).start()
+            return {"ok": True}
+
+        items = [{"url": "https://synthetic.example/profile", "title": "Fiche fictive"}]
+        archive_fixture = {}
+        try:
+            with mock.patch.object(vault_timeline, "archive_url", side_effect=fake_archive_url):
+                vault_timeline.archive_batch_async(
+                    items,
+                    inv_id="synthetic-job",
+                    target="synthetic.example",
+                    on_complete=finish,
+                )
+                self.assertTrue(child_started.wait(timeout=2))
+                self.assertTrue(archive_fixture.get("run_webcheck_audit"))
+                self.assertTrue(archive_fixture.get("has_webcheck_callback"))
+                self.assertEqual(registry.get(job_id)["tracked_enrichment_status"], "running")
+                self.assertEqual(registry.get(job_id)["enrichment_tasks"][0]["completed"], 0)
+                release_child.set()
+                self.assertTrue(archive_finished.wait(timeout=2))
+        finally:
+            release_child.set()
+            registry.finish = original_finish
+
+        self.assertEqual(registry.get(job_id)["tracked_enrichment_status"], "complete")
 
     def test_async_enrichment_failure_is_reported_with_other_tasks_pending(self):
         def fail_enrichment(*args, **kwargs):
