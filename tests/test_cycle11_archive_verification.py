@@ -216,6 +216,18 @@ class Cycle11ArchiveVerificationTests(unittest.TestCase):
         self.assertTrue(result.get("metadata_sealed"))
         self.assertTrue(result.get("hmac_match"))
 
+    def test_v2_without_hmac_is_unverifiable_not_tampered(self):
+        archive_id = self._create_v2_archive()
+        self._update(archive_id, "hmac_seal", "")
+
+        result = self.vault.verify_archive(archive_id)
+
+        self._assert_status(result, "invalid")
+        self.assertTrue(result.get("sha256_match"))
+        self.assertTrue(result.get("text_sha256_match"))
+        self.assertTrue(result.get("screenshot_sha256_match"))
+        self.assertFalse(result.get("hmac_sealed"))
+
     def test_v2_content_hmac_sidecar_and_metadata_tampering_are_reported(self):
         for change in ("content", "hmac", "sidecar", "metadata"):
             with self.subTest(change=change):
