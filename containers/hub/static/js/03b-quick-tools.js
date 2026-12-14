@@ -163,15 +163,21 @@ async function verifyAllArchives() {
   const results = Array.isArray(res.results) ? res.results : [];
   const counts = archiveVerificationCounts(results);
   const total = Number.isFinite(Number(res.total)) ? Number(res.total) : results.length;
-  const rows = results.map(r => {
+  const cards = results.map(r => {
     const presentation = archiveVerificationPresentation(r);
+    const archiveTitle = r.title || r.archive_id || 'Archive sans identifiant';
     return `
-    <tr>
-      <td><span class="badge ${presentation.tone}">${esc(presentation.label)}</span><div class="muted">${esc(presentation.message)}</div></td>
-      <td>${esc(r.title || r.archive_id)}</td>
-      <td class="muted">${esc(archiveStoredSealLabel(r))}</td>
-      <td class="muted">${esc(r.captured_at || '')}</td>
-    </tr>
+    <article class="result-item" role="group" aria-label="Résultat de vérification pour ${esc(archiveTitle)}">
+      <div class="meta" style="align-items:flex-start;margin-top:0;">
+        <span class="badge ${presentation.tone}">${esc(presentation.label)}</span>
+        <div class="title" style="flex:1 1 12rem;min-width:0;overflow-wrap:anywhere;">${esc(archiveTitle)}</div>
+      </div>
+      <p class="muted" style="line-height:1.45;margin:8px 0 0;">${esc(presentation.message)}</p>
+      <div class="meta" style="align-items:flex-start;margin-top:10px;">
+        <div style="flex:1 1 12rem;min-width:0;overflow-wrap:anywhere;"><strong>Preuve enregistrée</strong><br><span class="muted">${esc(archiveStoredSealLabel(r))}</span></div>
+        <div style="flex:1 1 12rem;min-width:0;overflow-wrap:anywhere;"><strong>Date UTC</strong><br><span class="muted">${esc(r.captured_at || 'Non renseignée')}</span></div>
+      </div>
+    </article>
   `;
   }).join('');
   openInspectModal(
@@ -184,7 +190,7 @@ async function verifyAllArchives() {
        <span class="badge b-warn">Versions inconnues : ${esc(counts.unsupported_version)}</span>
        <span class="badge b-warn">Vérification impossible : ${esc(counts.invalid)}</span>
      </div>
-     ${rows ? `<table><thead><tr><th>État de vérification</th><th>Archive</th><th>Preuve enregistrée</th><th>Date UTC</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="muted">Aucune archive dans ce périmètre.</p>'}`
+     ${cards || '<p class="muted">Aucune archive dans ce périmètre.</p>'}`
   );
 }
 
