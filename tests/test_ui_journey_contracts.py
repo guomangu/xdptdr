@@ -193,6 +193,124 @@ class TestUIJourneyContracts(unittest.TestCase):
             r"trackInvestigationEnrichment\(res\);[\s\S]{0,100}tracked_enrichment_status\s*=\s*['\"]complete",
         )
 
+    def test_reload_during_main_post_reattaches_when_legacy_status_later_exposes_job_id(self):
+        runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
+        tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))
+        self.assertTrue(tracking_paths, "enrichment tracker script is required")
+        tracking_path = tracking_paths[0]
+        if not shutil.which("node"):
+            runner = runner_path.read_text(encoding="utf-8")
+            self.assertIn("reattachEnrichmentJobFromMainStatus", runner)
+            self.assertIn("status.enrichment_job_id", runner)
+            self.assertIn("pollInvestigateUntilDone", runner)
+            return
+
+        job_id = "opaqueReloadFixture123"
+        script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const tracker = fs.readFileSync({json.dumps(str(tracking_path))}, 'utf8');
+const runner = fs.readFileSync({json.dumps(str(runner_path))}, 'utf8');
+const stored = new Map();
+const timerCallbacks = new Map();
+let trackerPoll = null;
+let mainPollCount = 0;
+let jobPollCount = 0;
+let lastProgress = null;
+const apiCalls = [];
+const mainStatuses = [
+  {{ok: true, status: {{running: true, target: 'SYNTHETIC_TARGET_MARKER', inv_id: 'SYNTHETIC_INV_MARKER'}}}},
+  {{ok: true, status: {{running: true, target: 'SYNTHETIC_TARGET_MARKER', inv_id: 'SYNTHETIC_INV_MARKER', enrichment_job_id: {json.dumps(job_id)}}}}},
+  {{ok: true, status: {{running: false, target: 'SYNTHETIC_TARGET_MARKER', inv_id: 'SYNTHETIC_INV_MARKER', enrichment_job_id: {json.dumps(job_id)}}}}},
+];
+const sandbox = {{
+  document: {{getElementById: () => null, querySelector: () => null}},
+  window: {{scrollTo: () => undefined}},
+  sessionStorage: {{
+    getItem: key => stored.has(key) ? stored.get(key) : null,
+    setItem: (key, value) => stored.set(key, value),
+  }},
+  HubState: {{searchRunning: null, invId: '', engines: {{}}, executedQueries: new Set()}},
+  NAV_STATE: {{activeTab: 'flux'}},
+  api: async path => {{
+    apiCalls.push(path);
+    if (path === '/api/investigate/status') {{
+      mainPollCount++;
+      return mainStatuses.shift() || {{ok: true, status: {{running: false}}}};
+    }}
+    if (path === '/api/investigate/status?job_id=' + encodeURIComponent({json.dumps(job_id)})) {{
+      jobPollCount++;
+      const state = jobPollCount === 1 ? 'running' : 'complete';
+      return {{
+        ok: true,
+        enrichment_job_id: {json.dumps(job_id)},
+        tracked_enrichment_status: state,
+        enrichment_tasks: [{{name: 'person_enrich', status: state, scheduled: 1, completed: state === 'complete' ? 1 : 0, failed: 0}}],
+        autonomous_monitors: {{spiderfoot_requested: false, autopivot_requested: false}},
+      }};
+    }}
+    throw new Error('unexpected synthetic API path');
+  }},
+  renderInvestigationProgress: progress => {{lastProgress = progress;}},
+  renderSearchStatus: () => undefined,
+  refreshHealth: () => undefined,
+  loadFluxFeed: async () => undefined,
+  toast: () => undefined,
+  _markTabActivity: () => undefined,
+  clearRegisteredTimer: key => timerCallbacks.delete(key),
+  registerTimer: (key, callback) => {{timerCallbacks.set(key, callback); return key;}},
+  setTimeout: callback => {{trackerPoll = callback; return 1;}},
+  clearTimeout: () => undefined,
+  Date,
+  console: {{error: () => undefined}},
+}};
+vm.createContext(sandbox);
+vm.runInContext(tracker + '\\n' + runner, sandbox);
+(async () => {{
+  await sandbox.reattachInvestigation();
+  const firstStored = stored.get('xdptdr_enrichment_job_ids_v1') || '[]';
+  const mainPoll = timerCallbacks.get('reattachInvestigate');
+  await mainPoll();
+  await new Promise(resolve => setImmediate(resolve));
+  const runningBeforeTerminal = lastProgress && lastProgress.jobs && lastProgress.jobs.some(job => job.id === {json.dumps(job_id)} && job.tracked_enrichment_status === 'running');
+  const storedWhileRunning = JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]');
+  await mainPoll();
+  if (trackerPoll) await trackerPoll();
+  const storedAfterTerminal = JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]');
+  const job = lastProgress && lastProgress.jobs && lastProgress.jobs.find(item => item.id === {json.dumps(job_id)});
+  globalThis.__result = {{
+    main_poll_count: mainPollCount,
+    job_poll_count: jobPollCount,
+    id_recovered_after_empty_first_status: mainPollCount >= 2 && storedWhileRunning.includes({json.dumps(job_id)}),
+    only_opaque_id_persisted: storedWhileRunning.length === 1 && storedWhileRunning[0] === {json.dumps(job_id)} && !firstStored.includes('SYNTHETIC'),
+    running_observed_before_terminal: !!runningBeforeTerminal,
+    terminal_complete_observed: !!job && job.tracked_enrichment_status === 'complete',
+    storage_cleared_after_terminal: !storedAfterTerminal.includes({json.dumps(job_id)}),
+    main_monitor_stopped: !timerCallbacks.has('reattachInvestigate'),
+    no_unexpected_api_call: apiCalls.every(path => path === '/api/investigate/status' || path === '/api/investigate/status?job_id=' + encodeURIComponent({json.dumps(job_id)})),
+  }};
+}})().then(() => process.stdout.write(JSON.stringify(globalThis.__result))).catch(error => {{
+  process.stderr.write(error && error.stack ? error.stack : String(error));
+  process.exitCode = 1;
+}});
+"""
+        completed = subprocess.run(
+            ["node", "-e", script],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertTrue(result["id_recovered_after_empty_first_status"], result)
+        self.assertTrue(result["only_opaque_id_persisted"], result)
+        self.assertTrue(result["running_observed_before_terminal"], result)
+        self.assertTrue(result["terminal_complete_observed"], result)
+        self.assertTrue(result["storage_cleared_after_terminal"], result)
+        self.assertTrue(result["main_monitor_stopped"], result)
+        self.assertTrue(result["no_unexpected_api_call"], result)
+
     def test_enrichment_resume_storage_contains_only_bounded_opaque_ids(self):
         runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
         tracking_paths = sorted((HUB_DIR / "static" / "js").glob("*enrichment-tracking.js"))

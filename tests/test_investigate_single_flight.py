@@ -130,6 +130,132 @@ class TestInvestigateSingleFlight(unittest.TestCase):
         self.assertEqual(sent["payload"]["status"]["target"], "cible status")
         app._investigate_end(ok=True)
 
+    def test_reload_during_active_post_reattaches_opaque_enrichment_job_until_terminal(self):
+        """The no-ID legacy status route exposes only the active job token for reload recovery."""
+        app = self.app
+        registry = app._ENRICHMENT_JOB_REGISTRY
+        worker_started = threading.Event()
+        allow_worker_to_finish = threading.Event()
+        post_paused = threading.Event()
+        allow_post_to_finish = threading.Event()
+        callback_finished = threading.Event()
+        post_handler = None
+        post_errors = []
+        original_perform = app.perform_investigation
+        original_finish = registry.finish
+
+        def finish_and_signal(*args, **kwargs):
+            result = original_finish(*args, **kwargs)
+            callback_finished.set()
+            return result
+
+        def blocked_worker():
+            worker_started.set()
+            allow_worker_to_finish.wait(timeout=3)
+
+        def synthetic_perform_investigation(**kwargs):
+            job_id = kwargs["enrichment_job_id"]
+            self.assertTrue(app._start_tracked_background(job_id, "person_enrich", blocked_worker))
+            self.assertTrue(app.seal_enrichment_job(job_id))
+            post_paused.set()
+            allow_post_to_finish.wait(timeout=3)
+            return {
+                "ok": True,
+                "investigation": {"id": "SYNTHETIC_INVESTIGATION_MARKER", "target": "SYNTHETIC_TARGET_MARKER"},
+            }
+
+        class FakePostHandler(app.HubHandler):
+            def _send_json(self, payload, status=200):
+                self.sent = {"payload": payload, "status": status}
+
+            def _read_json_body(self):
+                return {
+                    "target": "SYNTHETIC_TARGET_MARKER",
+                    "run_searxng": False,
+                    "run_external_enrichments": False,
+                    "auto_archive": False,
+                    "auto_forensics": False,
+                }
+
+        def run_post():
+            try:
+                post_handler.path = "/api/investigate"
+                post_handler.do_POST()
+            except Exception as exc:  # surfaced to the test thread after cleanup
+                post_errors.append(type(exc).__name__)
+
+        registry.finish = finish_and_signal
+        app.perform_investigation = synthetic_perform_investigation
+        try:
+            post_handler = FakePostHandler.__new__(FakePostHandler)
+            post_handler.headers = dict(LOCAL_TEST_HEADERS)
+            post_handler.sent = {}
+            post_thread = threading.Thread(target=run_post, daemon=True)
+            post_thread.start()
+            self.assertTrue(post_paused.wait(timeout=2), "synthetic POST did not reach its paused stage")
+            self.assertTrue(worker_started.wait(timeout=2), "synthetic enrichment worker did not start")
+
+            # Simulate a reload while the POST response is still pending. The legacy GET has no job_id.
+            during_post = self._status_handler("/api/investigate/status")
+            during_post.do_GET()
+            initial_status = during_post.sent["payload"]["status"]
+            job_id = initial_status.get("enrichment_job_id")
+            self.assertTrue(initial_status["running"])
+            self.assertIsInstance(job_id, str)
+            self.assertRegex(job_id, r"^[A-Za-z0-9_-]{8,64}$")
+            self.assertEqual(set(initial_status) - {"enrichment_job_id"}, {
+                "running", "target", "inv_id", "started_at", "finished_at", "ok", "error",
+            })
+
+            # A reloaded client can use the opaque token to recover the real worker state.
+            running = self._status_handler(f"/api/investigate/status?job_id={job_id}")
+            running.do_GET()
+            self.assertEqual(running.sent["payload"]["tracked_enrichment_status"], "running")
+            self.assertEqual(running.sent["payload"]["enrichment_tasks"][0]["status"], "running")
+
+            allow_post_to_finish.set()
+            post_thread.join(timeout=2)
+            self.assertFalse(post_thread.is_alive(), "synthetic POST did not finish")
+            self.assertEqual(post_errors, [])
+            self.assertEqual(post_handler.sent["status"], 200)
+            # The main search may finish before enrichments; keep the token available for a later reload.
+            after_post = self._status_handler("/api/investigate/status")
+            after_post.do_GET()
+            self.assertFalse(after_post.sent["payload"]["status"]["running"])
+            self.assertEqual(after_post.sent["payload"]["status"].get("enrichment_job_id"), job_id)
+
+            allow_worker_to_finish.set()
+            self.assertTrue(callback_finished.wait(timeout=2), "tracked callback did not reach terminal state")
+            completed = self._status_handler(f"/api/investigate/status?job_id={job_id}")
+            completed.do_GET()
+            self.assertEqual(completed.sent["payload"]["tracked_enrichment_status"], "complete")
+            self.assertEqual(completed.sent["payload"]["enrichment_tasks"][0]["status"], "complete")
+
+            terminal_status = self._status_handler("/api/investigate/status")
+            terminal_status.do_GET()
+            self.assertNotIn("enrichment_job_id", terminal_status.sent["payload"]["status"])
+            serialized = json.dumps({
+                "legacy": initial_status,
+                "job": running.sent["payload"],
+            })
+            self.assertNotIn("SYNTHETIC_TARGET_MARKER", serialized)
+            self.assertNotIn("SYNTHETIC_INVESTIGATION_MARKER", serialized)
+            self.assertNotIn("query", serialized.lower())
+            self.assertNotIn("contact", serialized.lower())
+        finally:
+            allow_post_to_finish.set()
+            allow_worker_to_finish.set()
+            app.perform_investigation = original_perform
+            registry.finish = original_finish
+            if post_handler is not None:
+                # Ensure a failing assertion cannot leave the single-flight lock held.
+                if 'post_thread' in locals():
+                    post_thread.join(timeout=1)
+            try:
+                app._INVESTIGATE_LOCK.release()
+            except RuntimeError:
+                pass
+
     def test_enrichment_status_waits_for_actual_worker_callback(self):
         registry = self.app._ENRICHMENT_JOB_REGISTRY
         job_id = registry.create()
