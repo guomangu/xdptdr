@@ -433,24 +433,84 @@ class _FilteredProxyHandler(BaseHTTPRequestHandler):
 
 
 class FilteringProxy:
-    """Context manager for an ephemeral loopback proxy that filters every URL."""
+    """Context manager for a URL-filtering proxy.
 
-    def __init__(self, *, allow_onion=False, tor_host="127.0.0.1", tor_port=9050):
-        self.server = _FilteredProxyServer(("127.0.0.1", 0), _FilteredProxyHandler)
+    By default the proxy binds to an ephemeral loopback port. Callers that need
+    a stable endpoint may select a bind address and port explicitly.
+    """
+
+    def __init__(
+        self,
+        *,
+        allow_onion=False,
+        tor_host="127.0.0.1",
+        tor_port=9050,
+        bind_host="127.0.0.1",
+        bind_port=0,
+    ):
+        bind_host = str(bind_host).strip()
+        if not bind_host:
+            raise ValueError("L’adresse d’écoute du proxy ne peut pas être vide.")
+        raw_bind_port = str(bind_port)
+        if isinstance(bind_port, bool) or not raw_bind_port.isascii() or not raw_bind_port.isdecimal():
+            raise ValueError("Le port d’écoute du proxy doit être un entier entre 0 et 65535.")
+        bind_port = int(raw_bind_port)
+        if not 0 <= bind_port <= 65535:
+            raise ValueError("Le port d’écoute du proxy doit être un entier entre 0 et 65535.")
+
+        self.server = _FilteredProxyServer((bind_host, bind_port), _FilteredProxyHandler)
         self.server.allow_onion = bool(allow_onion)
         self.server.tor_host = str(tor_host)
         self.server.tor_port = int(tor_port)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True, name="url-filter-proxy")
+        self._started = False
+        self._closed = False
+
+    @property
+    def host(self):
+        return str(self.server.server_address[0])
 
     @property
     def port(self):
         return int(self.server.server_address[1])
 
-    def __enter__(self):
-        self.thread.start()
+    @property
+    def url(self):
+        host = self.host
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"http://{host}:{self.port}"
+
+    def start(self):
+        if self._closed:
+            raise RuntimeError("Le proxy filtrant est déjà fermé.")
+        if self._started:
+            return self
+        try:
+            self.thread.start()
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
+        self._started = True
         return self
 
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._started:
+                self.server.shutdown()
+        finally:
+            self.server.server_close()
+            if self.thread.ident is not None:
+                self.thread.join()
+
+    def __enter__(self):
+        return self.start()
+
     def __exit__(self, exc_type, exc, tb):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2.0)
+        self.close()

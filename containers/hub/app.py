@@ -13,7 +13,6 @@ import re
 import secrets
 import signal
 import stat
-import sys
 import threading
 import time
 import urllib.error
@@ -43,6 +42,7 @@ import taxonomy
 import tree_engine
 import vault
 import webcheck
+from common import url_security
 from enrichment_jobs import EnrichmentJobRegistry
 
 # Ré-export des connecteurs Deep Web V2.1 / V2.4 pour cohérence d'API
@@ -4441,15 +4441,74 @@ class HubHandler(BaseHTTPRequestHandler):
         print(f"[osint-hub] HTTP method={method} status={status}", flush=True)
 
 
+def _start_archivebox_filter_proxy():
+    """Bind and start the local egress filter before exposing the Hub port."""
+    bind_host = os.environ.get("ARCHIVEBOX_PROXY_HOST", "127.0.0.1").strip()
+    raw_bind_port = os.environ.get("ARCHIVEBOX_PROXY_PORT", "8096").strip()
+    if not bind_host:
+        raise ValueError("ARCHIVEBOX_PROXY_HOST ne peut pas être vide.")
+    if not raw_bind_port.isascii() or not raw_bind_port.isdecimal():
+        raise ValueError("ARCHIVEBOX_PROXY_PORT doit être un entier entre 1 et 65535.")
+    bind_port = int(raw_bind_port)
+    if not 1 <= bind_port <= 65535:
+        raise ValueError("ARCHIVEBOX_PROXY_PORT doit être un entier entre 1 et 65535.")
+
+    proxy = url_security.FilteringProxy(bind_host=bind_host, bind_port=bind_port)
+    try:
+        return proxy.start()
+    except BaseException:
+        proxy.close()
+        raise
+
+
+def _run_hub_server(*, http_server_factory=ThreadingHTTPServer):
+    """Start the egress filter first, then serve the Hub until a signal arrives."""
+    proxy = _start_archivebox_filter_proxy()
+    server = None
+    shutdown_thread = None
+    original_handlers = {}
+    shutdown_requested = threading.Event()
+    try:
+        initialize_runtime_storage()
+        server = http_server_factory(("0.0.0.0", HUB_PORT), HubHandler)
+
+        def _handle_shutdown(signum, frame):
+            nonlocal shutdown_thread
+            if shutdown_requested.is_set():
+                return
+            shutdown_requested.set()
+            signal_name = "SIGTERM" if signum == signal.SIGTERM else "SIGINT"
+            print(f"[osint-hub] Arrêt propre ({signal_name}).", flush=True)
+            # BaseServer.shutdown() waits for serve_forever() to exit, so it
+            # must run outside that loop's thread (the main thread here).
+            shutdown_thread = threading.Thread(
+                target=server.shutdown,
+                name="hub-http-shutdown",
+                daemon=True,
+            )
+            shutdown_thread.start()
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            original_handlers[signum] = signal.signal(signum, _handle_shutdown)
+
+        print(f"[osint-hub] Filtering proxy listening on {proxy.url}", flush=True)
+        print(f"[osint-hub] Command Center listening on 0.0.0.0:{HUB_PORT}", flush=True)
+        server.serve_forever()
+    finally:
+        try:
+            for signum, handler in original_handlers.items():
+                signal.signal(signum, handler)
+        finally:
+            try:
+                if server is not None:
+                    server.server_close()
+            finally:
+                try:
+                    if shutdown_thread is not None:
+                        shutdown_thread.join()
+                finally:
+                    proxy.close()
+
+
 if __name__ == "__main__":
-    def _handle_sigterm(signum, frame):
-        print("[osint-hub] Arrêt propre (SIGTERM).", flush=True)
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, _handle_sigterm)
-    signal.signal(signal.SIGINT, _handle_sigterm)
-
-    initialize_runtime_storage()
-    server = ThreadingHTTPServer(("0.0.0.0", HUB_PORT), HubHandler)
-    print(f"[osint-hub] Command Center listening on 0.0.0.0:{HUB_PORT}", flush=True)
-    server.serve_forever()
+    _run_hub_server()
