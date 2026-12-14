@@ -122,6 +122,10 @@ _ENRICHMENT_JOB_REGISTRY = EnrichmentJobRegistry()
 _ACTION_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="osint-act")
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_ACTIONS = set()
+_ORCID_OAUTH_LOCK = threading.Lock()
+_ORCID_OAUTH_TOKEN = ""
+_ORCID_OAUTH_EXPIRES_AT = 0.0
+_ORCID_OAUTH_CLIENT_ID = ""
 _SUPPORTED_ACTIONS = frozenset({
     "pivot_entity", "archive_url", "enrich_deep", "webcheck",
     "socmint", "forensics", "triage_set", "triage_reject_source",
@@ -1823,149 +1827,493 @@ def enrich_email_gravatar(email, inv_id="", target=""):
     return to_store
 
 
+def _person_name_tokens(value):
+    normalized = taxonomy.normalize_text(value)
+    return [token for token in re.split(r"[^a-z0-9]+", normalized) if token]
+
+
+def _target_person_tokens(target_spec):
+    spec = target_spec if isinstance(target_spec, dict) else {}
+    tokens = spec.get("core_tokens") or _person_name_tokens(spec.get("core_entity") or "")
+    return [taxonomy.normalize_text(token) for token in tokens if taxonomy.normalize_text(token)]
+
+
+def _exact_person_name_match(given_names, family_names, target_tokens):
+    """Require exact token equality across given and family names; no initials/fuzzy match."""
+    given = _person_name_tokens(given_names)
+    family = _person_name_tokens(family_names)
+    if not given or not family or len(target_tokens) < 2:
+        return False
+    return sorted(given + family) == sorted(_person_name_tokens(" ".join(target_tokens)))
+
+
+def _person_name_filter_pairs(target_tokens):
+    """The target parser preserves token order but users may enter surname first."""
+    if len(target_tokens) < 2:
+        return []
+    first, second = target_tokens[0], " ".join(target_tokens[1:])
+    pairs = [(first, second)]
+    if first != second:
+        pairs.append((second, first))
+    return pairs[:2]
+
+
+def _birth_month(value):
+    text = str(value or "").strip()
+    iso = re.search(r"\b((?:19|20)\d{2})-(0[1-9]|1[0-2])(?:-\d{2})?\b", text)
+    if iso:
+        return f"{iso.group(1)}-{iso.group(2)}"
+    french = re.search(r"\b\d{1,2}/(0?[1-9]|1[0-2])/((?:19|20)\d{2})\b", text)
+    if french:
+        return f"{french.group(2)}-{int(french.group(1)):02d}"
+    return ""
+
+
+def _target_birth_month(target_spec):
+    spec = target_spec if isinstance(target_spec, dict) else {}
+    value = spec.get("birth_date") or next(iter(spec.get("birth_dates") or []), "")
+    return _birth_month(value)
+
+
+_ORG_LEGAL_FORM_RE = re.compile(
+    r"\b(?:SASU?|SARL|EURL|SA|SCI|SCM|SCP|SELARL|SELAS|SELAFA|SNC|SCS|SCA|GIE|SCOP|SCIC|EIRL|EARL|GAEC|SCEA|"
+    r"association(?:\s+loi\s+1901)?|fondation|mutuelle|coop[eé]rative|syndicat|"
+    r"entreprise\s+individuelle|entrepreneur\s+individuel|micro-entreprise|auto-entrepreneur|"
+    r"e\s*tablissement\s+public|établissement\s+public)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_organization_target(spec):
+    explicit_org_kinds = {"organization", "organisation", "company", "business", "org", "entreprise", "societe", "société"}
+    person_hint = any(
+        str(spec.get(field) or "").strip().lower() in {"person", "individual", "human", "personne"}
+        for field in ("entity_type", "target_type", "subject_type")
+    )
+    kind = str(spec.get("kind") or "").strip().lower()
+    if person_hint or (kind == "person" and _target_birth_month(spec)):
+        return False
+    for field in ("kind", "entity_type", "target_type", "subject_type"):
+        value = str(spec.get(field) or "").strip().lower()
+        if value in explicit_org_kinds:
+            return True
+    explicit_company_name = str(spec.get("organization_name") or spec.get("company_name") or "").strip()
+    if explicit_company_name and _ORG_LEGAL_FORM_RE.search(explicit_company_name):
+        return True
+    core = str(spec.get("core_entity") or "").strip()
+    if _ORG_LEGAL_FORM_RE.search(core):
+        return True
+    raw = str(spec.get("raw") or "").strip()
+    if _ORG_LEGAL_FORM_RE.match(raw):
+        return True
+    if core:
+        normalized_raw = taxonomy.normalize_text(raw)
+        normalized_core = taxonomy.normalize_text(core)
+        if normalized_raw.startswith(normalized_core):
+            suffix = normalized_raw[len(normalized_core):].lstrip(" ,;:-")
+            if _ORG_LEGAL_FORM_RE.match(suffix):
+                return True
+    if spec.get("siren") or spec.get("siret"):
+        return True
+    return bool(re.match(r"^SIRE[NT]\s*[:#]?\s*\d{9}(?:\d{5})?\b", raw, re.IGNORECASE))
+
+
+def _organization_query_name(spec, fallback):
+    explicit_name = str(spec.get("organization_name") or spec.get("company_name") or "").strip()
+    if explicit_name:
+        return explicit_name
+    raw = str(spec.get("raw") or "").strip()
+    legal_form = _ORG_LEGAL_FORM_RE.search(raw)
+    if legal_form:
+        if legal_form.start() == 0:
+            # Keep the company name after leading forms such as "SARL Exemple".
+            return raw
+        return raw[:legal_form.end()].strip(" ,;:-")
+    return str(fallback or "").strip()
+
+
+def _get_orcid_oauth_token(client_id, client_secret):
+    """Fetch/cache a public-read token in process memory only; never expose provider errors."""
+    global _ORCID_OAUTH_TOKEN, _ORCID_OAUTH_EXPIRES_AT, _ORCID_OAUTH_CLIENT_ID
+    now = time.monotonic()
+    with _ORCID_OAUTH_LOCK:
+        if (
+            _ORCID_OAUTH_TOKEN
+            and _ORCID_OAUTH_CLIENT_ID == client_id
+            and _ORCID_OAUTH_EXPIRES_AT > now + 15
+        ):
+            return _ORCID_OAUTH_TOKEN
+
+        body = urllib.parse.urlencode({
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "grant_type": "client_credentials",
+            "scope": "/read-public",
+        }).encode("ascii")
+        response = http_json(
+            "https://orcid.org/oauth/token",
+            method="POST",
+            data=body,
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            timeout=8,
+            follow_redirects=False,
+        )
+        payload = response.get("json") if response.get("ok") else None
+        if not isinstance(payload, dict):
+            _ORCID_OAUTH_TOKEN = ""
+            _ORCID_OAUTH_EXPIRES_AT = 0.0
+            _ORCID_OAUTH_CLIENT_ID = ""
+            return ""
+        token = str(payload.get("access_token") or "").strip()
+        token_type = str(payload.get("token_type") or "Bearer").strip().lower()
+        scope = str(payload.get("scope") or "/read-public").strip()
+        try:
+            expires_in = float(payload.get("expires_in") or 0)
+        except (TypeError, ValueError):
+            expires_in = 0
+        if not token or token_type != "bearer" or scope != "/read-public" or expires_in <= 15:
+            _ORCID_OAUTH_TOKEN = ""
+            _ORCID_OAUTH_EXPIRES_AT = 0.0
+            _ORCID_OAUTH_CLIENT_ID = ""
+            return ""
+        _ORCID_OAUTH_TOKEN = token
+        _ORCID_OAUTH_EXPIRES_AT = now + expires_in
+        _ORCID_OAUTH_CLIENT_ID = client_id
+        return token
+
+
+def _orcid_unavailable():
+    log_activity("orcid", "ORCID indisponible (configuration OAuth ou service non disponible).", level="warn")
+
+
+def _finding_id_for_source(inv_id, source, url, engine):
+    """Resolve the exact non-root source row required for candidate-contact provenance."""
+    if not inv_id:
+        return ""
+    vault.init_db()
+    with vault._DB_LOCK:
+        conn = vault._connect()
+        try:
+            row = conn.execute(
+                """SELECT id FROM findings
+                   WHERE inv_id = ? AND source = ? AND url = ? AND engine = ?
+                     AND LOWER(source) != 'target_root'
+                   ORDER BY created_at DESC LIMIT 1""",
+                (str(inv_id), source, url, engine),
+            ).fetchone()
+            return str(row["id"]) if row else ""
+        finally:
+            conn.close()
+
+
+def _opendata_search(filters, inv_id):
+    """Use a v2 cache keyed by the complete query/filter set, never the legacy generic cache."""
+    engine = "opendata-gouv:v2"
+    cache_key = json.dumps(filters, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    try:
+        cached = vault.get_cached_call(engine, cache_key, inv_id=inv_id or None)
+    except Exception:
+        cached = None
+    if isinstance(cached, dict) and isinstance(cached.get("results"), list):
+        return [row for row in cached["results"] if isinstance(row, dict)]
+
+    url = "https://recherche-entreprises.api.gouv.fr/search?" + urllib.parse.urlencode(filters)
+    response = http_json(url, timeout=8)
+    payload = response.get("json") if response.get("ok") else None
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+        return []
+    results = [row for row in payload["results"] if isinstance(row, dict)]
+    cache_results = []
+    for company in results:
+        safe_company = dict(company)
+        directors = company.get("dirigeants")
+        if isinstance(directors, list):
+            safe_directors = []
+            for director in directors:
+                if not isinstance(director, dict):
+                    continue
+                safe_director = dict(director)
+                birth_month = _birth_month(safe_director.get("date_de_naissance"))
+                if birth_month:
+                    safe_director["date_de_naissance"] = birth_month
+                else:
+                    safe_director.pop("date_de_naissance", None)
+                safe_directors.append(safe_director)
+            safe_company["dirigeants"] = safe_directors
+        cache_results.append(safe_company)
+    try:
+        vault.put_cached_call(engine, {"ok": True, "results": cache_results}, len(cache_results), cache_key, inv_id=inv_id or None)
+    except Exception:
+        pass
+    return results
+
+
 def query_opendata_gouv_entreprises(target_spec, inv_id):
-    """
-    P5 — Connecteur Open Data Entreprises (recherche-entreprises.api.gouv.fr, 100 % stdlib).
-    Extrait dirigeants, qualité, SIREN, NAF, commune et corrobore lieu/année de naissance.
-    """
-    core = (target_spec or {}).get("core_entity", "").strip()
+    """Find company candidates; only a name and a matching birth month confirm a mandate link."""
+    spec = target_spec if isinstance(target_spec, dict) else {}
+    core = str(spec.get("core_entity") or spec.get("organization_name") or spec.get("company_name") or "").strip()
     if not core:
         return 0
-    cached = vault.get_cached_call("opendata-gouv", core, inv_id=inv_id or None)
-    results = None
-    if cached is not None:
-        results = cached.get("results") or []
-    else:
-        url = f"https://recherche-entreprises.api.gouv.fr/search?q={urllib.parse.quote(core)}&per_page=5"
-        res = http_json(url, timeout=8)
-        if res["ok"] and isinstance(res["json"], dict):
-            results = res["json"].get("results") or []
-            vault.put_cached_call("opendata-gouv", {"ok": True, "results": results}, len(results), core, inv_id=inv_id or None)
-    if not results:
+    kind = str(spec.get("kind") or "").strip().lower()
+    person_hint = any(
+        str(spec.get(field) or "").strip().lower() in {"person", "individual", "human", "personne"}
+        for field in ("entity_type", "target_type", "subject_type")
+    )
+    explicit_person = person_hint or (kind == "person" and bool(_target_birth_month(spec)))
+    explicit_org = not explicit_person and (
+        _is_organization_target(spec) or bool(spec.get("organization_name") or spec.get("company_name"))
+    )
+    is_person = explicit_person or (kind == "person" and not explicit_org)
+    if not is_person and not explicit_org and kind in {"domain", "email", "phone", "ip", "username"}:
         return 0
 
-    t_locs = {taxonomy.normalize_text(x) for x in (target_spec.get("locations") or [])}
-    t_years = set(target_spec.get("years") or [])
-    core_tokens = target_spec.get("core_tokens") or []
+    query_specs = []
+    target_tokens = _target_person_tokens(spec) if is_person else []
+    if is_person:
+        if len(target_tokens) < 2:
+            return 0
+        birth_month = _target_birth_month(spec)
+        for given_names, family_name in _person_name_filter_pairs(target_tokens):
+            filters = {
+                "q": core,
+                "nom_personne": family_name,
+                "prenoms_personne": given_names,
+                "type_personne": "dirigeant",
+                "per_page": 5,
+            }
+            if birth_month:
+                filters["date_naissance_personne_min"] = birth_month
+                filters["date_naissance_personne_max"] = birth_month
+            query_specs.append(filters)
+    else:
+        company_name = _organization_query_name(spec, core)
+        query_specs.append({"q": company_name, "per_page": 5})
+
+    results_by_siren = {}
+    for filters in query_specs:
+        for company in _opendata_search(filters, inv_id):
+            siren = str(company.get("siren") or "").strip()
+            if not siren:
+                continue
+            existing = results_by_siren.get(siren)
+            if existing is None:
+                results_by_siren[siren] = company
+            elif not existing.get("dirigeants") and company.get("dirigeants"):
+                results_by_siren[siren] = company
+
     to_store = []
-
-    for ent in results[:5]:
-        siren = str(ent.get("siren") or "").strip()
-        nom_ent = str(ent.get("nom_complet") or ent.get("nom_raison_sociale") or "").strip()
-        naf = str(ent.get("activite_principale") or "").strip()
-        siege = ent.get("siege") or {}
-        commune = str(siege.get("libelle_commune") or "").strip()
-        cp = str(siege.get("code_postal") or "").strip()
-        dirigeants = ent.get("dirigeants") or []
-
-        matched_dir = None
-        for d in dirigeants:
-            d_nom = taxonomy.normalize_text(f"{d.get('prenoms', '')} {d.get('nom', '')}")
-            if core_tokens and all(tok in d_nom for tok in core_tokens):
-                matched_dir = d
+    for company in results_by_siren.values():
+        siren = str(company.get("siren") or "").strip()
+        company_name = str(company.get("nom_complet") or company.get("nom_raison_sociale") or "").strip()
+        if not company_name:
+            continue
+        matched_director = None
+        confirmed_mandate = False
+        if is_person:
+            for director in company.get("dirigeants") or []:
+                if not isinstance(director, dict) or not _exact_person_name_match(
+                    director.get("prenoms"), director.get("nom"), target_tokens
+                ):
+                    continue
+                director_birth_month = _birth_month(director.get("date_de_naissance"))
+                target_birth_month = _target_birth_month(spec)
+                if target_birth_month and director_birth_month and director_birth_month != target_birth_month:
+                    # A known conflict is evidence against this candidate.
+                    continue
+                matched_director = director
+                confirmed_mandate = bool(target_birth_month and director_birth_month == target_birth_month)
                 break
+            if matched_director is None:
+                continue
 
-        dir_info = ""
-        birth_match = False
-        if matched_dir:
-            qualite = str(matched_dir.get("qualite") or "Dirigeant").strip()
-            ddn = str(matched_dir.get("date_de_naissance") or "").strip()
-            dir_info = f"{qualite} : {matched_dir.get('prenoms', '')} {matched_dir.get('nom', '')}" + (f" (né(e) {ddn})" if ddn else "")
-            if ddn and any(y in ddn for y in t_years):
-                birth_match = True
-
-        loc_match = bool(commune and taxonomy.normalize_text(commune) in t_locs)
-        conf = 0.95 if (matched_dir and (loc_match or birth_match)) else (0.86 if matched_dir else 0.65)
-        snippet = " | ".join(p for p in (dir_info, f"SIREN: {siren}", f"NAF: {naf}", f"Siège: {cp} {commune}".strip()) if p)
+        seat = company.get("siege") if isinstance(company.get("siege"), dict) else {}
+        commune = str(seat.get("libelle_commune") or "").strip()
+        postal_code = str(seat.get("code_postal") or "").strip()
+        activity = str(company.get("activite_principale") or "").strip()
+        director_text = ""
+        if matched_director:
+            director_name = " ".join(str(matched_director.get(k) or "").strip() for k in ("prenoms", "nom")).strip()
+            role = str(matched_director.get("qualite") or "Mandataire").strip()
+            director_text = f"Mandataire déclaré : {director_name} ({role})"
+        snippets = [x for x in (
+            director_text,
+            f"SIREN : {siren}",
+            f"NAF : {activity}" if activity else "",
+            f"Siège : {postal_code} {commune}".strip() if postal_code or commune else "",
+        ) if x]
+        tags = ["src:opendata_gov", "domain:corporate_legal", "type:web_page"]
+        if confirmed_mandate:
+            tags.append("qual:corroborated")
+        else:
+            tags.append("qual:candidate")
+        title_prefix = "Mandat déclaré" if confirmed_mandate else "Société candidate (mandataire à vérifier)" if is_person else "Entreprise candidate"
         to_store.append({
-            "source": "opendata-gouv",
-            "title": f"Entreprise ({siren}) : {nom_ent}" + (f" — {commune}" if commune else ""),
-            "value": siren or nom_ent,
-            "url": f"https://annuaire-entreprises.data.gouv.fr/entreprise/{siren}" if siren else "",
-            "snippet": snippet[:950],
-            "engine": "api.gouv.fr",
-            "category": "identity" if matched_dir else "web",
-            "tags": ["src:opendata_gov", "domain:corporate_legal", "type:person_name" if matched_dir else "type:web_page", "qual:corroborated"],
-            "confidence": conf,
-            "relation_type": "AFFILIATED_WITH",
+            "source": "opendata-gouv-v2",
+            "title": f"{title_prefix} : {company_name}" + (f" ({siren})" if siren else ""),
+            "value": siren,
+            "url": f"https://annuaire-entreprises.data.gouv.fr/entreprise/{siren}",
+            "snippet": " | ".join(snippets)[:950],
+            "engine": "api.gouv.fr-v2",
+            "category": "web",
+            "tags": tags,
+            "confidence": 0.92 if confirmed_mandate else 0.58,
+            "relation_type": "AFFILIATED_WITH" if confirmed_mandate else "RELATED_SOURCE",
         })
 
-    if to_store:
-        stored = vault.store_findings(inv_id, target_spec.get("raw") or core, to_store)
-        if stored > 0:
-            log_activity("opendata", f"API Entreprises (gouv.fr) '{core}' -> +{stored} entité(s) juridique(s)")
-        return stored
-    return 0
+    if not to_store:
+        return 0
+    stored = vault.store_findings(inv_id, spec.get("raw") or core, to_store)
+    if stored > 0:
+        log_activity("opendata", f"API Entreprises : {stored} résultat(s) candidat(s) traité(s).")
+    return int(stored or 0)
 
 
 def query_orcid_public(target_spec, inv_id):
-    """
-    P5 — Connecteur Académique Open Data (ORCID public API v3.0, 100 % stdlib).
-    Extrait ORCID-ID, noms, institutions et e-mails académiques publics.
-    """
-    core = (target_spec or {}).get("core_entity", "").strip()
-    if not core:
+    """Search authenticated ORCID public data; keep profile and contacts as unconfirmed candidates."""
+    spec = target_spec if isinstance(target_spec, dict) else {}
+    if str(spec.get("kind") or "").strip().lower() != "person" or _is_organization_target(spec):
         return 0
-    cached = vault.get_cached_call("orcid", core, inv_id=inv_id or None)
-    items = None
-    if cached is not None:
-        items = cached.get("results") or []
+    core = str(spec.get("core_entity") or "").strip()
+    target_tokens = _target_person_tokens(spec)
+    if not core or len(target_tokens) < 2:
+        return 0
+
+    client_id = str(os.environ.get("ORCID_CLIENT_ID") or "").strip()
+    client_secret = str(os.environ.get("ORCID_CLIENT_SECRET") or "").strip()
+    if not client_id or not client_secret:
+        _orcid_unavailable()
+        return 0
+
+    token = _get_orcid_oauth_token(client_id, client_secret)
+    if not token:
+        _orcid_unavailable()
+        return 0
+
+    cache_filter = {
+        "target_kind": "person",
+        "query": core,
+        "name_tokens": sorted(target_tokens),
+    }
+    cache_key = json.dumps(cache_filter, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    cache_engine = "orcid:authenticated-v2"
+    try:
+        cached = vault.get_cached_call(cache_engine, cache_key, inv_id=inv_id or None)
+    except Exception:
+        cached = None
+    cached_hit = isinstance(cached, dict) and isinstance(cached.get("results"), list)
+    if cached_hit:
+        results = [row for row in cached["results"] if isinstance(row, dict)]
     else:
-        url = f"https://pub.orcid.org/v3.0/expanded-search/?q={urllib.parse.quote(core)}&rows=5"
-        res = http_json(url, headers={"Accept": "application/json"}, timeout=8)
-        if res["ok"] and isinstance(res["json"], dict):
-            items = res["json"].get("expanded-result") or []
-            vault.put_cached_call("orcid", {"ok": True, "results": items}, len(items), core, inv_id=inv_id or None)
-    if not items:
-        return 0
+        query = urllib.parse.urlencode({"q": core, "rows": 5})
+        response = http_json(
+            f"https://pub.orcid.org/v3.0/expanded-search/?{query}",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=8,
+            follow_redirects=False,
+        )
+        payload = response.get("json") if response.get("ok") else None
+        if not isinstance(payload, dict) or not isinstance(payload.get("expanded-result"), list):
+            _orcid_unavailable()
+            return 0
+        results = [row for row in payload["expanded-result"][:5] if isinstance(row, dict)]
 
-    to_store = []
-    for r in items[:5]:
-        oid = str(r.get("orcid-id") or "").strip()
-        if not oid:
+    profiles = []
+    seen_orcids = set()
+    for result in results[:5]:
+        oid = str(result.get("orcid-id") or "").strip()
+        if not re.fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", oid, flags=re.IGNORECASE) or oid in seen_orcids:
             continue
-        given = str(r.get("given-names") or "").strip()
-        family = str(r.get("family-names") or "").strip()
-        full_name = f"{given} {family}".strip() or core
-        insts = [str(i).strip() for i in (r.get("institution-name") or []) if i]
-        emails = [str(e).strip().lower() for e in (r.get("email") or []) if e]
-        snippet = " | ".join(p for p in (
-            f"ORCID: {oid}",
-            f"Institutions: {', '.join(insts[:4])}" if insts else "",
-            f"Emails: {', '.join(emails[:3])}" if emails else "",
-        ) if p)
-        to_store.append({
-            "source": "orcid",
-            "title": f"Chercheur ORCID : {full_name}" + (f" ({insts[0]})" if insts else ""),
-            "value": oid,
-            "url": f"https://orcid.org/{oid}",
-            "snippet": snippet[:950],
-            "engine": "orcid-v3",
-            "category": "identity",
-            "tags": ["src:orcid", "domain:identity_civil", "type:person_name"],
-            "confidence": 0.85,
-            "relation_type": "AFFILIATED_WITH",
+        given_names = str(result.get("given-names") or "").strip()
+        family_names = str(result.get("family-names") or "").strip()
+        if not _exact_person_name_match(given_names, family_names, target_tokens):
+            continue
+        seen_orcids.add(oid)
+        profile_url = f"https://orcid.org/{oid}"
+        email_values = result.get("email") or result.get("emails") or []
+        if isinstance(email_values, str):
+            email_values = [email_values]
+        profiles.append({
+            "oid": oid,
+            "given_names": given_names,
+            "family_names": family_names,
+            "profile_url": profile_url,
+            "emails": [
+                str(value).strip().lower()
+                for value in email_values
+                if isinstance(value, str) and taxonomy.EMAIL_RE.fullmatch(value.strip())
+            ][:10],
         })
-        for em in emails[:3]:
-            to_store.append({
-                "source": "orcid",
-                "title": f"E-mail académique ORCID : {em}",
-                "value": em,
-                "url": f"https://orcid.org/{oid}",
-                "snippet": f"E-mail public extrait du profil ORCID {oid} ({full_name})",
-                "engine": "orcid-v3",
-                "category": "contact",
-                "tags": ["src:orcid", "type:email", "domain:identity_civil"],
-                "confidence": 0.90,
-                "relation_type": "HAS_CONTACT",
-            })
 
-    if to_store:
-        stored = vault.store_findings(inv_id, target_spec.get("raw") or core, to_store)
-        if stored > 0:
-            log_activity("opendata", f"ORCID '{core}' -> +{stored} profil(s) académique(s)")
-        return stored
-    return 0
+    profile_findings = [{
+        "source": "orcid-authenticated",
+        "title": f"Profil ORCID candidat : {p['given_names']} {p['family_names']}",
+        "value": p["oid"],
+        "url": p["profile_url"],
+        "snippet": f"Profil ORCID public; concordance exacte des champs prénom et nom. ORCID : {p['oid']}.",
+        "engine": "orcid-authenticated-v2",
+        "category": "web",
+        "tags": ["src:orcid", "type:person_name", "qual:candidate"],
+        "confidence": 0.58,
+        "relation_type": "RELATED_SOURCE",
+    } for p in profiles]
+
+    stored_profiles = 0
+    if profile_findings:
+        stored_profiles = vault.store_findings(inv_id, spec.get("raw") or core, profile_findings)
+
+    contact_candidates = []
+    total_emails = 0
+    for profile in profiles:
+        if not profile["emails"]:
+            continue
+        profile_emails = list(dict.fromkeys(profile["emails"]))
+        total_emails += len(profile_emails)
+        finding_id = _finding_id_for_source(
+            inv_id, "orcid-authenticated", profile["profile_url"], "orcid-authenticated-v2"
+        )
+        if not finding_id:
+            continue
+        for email in profile_emails:
+            contact_candidates.append({
+                "entity_type": "type:email",
+                "value_raw": email,
+                "value_norm": email,
+                "source_url": profile["profile_url"],
+                "finding_id": finding_id,
+                "engine": "orcid-authenticated-v2",
+                "source": "orcid-authenticated",
+                "title": "E-mail candidat issu d’un profil ORCID",
+                "snippet_ctx": "Contact public à vérifier indépendamment du profil et de son identité.",
+                "identity_match": "candidate_match",
+            })
+    candidates_stored = vault.store_identity_contact_candidates(inv_id, contact_candidates) if contact_candidates else []
+
+    if not cached_hit:
+        # Cache the profile metadata without emails; contact values live only in the review table.
+        safe_results = []
+        for result in results[:5]:
+            if not isinstance(result, dict):
+                continue
+            safe_results.append({
+                key: result[key]
+                for key in ("orcid-id", "given-names", "family-names")
+                if key in result
+            })
+        if len(candidates_stored) == total_emails:
+            try:
+                vault.put_cached_call(
+                    cache_engine, {"ok": True, "results": safe_results}, len(safe_results),
+                    cache_key, inv_id=inv_id or None,
+                )
+            except Exception:
+                pass
+
+    if profiles and stored_profiles:
+        log_activity("orcid", f"ORCID : {stored_profiles} profil(s) candidat(s), {len(candidates_stored)} contact(s) à vérifier.")
+    return int(stored_profiles or 0)
 
 
 def run_person_enrichments_async(target_spec, inv_id, run_socmint=True, enrichment_job_id=None):
