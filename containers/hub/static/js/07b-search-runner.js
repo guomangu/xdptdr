@@ -391,7 +391,10 @@ function reattachEnrichmentJobFromMainStatus(status) {
   // tracker then owns running -> terminal polling and sessionStorage persistence.
   if (_trackedEnrichmentJobs.has(jobId) || _lastReattachedEnrichmentJobId === jobId) return;
   _lastReattachedEnrichmentJobId = jobId;
-  trackInvestigationEnrichment({enrichment_job_id: jobId, ok: true});
+  // The backend only exposes this ID while the job is active. Seed a
+  // nonterminal state so trackInvestigationEnrichment performs its first GET;
+  // a failed or expired lookup is changed to unknown by the tracker.
+  trackInvestigationEnrichment({enrichment_job_id: jobId, tracked_enrichment_status: 'pending'});
 }
 
 function pollInvestigateUntilDone() {
