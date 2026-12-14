@@ -201,10 +201,31 @@ async function pollAutoPivot(invId, enrichmentJobId = null) {
     return;
   }
   const st = res.status || {};
-  if (typeof updateInvestigationMonitorStatus === 'function') {
-    const rawState = String(st.status || st.state || '').toLowerCase();
-    const monitorStatus = st.running ? 'running' : ((res.ok === false || ['failed', 'error', 'aborted'].includes(rawState)) ? 'failed' : 'complete');
-    updateInvestigationMonitorStatus('autopivot', monitorStatus, enrichmentJobId);
+  const rawState = String(st.status || st.state || '').toLowerCase();
+  const failedStates = ['failed', 'error', 'aborted', 'cancelled', 'stopped'];
+  const completeStates = ['complete', 'completed', 'finished', 'done', 'success', 'succeeded'];
+  const monitorStatus = (st.error || failedStates.includes(rawState)) ? 'failed'
+    : (st.running === true ? 'running'
+      : (st.finished_at || completeStates.includes(rawState) ? 'complete' : 'unknown'));
+  if (typeof updateInvestigationMonitorStatus === 'function') updateInvestigationMonitorStatus('autopivot', monitorStatus, enrichmentJobId);
+  if (monitorStatus === 'unknown') {
+    const unknownBar = document.getElementById('autopivot-live-bar');
+    if (unknownBar) {
+      unknownBar.style.display = 'block';
+      unknownBar.textContent = 'État des recherches complémentaires inconnu — aucune fin n’est confirmée.';
+    }
+    setTimeout(() => pollAutoPivot(invId, enrichmentJobId), 2500);
+    return;
+  }
+  if (monitorStatus === 'failed') {
+    const failedBar = document.getElementById('autopivot-live-bar');
+    if (failedBar) {
+      failedBar.style.display = 'block';
+      failedBar.textContent = 'Les recherches complémentaires ont échoué.';
+    }
+    toast('Échec des recherches complémentaires.');
+    refreshActiveViews();
+    return;
   }
   const bar = document.getElementById('autopivot-live-bar');
   const added = st.findings_added || 0;
