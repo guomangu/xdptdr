@@ -504,6 +504,36 @@ class IdentityProviderAttributionTests(unittest.TestCase):
         relation_types = {edge.get("relation_type") for edge in self._edges(inv_id)}
         self.assertNotIn("AFFILIATED_WITH", relation_types)
 
+
+    def test_company_legal_form_prefix_keeps_full_name_in_query(self):
+        spec = self._person_spec("SARL Exemple")
+        inv_id = f"{SYNTHETIC_INV_PREFIX}company-prefix-sarl"
+        _, requests = self._run_enterprises(spec, inv_id, [])
+
+        self.assertEqual(len(requests), 1)
+        query = parse_qs(urlsplit(requests[0][0]).query)
+        self.assertEqual(query.get("q"), ["SARL Exemple"])
+        for person_filter in (
+            "nom_personne", "prenoms_personne", "date_naissance_personne_min",
+            "date_naissance_personne_max", "type_personne",
+        ):
+            self.assertNotIn(person_filter, query)
+
+    def test_siren_target_uses_full_identifier_query_without_person_filters(self):
+        spec = self._person_spec("SIREN 999999999")
+        spec["siren"] = "999999999"
+        inv_id = f"{SYNTHETIC_INV_PREFIX}siren-target"
+        _, requests = self._run_enterprises(spec, inv_id, [])
+
+        self.assertEqual(len(requests), 1)
+        query = parse_qs(urlsplit(requests[0][0]).query)
+        self.assertEqual([value.casefold() for value in query.get("q", [])], ["siren 999999999"])
+        for person_filter in (
+            "nom_personne", "prenoms_personne", "date_naissance_personne_min",
+            "date_naissance_personne_max", "type_personne",
+        ):
+            self.assertNotIn(person_filter, query)
+
     def test_ambiguous_text_target_uses_only_company_text_query(self):
         spec = self._person_spec("Synthetic ambiguous project")
         spec["kind"] = "keyword"
