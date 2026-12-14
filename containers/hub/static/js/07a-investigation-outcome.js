@@ -102,6 +102,8 @@ function renderInvestigationProgress(progress = {}) {
   const overallStatus = isNonFinal
     ? (allStates.includes('unknown') ? 'unknown' : (allStates.includes('running') ? 'running' : 'pending'))
     : (hasFailed ? 'failed' : 'complete');
+  const staleNote = summary.querySelector('.outcome-note');
+  if (staleNote) staleNote.remove();
   const signature = JSON.stringify({overallStatus, rows, jobStatuses});
   if (summary.dataset.enrichmentSignature === signature) return;
 
