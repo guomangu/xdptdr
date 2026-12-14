@@ -34,6 +34,15 @@ _SAFE_ERROR_KINDS = frozenset({
     "purge_result_invalid",
     "renderer_unavailable",
 })
+_SAFE_EXCEPTION_MARKERS = frozenset({
+    "ContactReviewFailure",
+    "PivotPlaybookFailure",
+    "PurgeIncomplete",
+    "PurgeResultInvalid",
+    "RendererUnavailable",
+    "StorageUnavailable",
+    "TrackingUnavailable",
+})
 
 
 def new_correlation_id():
@@ -70,11 +79,10 @@ def safe_http_route_group(path):
 
 def _safe_exception_class(exc):
     if isinstance(exc, str):
-        name = exc
-    else:
-        name = type(exc).__name__
+        return exc if exc in _SAFE_EXCEPTION_MARKERS else "InternalError"
+    name = type(exc).__name__
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name or ""):
-        return "Exception"
+        return "InternalError"
     return name
 
 

@@ -196,7 +196,8 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             status = 400
         else:
             safe_error = error_privacy.report_http_error(
-                "vault", "POST", "api.vault.contact_reviews", "ContactReviewFailure"
+                "vault", "POST", "api.vault.contact_reviews", "ContactReviewFailure",
+                error_kind="internal_error",
             )
             handler._send_json(safe_error, status=500)
             return True
