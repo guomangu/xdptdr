@@ -427,6 +427,9 @@ def run_job(body: dict) -> dict:
         "budget_used": 0,
         "results": [],
         "errors": [],
+        "cancel_requested": False,
+        "cancel_requested_at": "",
+        "active_operation": "",
         "cancelled": False,
     }
     with _JOBS_LOCK:
@@ -453,55 +456,164 @@ def _publish_job(job_id: str, event: str, data: dict) -> None:
         pass
 
 
+def _publish_job_locked(job_id: str, job: dict, event: str, data: dict) -> None:
+    """Publish a state-transition event while its job state is locked."""
+    try:
+        sse_bus.publish(
+            str(job.get("inv_id") or "_global"),
+            event,
+            {"job_id": job_id, **data},
+        )
+    except Exception:
+        pass
+
+
+def _job_cancel_requested(job_id: str) -> bool:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        return bool(job and (job.get("status") == "cancel_requested" or job.get("cancel_requested")))
+
+
+def _finish_cancelled_job(job_id: str, updates: dict = None) -> bool:
+    """Mark cancellation terminal only after the worker leaves its operations."""
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job or job.get("status") != "cancel_requested":
+            return False
+        if updates:
+            job.update(updates)
+        job["status"] = "cancelled"
+        job["cancelled"] = True
+        job["active_operation"] = ""
+        job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _publish_job_locked(job_id, job, "job.cancelled", {
+            "status": "cancelled",
+            "finished_at": job["finished_at"],
+            "results_count": job.get("results_count", 0),
+            "stored": job.get("stored", 0),
+            "ingested": job.get("ingested", 0),
+        })
+        return True
+
+
+def _finish_job_error(job_id: str, safe_error: str, correlation_id: str) -> bool:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job or job.get("status") in ("done", "cancelled", "error"):
+            return False
+        job["status"] = "error"
+        job["cancelled"] = False
+        job["active_operation"] = ""
+        if safe_error and safe_error not in job["errors"]:
+            job["errors"].append(safe_error)
+        job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        job["correlation_id"] = correlation_id
+        _publish_job_locked(job_id, job, "job.failed", {
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "correlation_id": correlation_id,
+        })
+        return True
+
+
 def _run_job(job_id: str) -> None:
+    cancel_before_start = False
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         if job is None:
             return
-        job["status"] = "running"
-    _publish_job(job_id, "job.started", {"query": job["query"], "entity_type": job["entity_type"], "connectors": job["connectors"]})
+        if job.get("status") in ("done", "cancelled", "error"):
+            return
+        if job.get("status") == "cancel_requested" or job.get("cancel_requested"):
+            cancel_before_start = True
+        else:
+            job["status"] = "running"
+            _publish_job_locked(job_id, job, "job.started", {
+                "query": job["query"],
+                "entity_type": job["entity_type"],
+                "connectors": job["connectors"],
+            })
+    if cancel_before_start:
+        _finish_cancelled_job(job_id)
+        return
+
     try:
         budget_used = 0
         all_results = []
         per_connector = {}
         wanted = job["connectors"]
+        if _job_cancel_requested(job_id):
+            _finish_cancelled_job(job_id)
+            return
         conns = connectors_registry.discover_connectors()
         if wanted:
             conns = [c for c in conns if c.name in wanted]
         else:
             conns = connectors_registry.get_connectors_for(job["entity_type"], keyless_only=False)
+        cancellation_error = None
         for conn in conns:
             with _JOBS_LOCK:
-                if _JOBS.get(job_id, {}).get("cancelled"):
+                current = _JOBS.get(job_id)
+                if not current or current.get("status") == "cancel_requested" or current.get("cancel_requested"):
                     break
-                if _JOBS[job_id]["budget_used"] >= job["max_budget"]:
+                if current["budget_used"] >= job["max_budget"]:
                     break
             route = opsec_router.route_for(job["query"], connector=conn.name)
-            _publish_job(job_id, "connector.started", {"connector": conn.name, "query": job["query"], "opsec_route": route["route"], "level": route["level"]})
+            # The locked state check and event define the start boundary. A
+            # cancellation accepted after this point lets this operation finish.
+            with _JOBS_LOCK:
+                current = _JOBS.get(job_id)
+                if not current or current.get("status") == "cancel_requested" or current.get("cancel_requested"):
+                    break
+                if current["budget_used"] >= job["max_budget"]:
+                    break
+                current["active_operation"] = conn.name
+                _publish_job_locked(job_id, current, "connector.started", {
+                    "connector": conn.name,
+                    "query": job["query"],
+                    "opsec_route": route["route"],
+                    "level": route["level"],
+                })
             started = time.time()
+            connector_error_id = ""
+            connector_failed = False
             try:
                 results = connectors_registry.run_connector_sync(conn, job["entity_type"], job["query"], {"inv_id": job["inv_id"], "opsec": route})
             except Exception as exc:
+                connector_failed = True
                 results = []
                 correlation_id = error_privacy.log_internal_error(
                     "control", "POST", "api.control", exc
                 )
                 safe_error = f"Échec d’un connecteur. Corrélation : {correlation_id}"
                 with _JOBS_LOCK:
-                    _JOBS[job_id]["errors"].append(safe_error)
+                    current = _JOBS.get(job_id)
+                    if current:
+                        current["errors"].append(safe_error)
                 _publish_job(job_id, "connector.failed", {
                     "connector": conn.name,
                     "error": "Échec d’un connecteur.",
                     "correlation_id": correlation_id,
                 })
+                with _JOBS_LOCK:
+                    current = _JOBS.get(job_id) or {}
+                    if current.get("status") == "cancel_requested" or current.get("cancel_requested"):
+                        connector_error_id = correlation_id
             latency_ms = int((time.time() - started) * 1000)
             all_results.extend(results)
             for r in results:
                 _publish_job(job_id, "connector.entity_found", {"connector": conn.name, "entity": r.get("value") or r.get("observable_type"), "confidence": r.get("confidence")})
             per_connector[conn.name] = {"count": len(results), "latency_ms": latency_ms}
             with _JOBS_LOCK:
-                _JOBS[job_id]["budget_used"] += 1 + len(results)
-            _publish_job(job_id, "connector.completed", {"connector": conn.name, "count": len(results), "latency_ms": latency_ms})
+                current = _JOBS.get(job_id)
+                if current:
+                    current["budget_used"] += 1 + len(results)
+                    current["active_operation"] = ""
+            budget_used += 1 + len(results)
+            if connector_error_id:
+                cancellation_error = connector_error_id
+                break
+            if not connector_failed:
+                _publish_job(job_id, "connector.completed", {"connector": conn.name, "count": len(results), "latency_ms": latency_ms})
 
         ingest = connector_result.ingest_connector_results(
             all_results, inv_id=job["inv_id"], target=job["query"],
@@ -510,23 +622,87 @@ def _run_job(job_id: str) -> None:
         )
 
         pivots = {"run": 0, "skipped": 0}
-        if job["recursive_depth"] > 0 and job["inv_id"]:
+
+        def begin_pivot_operation(etype, value, depth, entropy):
+            with _JOBS_LOCK:
+                current = _JOBS.get(job_id)
+                if not current or current.get("status") != "running":
+                    return False
+                current["active_operation"] = "pivot"
+                try:
+                    sse_bus.publish(str(current.get("inv_id") or "_global"), "pivot.progress", {
+                        "job_id": job_id,
+                        "entity": str(value)[:120],
+                        "depth": depth,
+                        "running": True,
+                        "entropy": entropy,
+                    })
+                except Exception:
+                    pass
+                return True
+
+        def finish_pivot_operation(_etype, _value, _depth):
+            with _JOBS_LOCK:
+                current = _JOBS.get(job_id)
+                if current and current.get("active_operation") == "pivot":
+                    current["active_operation"] = ""
+
+        if not cancellation_error and job["recursive_depth"] > 0 and job["inv_id"] and not _job_cancel_requested(job_id):
             pivots = pivot_engine.expand_recursive(
                 job["inv_id"], job["entity_type"], job["query"],
                 max_depth=job["recursive_depth"], max_budget=max(1, job["max_budget"] - budget_used),
                 sse_publish=lambda i, e, d: sse_bus.publish(i, e, d),
+                cancel_check=lambda: _job_cancel_requested(job_id),
+                begin_operation_fn=begin_pivot_operation,
+                finish_operation_fn=finish_pivot_operation,
             )
+            if pivots.get("operation_error"):
+                cancellation_error = str(pivots.get("correlation_id") or "")
+
+        result_summary = {
+            "per_connector": per_connector,
+            "results_count": len(all_results),
+            "stored": ingest.get("stored", 0),
+            "ingested": ingest.get("ingested", 0),
+            "pivots": pivots,
+        }
+        if cancellation_error:
+            safe_error = f"{error_privacy.GENERIC_INTERNAL_ERROR} Corrélation : {cancellation_error}"
+            with _JOBS_LOCK:
+                current = _JOBS.get(job_id)
+                if current:
+                    current.update(result_summary)
+            _finish_job_error(job_id, safe_error, cancellation_error)
+            return
 
         with _JOBS_LOCK:
-            job = _JOBS[job_id]
-            job["status"] = "done"
-            job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            job["per_connector"] = per_connector
-            job["results_count"] = len(all_results)
-            job["stored"] = ingest.get("stored", 0)
-            job["ingested"] = ingest.get("ingested", 0)
-            job["pivots"] = pivots
-        _publish_job(job_id, "job.completed", {"results_count": len(all_results), "stored": ingest.get("stored", 0), "pivots": pivots})
+            job = _JOBS.get(job_id)
+            if not job or job.get("status") in ("done", "cancelled", "error"):
+                return
+            job.update(result_summary)
+            if job.get("status") == "cancel_requested" or job.get("cancel_requested"):
+                job["status"] = "cancelled"
+                job["cancelled"] = True
+                job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                _publish_job_locked(job_id, job, "job.cancelled", {
+                    "status": "cancelled",
+                    "finished_at": job["finished_at"],
+                    "results_count": job["results_count"],
+                    "stored": job["stored"],
+                    "ingested": job["ingested"],
+                })
+                cancelled = True
+            else:
+                job["status"] = "done"
+                job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                _publish_job_locked(job_id, job, "job.completed", {
+                    "results_count": len(all_results),
+                    "stored": ingest.get("stored", 0),
+                    "pivots": pivots,
+                })
+                cancelled = False
+        if cancelled:
+            return
         if job["inv_id"]:
             try:
                 vault.reclassify_investigation(inv_id=job["inv_id"])
@@ -536,16 +712,7 @@ def _run_job(job_id: str) -> None:
     except Exception as exc:
         correlation_id = error_privacy.log_internal_error("control", "POST", "api.control", exc)
         safe_error = f"{error_privacy.GENERIC_INTERNAL_ERROR} Corrélation : {correlation_id}"
-        with _JOBS_LOCK:
-            if job_id in _JOBS:
-                _JOBS[job_id]["status"] = "error"
-                _JOBS[job_id]["errors"].append(safe_error)
-                _JOBS[job_id]["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                _JOBS[job_id]["correlation_id"] = correlation_id
-        _publish_job(job_id, "job.failed", {
-            "error": error_privacy.GENERIC_INTERNAL_ERROR,
-            "correlation_id": correlation_id,
-        })
+        _finish_job_error(job_id, safe_error, correlation_id)
 
 
 def job_status(job_id: str) -> dict:
@@ -563,11 +730,19 @@ def cancel_job(job_id: str) -> dict:
             return {"ok": False, "error": "Job introuvable.", "job_id": job_id}
         if job["status"] in ("done", "cancelled", "error"):
             return {"ok": True, "job_id": job_id, "status": job["status"], "already_finished": True}
-        job["cancelled"] = True
-        job["status"] = "cancelled"
-        job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    _publish_job(job_id, "job.cancelled", {})
-    return {"ok": True, "job_id": job_id, "status": "cancelled"}
+        if job["status"] == "cancel_requested" or job.get("cancel_requested"):
+            return {"ok": True, "job_id": job_id, "status": "cancel_requested", "already_requested": True}
+        job["cancel_requested"] = True
+        job["cancel_requested_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        job["status"] = "cancel_requested"
+        # Publish before releasing the state lock so the worker cannot emit its
+        # terminal event first. This event never claims the work has stopped.
+        _publish_job_locked(job_id, job, "job.cancel_requested", {
+            "status": "cancel_requested",
+            "cancel_requested_at": job["cancel_requested_at"],
+            "active_operation": job.get("active_operation", ""),
+        })
+        return {"ok": True, "job_id": job_id, "status": "cancel_requested", "already_requested": False}
 
 
 # ---------------------------------------------------------------------------
