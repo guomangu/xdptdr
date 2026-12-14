@@ -71,14 +71,38 @@ function trackedJobIsTerminal(job) {
   const state = typeof normalizedEnrichmentState === 'function'
     ? normalizedEnrichmentState(job.tracked_enrichment_status) : String(job.tracked_enrichment_status || '').toLowerCase();
   if (!['complete', 'failed'].includes(state)) return false;
-  if (Array.isArray(job.enrichment_tasks) && job.enrichment_tasks.some(task => !['complete', 'failed'].includes(String(task && task.status || '').toLowerCase()))) return false;
+  if (Array.isArray(job.enrichment_tasks) && job.enrichment_tasks.some(task => {
+    const taskState = typeof normalizedEnrichmentState === 'function'
+      ? normalizedEnrichmentState(task && task.status) : String(task && task.status || '').toLowerCase();
+    return !['complete', 'failed'].includes(taskState);
+  })) return false;
   const requested = job.autonomous_monitors || {};
-  return ['spiderfoot', 'autopivot'].every(name => requested[`${name}_requested`] !== true || ['complete', 'failed'].includes(job.monitor_statuses && job.monitor_statuses[name]));
+  return ['spiderfoot', 'autopivot'].every(name => {
+    if (requested[`${name}_requested`] !== true) return true;
+    const monitorState = typeof normalizedEnrichmentState === 'function'
+      ? normalizedEnrichmentState(job.monitor_statuses && job.monitor_statuses[name])
+      : String(job.monitor_statuses && job.monitor_statuses[name] || '').toLowerCase();
+    return ['complete', 'failed'].includes(monitorState);
+  });
 }
 
 function trackedJobNeedsPolling(job) {
-  return ['pending', 'running'].includes(String(job.tracked_enrichment_status || '').toLowerCase()) ||
-    (Array.isArray(job.enrichment_tasks) && job.enrichment_tasks.some(task => ['pending', 'running'].includes(String(task && task.status || '').toLowerCase())));
+  const trackedState = typeof normalizedEnrichmentState === 'function'
+    ? normalizedEnrichmentState(job.tracked_enrichment_status) : String(job.tracked_enrichment_status || '').toLowerCase();
+  const taskNeedsPolling = Array.isArray(job.enrichment_tasks) && job.enrichment_tasks.some(task => {
+      const taskState = typeof normalizedEnrichmentState === 'function'
+        ? normalizedEnrichmentState(task && task.status) : String(task && task.status || '').toLowerCase();
+      return ['pending', 'running'].includes(taskState);
+    });
+  const requested = job.autonomous_monitors || {};
+  const monitorNeedsPolling = ['spiderfoot', 'autopivot'].some(name => {
+    if (requested[`${name}_requested`] !== true) return false;
+    const monitorState = typeof normalizedEnrichmentState === 'function'
+      ? normalizedEnrichmentState(job.monitor_statuses && job.monitor_statuses[name])
+      : String(job.monitor_statuses && job.monitor_statuses[name] || '').toLowerCase();
+    return ['pending', 'running'].includes(monitorState);
+  });
+  return ['pending', 'running'].includes(trackedState) || taskNeedsPolling || monitorNeedsPolling;
 }
 
 function refreshTrackedEnrichmentPersistence() {
@@ -158,7 +182,7 @@ function trackInvestigationEnrichment(response) {
     return;
   }
   renderTrackedInvestigationProgress();
-  if (['pending', 'running'].includes(String(job.tracked_enrichment_status || '').toLowerCase())) {
+  if (trackedJobNeedsPolling(job)) {
     pollInvestigationEnrichmentStatus(id);
   }
 }
