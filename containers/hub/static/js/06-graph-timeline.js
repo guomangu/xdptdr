@@ -18,65 +18,138 @@ let _gSelectedId = null;
 let _gMergeMode = false;
 let _gMergeFirstId = null;
 let _gCanvasBound = false;
+let _graphHasLoaded = false;
+let _graphLoadSequence = 0;
+
+function renderGraphLoadStatus(state) {
+  const box = document.getElementById('graph-load-status');
+  if (!box) return;
+  if (state === 'success') {
+    box.hidden = true;
+    box.removeAttribute('data-state');
+    return;
+  }
+  const failed = state === 'error';
+  const stale = failed && _graphHasLoaded;
+  box.hidden = false;
+  box.dataset.state = failed ? (stale ? 'warning' : 'error') : 'loading';
+  box.setAttribute('role', failed && !stale ? 'alert' : 'status');
+  box.setAttribute('aria-live', failed && !stale ? 'assertive' : 'polite');
+  const message = failed
+    ? (stale
+      ? 'Impossible d’actualiser le graphe. Les données précédentes restent affichées et peuvent être anciennes.'
+      : 'Impossible de charger le graphe. Vérifiez que le Hub est joignable, puis réessayez.')
+    : (_graphHasLoaded ? 'Actualisation du graphe…' : 'Chargement du graphe…');
+  box.innerHTML = failed
+    ? `<span class="view-load-message">${message}</span><span class="view-load-actions"><button type="button" class="sec sm" onclick="loadGraph()">Réessayer</button></span>`
+    : `<span class="view-load-message">${message}</span>`;
+}
+
+function markGraphInitialLoadFailed() {
+  const canvas = document.getElementById('graph-canvas');
+  if (canvas) canvas.hidden = true;
+  const empty = document.getElementById('graph-empty-state');
+  if (empty) empty.hidden = true;
+  const count = document.getElementById('timeline-count');
+  if (count) count.textContent = '—';
+  const strip = document.getElementById('timeline-strip');
+  if (strip) strip.textContent = 'La frise est indisponible tant que le chargement a échoué.';
+}
 
 async function loadGraph() {
-  // Peupler la liste déroulante des dossiers
+  const sequence = ++_graphLoadSequence;
+  const panel = document.getElementById('tab-graph');
+  if (panel) panel.setAttribute('aria-busy', 'true');
+  renderGraphLoadStatus('loading');
+  if (!_graphHasLoaded) {
+    const count = document.getElementById('timeline-count');
+    if (count) count.textContent = '—';
+    const canvas = document.getElementById('graph-canvas');
+    if (canvas) canvas.hidden = true;
+    const empty = document.getElementById('graph-empty-state');
+    if (empty) empty.hidden = true;
+    const strip = document.getElementById('timeline-strip');
+    if (strip) strip.textContent = 'Chargement de la frise…';
+  }
   const sel = document.getElementById('graph-inv-select');
-  const prevVal = (sel && sel.value) || (typeof NAV_STATE !== 'undefined' && NAV_STATE.activeInvId) || (typeof HubState !== 'undefined' && HubState.invId) || '';
+  let prevVal = (sel && sel.value) || (typeof NAV_STATE !== 'undefined' && NAV_STATE.activeInvId) || (typeof HubState !== 'undefined' && HubState.invId) || '';
   try {
-    const invs = await api('/api/investigations');
+    // Populate the folder selector and reject error-shaped responses before rendering zeros.
+    const invs = await api('/api/investigations', {requireHttpOk: true});
+    if (sequence !== _graphLoadSequence) return false;
+    if (!invs || invs.ok !== true || !Array.isArray(invs.items)) throw new Error('invalid investigations response');
     const items = invs.items || [];
-    sel.innerHTML = '<option value="">🌐 Tout le coffre (vue globale)</option>' +
-      items.map(i => {
-        const nm = String(i.name || i.id).slice(0, 48);
-        return `<option value="${esc(i.id)}">${esc(nm)}</option>`;
-      }).join('');
-    if (prevVal && items.some(i => i.id === prevVal)) sel.value = prevVal;
-  } catch (e) {}
+    if (sel) {
+      sel.innerHTML = '<option value="">🌐 Tout le coffre (vue globale)</option>' +
+        items.map(i => {
+          const nm = String(i.name || i.id).slice(0, 48);
+          return `<option value="${esc(i.id)}">${esc(nm)}</option>`;
+        }).join('');
+      if (prevVal && items.some(i => i.id === prevVal)) sel.value = prevVal;
+      prevVal = sel.value;
+    }
 
-  const invId = sel.value || '';
-  const signalOnly = document.getElementById('graph-signal-only') && document.getElementById('graph-signal-only').checked ? '1' : '0';
-  const data = await api('/api/vault/graph?inv_id=' + encodeURIComponent(invId) + '&signal_only=' + signalOnly);
-  renderCorrelationsBanner('graph-correlations-banner', data.correlations || []);
-  renderConflictsPanel('graph-conflicts-panel', data.conflicts || [], invId);
-  renderChronoProfileBadge(data.temporal_profile || null);
+    const invId = (sel && sel.value) || prevVal || '';
+    const signalOnly = document.getElementById('graph-signal-only') && document.getElementById('graph-signal-only').checked ? '1' : '0';
+    const data = await api('/api/vault/graph?inv_id=' + encodeURIComponent(invId) + '&signal_only=' + signalOnly, {requireHttpOk: true});
+    if (sequence !== _graphLoadSequence) return false;
+    if (!data || data.ok !== true || !Array.isArray(data.nodes) || !Array.isArray(data.edges) || !Array.isArray(data.timeline)) {
+      throw new Error('invalid graph response');
+    }
+    renderCorrelationsBanner('graph-correlations-banner', data.correlations || []);
+    renderConflictsPanel('graph-conflicts-panel', data.conflicts || [], invId);
+    renderChronoProfileBadge(data.temporal_profile || null);
 
-  const rawNodes = data.nodes || [];
-  _gEdges = data.edges || [];
-  _gTimeline = data.timeline || [];
+    const rawNodes = data.nodes;
+    _gEdges = data.edges;
+    _gTimeline = data.timeline;
 
-  // Disposition radiale + répulsion légère (déterministe, rapide, 0 dépendance)
-  const canvas = document.getElementById('graph-canvas');
-  const rect = canvas.parentElement.getBoundingClientRect();
-  canvas.width = Math.max(480, Math.floor(rect.width));
-  canvas.height = Math.max(420, Math.floor(rect.height));
-  const cx = canvas.width / 2;
-  const cy = canvas.height / 2;
+    // Disposition radiale + répulsion légère (déterministe, rapide, 0 dépendance)
+    const canvas = document.getElementById('graph-canvas');
+    const rect = canvas.parentElement.getBoundingClientRect();
+    canvas.width = Math.max(480, Math.floor(rect.width));
+    canvas.height = Math.max(420, Math.floor(rect.height));
+    canvas.hidden = rawNodes.length === 0;
+    const empty = document.getElementById('graph-empty-state');
+    if (empty) empty.hidden = rawNodes.length > 0;
+    const cx = canvas.width / 2;
+    const cy = canvas.height / 2;
 
-  const roots = rawNodes.filter(n => n.source === 'target_root');
-  const others = rawNodes.filter(n => n.source !== 'target_root');
-  const laidOut = [];
+    const roots = rawNodes.filter(n => n.source === 'target_root');
+    const others = rawNodes.filter(n => n.source !== 'target_root');
+    const laidOut = [];
 
-  roots.forEach((n, i) => {
-    const angle = (i / Math.max(1, roots.length)) * Math.PI * 2;
-    const rad = roots.length > 1 ? 85 : 0;
-    laidOut.push({...n, x: cx + Math.cos(angle) * rad, y: cy + Math.sin(angle) * rad, r: 16});
-  });
+    roots.forEach((n, i) => {
+      const angle = (i / Math.max(1, roots.length)) * Math.PI * 2;
+      const rad = roots.length > 1 ? 85 : 0;
+      laidOut.push({...n, x: cx + Math.cos(angle) * rad, y: cy + Math.sin(angle) * rad, r: 16});
+    });
 
-  others.forEach((n, i) => {
-    const ring = 1 + Math.floor(i / 18);
-    const idxInRing = i % 18;
-    const countInRing = Math.min(18, others.length - (ring - 1) * 18);
-    const angle = (idxInRing / Math.max(1, countInRing)) * Math.PI * 2 + ring * 0.35;
-    const rad = 115 + (ring - 1) * 78;
-    laidOut.push({...n, x: cx + Math.cos(angle) * rad, y: cy + Math.sin(angle) * rad, r: 9});
-  });
+    others.forEach((n, i) => {
+      const ring = 1 + Math.floor(i / 18);
+      const idxInRing = i % 18;
+      const countInRing = Math.min(18, others.length - (ring - 1) * 18);
+      const angle = (idxInRing / Math.max(1, countInRing)) * Math.PI * 2 + ring * 0.35;
+      const rad = 115 + (ring - 1) * 78;
+      laidOut.push({...n, x: cx + Math.cos(angle) * rad, y: cy + Math.sin(angle) * rad, r: 9});
+    });
 
-  _gNodes = laidOut;
-  _gCam = {x: 0, y: 0, scale: 1};
-  bindGraphCanvasEvents();
-  drawGraph();
-  renderTimeline();
+    _gNodes = laidOut;
+    _gCam = {x: 0, y: 0, scale: 1};
+    bindGraphCanvasEvents();
+    drawGraph();
+    renderTimeline();
+    _graphHasLoaded = true;
+    renderGraphLoadStatus('success');
+    return true;
+  } catch (e) {
+    if (sequence !== _graphLoadSequence) return false;
+    renderGraphLoadStatus('error');
+    if (!_graphHasLoaded) markGraphInitialLoadFailed();
+    return false;
+  } finally {
+    if (sequence === _graphLoadSequence && panel) panel.removeAttribute('aria-busy');
+  }
 }
 
 function drawGraph() {

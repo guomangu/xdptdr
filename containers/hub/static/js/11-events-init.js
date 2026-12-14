@@ -25,16 +25,36 @@ function hideAccessibleDialog(containerOrId) {
   if (returnFocus && returnFocus.isConnected && typeof returnFocus.focus === 'function') returnFocus.focus();
 }
 
-function togglePortraitSheet() {
-  document.body.classList.toggle('sheet-open');
-  const btn = document.querySelector('.mobile-more-panel [aria-controls="rail-right"]');
-  if (btn) btn.setAttribute('aria-expanded', String(document.body.classList.contains('sheet-open')));
+function setPortraitSheetOpen(open) {
+  const isOpen = !!open;
+  document.body.classList.toggle('sheet-open', isOpen);
+  const btn = document.getElementById('btn-portrait-sheet-toggle');
+  if (btn) btn.setAttribute('aria-expanded', String(isOpen));
+  if (isOpen) {
+    closeMobileMore(false);
+    const closeButton = document.getElementById('btn-portrait-sheet-close');
+    if (closeButton) closeButton.focus();
+  }
 }
 
-function closeMobileMore(restoreFocus = false) {
+function togglePortraitSheet() {
+  setPortraitSheetOpen(!document.body.classList.contains('sheet-open'));
+}
+
+function closePortraitSheet(restoreFocus = false) {
+  if (!document.body.classList.contains('sheet-open')) return;
+  setPortraitSheetOpen(false);
+  if (restoreFocus) {
+    const moreButton = document.getElementById('btn-mobile-more');
+    if (moreButton) moreButton.focus();
+  }
+}
+
+function closeMobileMore(restoreFocus = false, closeSheet = false) {
   const panel = document.getElementById('mobile-more-panel');
   const button = document.getElementById('btn-mobile-more');
   if (!panel || !button) return;
+  if (closeSheet) closePortraitSheet(false);
   panel.hidden = true;
   button.setAttribute('aria-expanded', 'false');
   if (restoreFocus && panel.contains(document.activeElement)) button.focus();
@@ -229,9 +249,7 @@ function fluxKeyHandler(e) {
     closeDrawer();
     closeInspectModal();
     closeApiKeysModal();
-    document.body.classList.remove('sheet-open');
-    const sheetButton = document.querySelector('.mobile-more-panel [aria-controls="rail-right"]');
-    if (sheetButton) sheetButton.setAttribute('aria-expanded', 'false');
+    closePortraitSheet(true);
     return;
   }
   if (typing) return;
