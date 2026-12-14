@@ -30,6 +30,7 @@ import darkweb
 import deep_sources
 from connectors import registry as connectors_registry
 import export_service
+import error_privacy
 import http_router
 import investigation_service
 import mcp_server
@@ -130,7 +131,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             res = darkweb.fetch_onion_active(
                 onion_url, inv_id=inv_id, target=target, allow_onion_fetch=allow_onion_fetch, vpn_ip=vpn_ip
             )
-            A.log_activity("darkweb", f"Fetch .onion actif ({'OK' if res.get('ok') else 'BLOQUÉ'}) : {onion_url[:64]}")
+            A.log_activity("darkweb", f"Fetch .onion actif terminé ({'OK' if res.get('ok') else 'BLOQUÉ'}).")
             handler._send_json(res, status=200 if res.get("ok") else 400)
             return True
         if not query:
@@ -150,12 +151,14 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                     fallback_searxng_fn=lambda q_fb: A.searxng_search(q_fb, categories="general", inv_id=inv_id),
                 )
         except Exception as exc:
-            A.log_activity("darkweb", f"Erreur Dark Web isolée pour '{query}' : {exc}", level="error")
-            res = {"ok": False, "error": f"darkweb indisponible : {exc}", "results": [], "engine": "darkweb-service"}
+            failure = error_privacy.report_http_error(
+                "connectors", "POST", "api.connectors.darkweb", exc,
+                error_kind="internal_error",
+            )
+            res = {**failure, "results": [], "engine": "darkweb-service"}
         A.log_activity(
             "darkweb",
-            f"Recherche Dark Web ({res.get('engine', 'ahmia')}) pour '{query}' : {len(res.get('results') or [])} résultat(s)"
-            + (f" — {res['warning']}" if res.get("warning") else ""),
+            f"Recherche Dark Web terminée : {len(res.get('results') or [])} résultat(s).",
         )
         handler._send_json(res)
         return True
@@ -178,7 +181,11 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             follow_redirects=False,
         )
         if not snap.get("ok") or not isinstance(snap.get("json"), dict) or not snap["json"].get("ok"):
-            handler._send_json({"ok": False, "error": "Snapshot renderer indisponible.", "detail": snap.get("json") or snap.get("error", "")}, status=502)
+            failure = error_privacy.report_http_error(
+                "connectors", "POST", "api.archive.snapshot", "RendererUnavailable",
+                error_kind="renderer_unavailable",
+            )
+            handler._send_json(failure, status=502)
             return True
         meta = snap["json"]
         insp = A.http_json(
@@ -201,7 +208,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 "source": "snapshot",
             })
             sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"snapshot": url}})
-        A.log_activity("snapshot", f"Snapshot SingleFile {url} -> sha256={str(meta.get('sha256'))[:16]}… (+{stored['findings_added']} au Coffre)")
+        A.log_activity("snapshot", f"Snapshot SingleFile terminé (+{int(stored.get('findings_added') or 0)} finding(s)).")
         handler._send_json({"ok": True, "snapshot": meta, "forensics": forensics_meta, **stored})
         return True
     if parsed.path == "/api/socmint/lookup":

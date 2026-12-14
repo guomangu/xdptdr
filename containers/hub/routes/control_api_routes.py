@@ -40,7 +40,13 @@ def _auth(handler, scope):
 
 def _call(handler, actor, scope, tool, fn, params=None, status=200):
     result = control_service.audited_call(actor, scope, tool, fn, params)
-    code = status if isinstance(result, dict) and result.get("ok", True) else (400 if status == 200 else status)
+    if isinstance(result, dict) and result.get("ok") is False:
+        if result.get("error_kind") == "internal_error" and result.get("correlation_id"):
+            code = 500
+        else:
+            code = 400 if status == 200 else status
+    else:
+        code = status
     handler._send_json(result, status=code)
 
 

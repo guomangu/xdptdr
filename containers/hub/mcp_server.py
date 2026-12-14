@@ -12,6 +12,7 @@ Expose 5 outils OSINT aux agents IA locaux :
 
 import json
 
+import error_privacy
 import investigation_service
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -333,8 +334,23 @@ def _jsonrpc_ok(req_id, result):
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def _jsonrpc_err(req_id, code, message):
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+def _jsonrpc_err(req_id, code, message, data=None):
+    error = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": error}
+
+
+def _jsonrpc_internal_error(req_id, route_group, exc):
+    correlation_id = error_privacy.log_internal_error(
+        "mcp", "MCP", route_group, exc
+    )
+    return _jsonrpc_err(
+        req_id,
+        -32603,
+        error_privacy.GENERIC_MCP_ERROR,
+        data=error_privacy.mcp_error_data(correlation_id),
+    )
 
 
 def handle_mcp_request(payload, handlers, resources=None):
@@ -386,7 +402,7 @@ def handle_mcp_request(payload, handlers, resources=None):
                 }]
             })
         except Exception as exc:
-            return _jsonrpc_err(req_id, -32603, f"Erreur lecture ressource {uri} : {exc}")
+            return _jsonrpc_internal_error(req_id, "api.mcp.resources_read", exc)
 
     if method == "tools/call":
         tool_name = str(params.get("name", "")).strip()
@@ -396,6 +412,17 @@ def handle_mcp_request(payload, handlers, resources=None):
             return _jsonrpc_err(req_id, -32602, f"Outil MCP inconnu : {tool_name}")
         try:
             result = fn(args)
+            if (
+                isinstance(result, dict)
+                and result.get("error_kind") == "internal_error"
+                and isinstance(result.get("correlation_id"), str)
+            ):
+                return _jsonrpc_err(
+                    req_id,
+                    -32603,
+                    error_privacy.GENERIC_MCP_ERROR,
+                    data=error_privacy.mcp_error_data(result["correlation_id"]),
+                )
             return _jsonrpc_ok(req_id, {
                 "content": [
                     {"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}
@@ -403,9 +430,6 @@ def handle_mcp_request(payload, handlers, resources=None):
                 "isError": False,
             })
         except Exception as exc:
-            return _jsonrpc_ok(req_id, {
-                "content": [{"type": "text", "text": f"Erreur d'exécution ({tool_name}) : {exc}"}],
-                "isError": True,
-            })
+            return _jsonrpc_internal_error(req_id, "api.mcp.tools_call", exc)
 
     return _jsonrpc_err(req_id, -32601, f"Méthode MCP non supportée : {method}")

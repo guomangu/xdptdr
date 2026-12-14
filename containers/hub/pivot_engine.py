@@ -18,6 +18,7 @@ import threading
 import time
 
 import connector_result
+import error_privacy
 import keyless_cache
 import sse_bus
 import vault
@@ -240,7 +241,14 @@ def expand_recursive(inv_id: str, entity_type: str, entity_value: str,
             pub(inv_id, "pivot.progress", {"entity": value[:120], "depth": depth, "done": True, "results": len(results)})
         except Exception as exc:
             summary["skipped"] += 1
-            pub(inv_id, "pivot.progress", {"entity": value[:120], "depth": depth, "error": str(exc)})
+            correlation_id = error_privacy.log_internal_error(
+                "http", "POST", "api.investigations", exc
+            )
+            pub(inv_id, "pivot.progress", {
+                "depth": depth,
+                "error": error_privacy.GENERIC_INTERNAL_ERROR,
+                "correlation_id": correlation_id,
+            })
         finally:
             unmark_in_flight(key)
     summary["budget_used"] = budget_used
