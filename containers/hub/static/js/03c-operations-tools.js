@@ -292,17 +292,67 @@ async function pollAutoPivot(invId, enrichmentJobId = null) {
   }
 }
 
+const API_KEY_PROVIDER_FIELDS = ['github', 'virustotal', 'shodan', 'hunter', 'hibp'];
+let _apiKeysFormLocked = true;
+
+function setApiKeysFormLocked(locked) {
+  _apiKeysFormLocked = Boolean(locked);
+  for (const provider of API_KEY_PROVIDER_FIELDS) {
+    const input = document.getElementById('ak-' + provider);
+    if (input) input.disabled = _apiKeysFormLocked;
+  }
+  const saveButton = document.getElementById('ak-save');
+  if (saveButton) saveButton.disabled = _apiKeysFormLocked;
+}
+
+function clearApiKeyFields() {
+  for (const provider of API_KEY_PROVIDER_FIELDS) {
+    const input = document.getElementById('ak-' + provider);
+    if (input) input.value = '';
+  }
+}
+
+function setApiKeysStatus(message) {
+  const status = document.getElementById('ak-status');
+  if (status) status.textContent = message;
+}
+
+function showInvalidApiKeysState() {
+  setApiKeysFormLocked(true);
+  clearApiKeyFields();
+  setApiKeysStatus('Configuration de clés indisponible. Corrigez ou restaurez le fichier JSON local, puis rouvrez ce panneau.');
+}
+
+function hasHealthyApiKeysResponse(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.ok !== true) return false;
+  if (data.state !== 'absent' && data.state !== 'valid') return false;
+  if (!data.keys || typeof data.keys !== 'object' || Array.isArray(data.keys)) return false;
+  return API_KEY_PROVIDER_FIELDS.every((provider) =>
+    Object.prototype.hasOwnProperty.call(data.keys, provider) && typeof data.keys[provider] === 'string'
+  );
+}
+
 async function openApiKeysModal() {
+  setApiKeysFormLocked(true);
+  clearApiKeyFields();
+  setApiKeysStatus('Chargement de la configuration locale...');
   if (typeof showAccessibleDialog === 'function') showAccessibleDialog('apikeys-modal', '#ak-github');
   else document.getElementById('apikeys-modal').classList.add('open');
-  document.getElementById('ak-status').textContent = 'Chargement...';
-  const data = await api('/api/settings/apikeys');
-  const keys = data.keys || {};
-  for (const p of ['github', 'virustotal', 'shodan', 'hunter', 'hibp']) {
-    const inp = document.getElementById('ak-' + p);
-    if (inp) inp.value = keys[p] || '';
+  try {
+    const data = await api('/api/settings/apikeys');
+    if (!hasHealthyApiKeysResponse(data)) {
+      showInvalidApiKeysState();
+      return;
+    }
+    for (const provider of API_KEY_PROVIDER_FIELDS) {
+      const input = document.getElementById('ak-' + provider);
+      if (input) input.value = data.keys[provider];
+    }
+    setApiKeysFormLocked(false);
+    setApiKeysStatus('Configuration de clés prête (valeurs masquées).');
+  } catch (_error) {
+    showInvalidApiKeysState();
   }
-  document.getElementById('ak-status').textContent = 'Clés chargées (valeurs masquées).';
 }
 
 function closeApiKeysModal() {
@@ -311,22 +361,34 @@ function closeApiKeysModal() {
 }
 
 async function saveApiKeys() {
+  const saveButton = document.getElementById('ak-save');
+  if (_apiKeysFormLocked || !saveButton || saveButton.disabled) return;
   const payload = {};
-  for (const p of ['github', 'virustotal', 'shodan', 'hunter', 'hibp']) {
-    payload[p] = document.getElementById('ak-' + p).value.trim();
+  for (const provider of API_KEY_PROVIDER_FIELDS) {
+    const input = document.getElementById('ak-' + provider);
+    if (!input || input.disabled) return;
+    payload[provider] = input.value.trim();
   }
-  document.getElementById('ak-status').textContent = 'Enregistrement et synchronisation SpiderFoot...';
-  const res = await api('/api/settings/apikeys', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(payload)
-  });
-  if (res.ok) {
-    const sfMsg = (res.spiderfoot_sync && res.spiderfoot_sync.message) ? res.spiderfoot_sync.message : '';
-    document.getElementById('ak-status').textContent = 'Sauvegardé. ' + sfMsg;
-    toast('Clés API enregistrées ! ' + sfMsg);
-  } else {
-    document.getElementById('ak-status').textContent = res.error || 'Erreur';
+  saveButton.disabled = true;
+  setApiKeysStatus('Enregistrement et synchronisation SpiderFoot...');
+  try {
+    const res = await api('/api/settings/apikeys', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    if (res && res.state === 'invalid') {
+      showInvalidApiKeysState();
+    } else if (res && res.ok === true) {
+      setApiKeysStatus('Clés API enregistrées.');
+      toast('Clés API enregistrées !');
+    } else {
+      setApiKeysStatus('Enregistrement impossible. Vérifiez la configuration locale puis réessayez.');
+    }
+  } catch (_error) {
+    setApiKeysStatus('Enregistrement impossible. Vérifiez la configuration locale puis réessayez.');
+  } finally {
+    if (!_apiKeysFormLocked) saveButton.disabled = false;
   }
 }
 
