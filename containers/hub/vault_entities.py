@@ -1003,15 +1003,18 @@ def is_rejected_value(inv_id, value_raw):
 
 def has_executed_query(inv_id, engine, query):
     A.init_db()
-    qnorm = A.canonical_query_norm(query)
-    if not inv_id or not qnorm:
+    secret_key = A.get_or_create_secret_key()
+    inv_key = str(inv_id or "")
+    engine_key = str(engine or "searxng")
+    query_key = A._executed_query_digest(inv_key, engine_key, query, secret_key)
+    if not inv_key or not query_key:
         return False
     with A._DB_LOCK:
         conn = A._connect()
         try:
             row = conn.execute(
                 "SELECT 1 FROM executed_queries WHERE inv_id = ? AND engine = ? AND query_norm = ?",
-                (str(inv_id), str(engine or "searxng"), qnorm),
+                (inv_key, engine_key, query_key),
             ).fetchone()
             return row is not None
         finally:
@@ -1020,8 +1023,11 @@ def has_executed_query(inv_id, engine, query):
 
 def record_executed_query(inv_id, engine, query, result_count=0):
     A.init_db()
-    qnorm = A.canonical_query_norm(query)
-    if not inv_id or not qnorm:
+    secret_key = A.get_or_create_secret_key()
+    inv_key = str(inv_id or "")
+    engine_key = str(engine or "searxng")
+    query_key = A._executed_query_digest(inv_key, engine_key, query, secret_key)
+    if not inv_key or not query_key:
         return False
     now = A._utc_now_iso()
     with A._DB_LOCK:
@@ -1030,12 +1036,13 @@ def record_executed_query(inv_id, engine, query, result_count=0):
             cur = conn.execute(
                 """
                 INSERT INTO executed_queries (inv_id, engine, query_norm, query_raw, result_count, executed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, '', ?, ?)
                 ON CONFLICT(inv_id, engine, query_norm) DO UPDATE SET
                     result_count = MAX(executed_queries.result_count, excluded.result_count),
-                    executed_at = excluded.executed_at
+                    executed_at = excluded.executed_at,
+                    query_raw = ''
                 """,
-                (str(inv_id), str(engine or "searxng"), qnorm, str(query)[:500], int(result_count or 0), now),
+                (inv_key, engine_key, query_key, int(result_count or 0), now),
             )
             conn.commit()
             return cur.rowcount > 0
@@ -1046,18 +1053,33 @@ def record_executed_query(inv_id, engine, query, result_count=0):
 def filter_unexecuted_queries(inv_id, engine, queries):
     """Filtre une liste de requêtes pour ne conserver que celles jamais émises pour (inv_id, engine)."""
     A.init_db()
+    secret_key = A.get_or_create_secret_key()
+    inv_key = str(inv_id or "")
+    engine_key = str(engine or "searxng")
     fresh = []
     skipped = []
     seen_batch = set()
-    for q in queries or []:
-        qnorm = A.canonical_query_norm(q)
-        if not qnorm:
-            continue
-        if qnorm in seen_batch or (inv_id and has_executed_query(inv_id, engine, qnorm)):
-            skipped.append(q)
-            continue
-        seen_batch.add(qnorm)
-        fresh.append(q)
+    with A._DB_LOCK:
+        conn = A._connect() if inv_key else None
+        try:
+            for q in queries or []:
+                query_key = A._executed_query_digest(inv_key, engine_key, q, secret_key)
+                if not query_key:
+                    continue
+                already_executed = False
+                if conn is not None:
+                    already_executed = conn.execute(
+                        "SELECT 1 FROM executed_queries WHERE inv_id = ? AND engine = ? AND query_norm = ?",
+                        (inv_key, engine_key, query_key),
+                    ).fetchone() is not None
+                if query_key in seen_batch or already_executed:
+                    skipped.append(q)
+                    continue
+                seen_batch.add(query_key)
+                fresh.append(q)
+        finally:
+            if conn is not None:
+                conn.close()
     return fresh, skipped
 
 
@@ -1068,12 +1090,12 @@ def list_executed_queries(inv_id, engine="", limit=200):
         try:
             if engine:
                 rows = conn.execute(
-                    "SELECT * FROM executed_queries WHERE inv_id = ? AND engine = ? ORDER BY executed_at DESC LIMIT ?",
+                    "SELECT id, inv_id, engine, query_norm, result_count, executed_at FROM executed_queries WHERE inv_id = ? AND engine = ? ORDER BY executed_at DESC LIMIT ?",
                     (str(inv_id), str(engine), int(limit)),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM executed_queries WHERE inv_id = ? ORDER BY executed_at DESC LIMIT ?",
+                    "SELECT id, inv_id, engine, query_norm, result_count, executed_at FROM executed_queries WHERE inv_id = ? ORDER BY executed_at DESC LIMIT ?",
                     (str(inv_id), int(limit)),
                 ).fetchall()
             return [dict(r) for r in rows]
