@@ -381,11 +381,25 @@ async function saveDossierNow() {
   }
 }
 
+let _lastReattachedEnrichmentJobId = '';
+
+function reattachEnrichmentJobFromMainStatus(status) {
+  const jobId = status && status.enrichment_job_id;
+  if (!validEnrichmentJobId(jobId)) return;
+  // The main status is polled every few seconds while its POST is still running.
+  // Attach once when the backend has created the opaque job ID; the per-job
+  // tracker then owns running -> terminal polling and sessionStorage persistence.
+  if (_trackedEnrichmentJobs.has(jobId) || _lastReattachedEnrichmentJobId === jobId) return;
+  _lastReattachedEnrichmentJobId = jobId;
+  trackInvestigationEnrichment({enrichment_job_id: jobId, ok: true});
+}
+
 function pollInvestigateUntilDone() {
   registerTimer('reattachInvestigate', async () => {
     try {
       const res = await api('/api/investigate/status');
       const st = res.status || {};
+      reattachEnrichmentJobFromMainStatus(st);
       if (!st.running) {
         clearRegisteredTimer('reattachInvestigate');
         HubState.searchRunning = null;
@@ -406,8 +420,10 @@ async function reattachInvestigation() {
   restoreTrackedInvestigationEnrichments();
   try {
     const res = await api('/api/investigate/status');
-    if (res.status && res.status.running) {
-      HubState.searchRunning = {target: res.status.target || '', invId: res.status.inv_id || '', startedAt: Date.parse(res.status.started_at) || Date.now()};
+    const status = res.status && typeof res.status === 'object' ? res.status : {};
+    reattachEnrichmentJobFromMainStatus(status);
+    if (status.running) {
+      HubState.searchRunning = {target: status.target || '', invId: status.inv_id || '', startedAt: Date.parse(status.started_at) || Date.now()};
       renderSearchStatus();
       if (NAV_STATE.activeTab === 'flux') {
         toast('Une recherche est déjà en cours côté serveur — ré-affichée ici (1 max à la fois).');
