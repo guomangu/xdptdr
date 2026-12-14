@@ -1972,7 +1972,13 @@ def _run_autoconnect_worker(country="", max_attempts=7):
             "log": [],
         })
         try:
-            cleanup = disconnect_vpn()
+            try:
+                cleanup = disconnect_vpn()
+            except Exception:
+                _set_autoconnect_error_kind("cleanup_failed")
+                _set_catalogue_failure_kind("cleanup_failed")
+                _autoconnect_log("Nettoyage préalable impossible; connexion arrêtée.")
+                return
             if not isinstance(cleanup, dict) or cleanup.get("ok") is not True:
                 _set_autoconnect_error_kind("cleanup_failed")
                 _set_catalogue_failure_kind("cleanup_failed")
