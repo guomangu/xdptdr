@@ -190,11 +190,18 @@ def _default_run_entity(inv_id: str, entity_type: str, value: str, options: dict
 
 def expand_recursive(inv_id: str, entity_type: str, entity_value: str,
                      max_depth: int = DEFAULT_MAX_DEPTH, max_budget: int = DEFAULT_MAX_BUDGET,
-                     tau: float = TAU_H, run_fn=None, sse_publish=None, seen=None) -> dict:
+                     tau: float = TAU_H, run_fn=None, sse_publish=None, seen=None,
+                     cancel_check=None, begin_operation_fn=None,
+                     finish_operation_fn=None) -> dict:
     """
     Expansion BFS bornée (§4.2) : chaque entité découverte est pivotée si
     `should_pivot` l'autorise ; les candidats de pivot des résultats alimentent
-    la profondeur suivante. Retourne un résumé {run, skipped, findings, depth_max}.
+    la profondeur suivante. `cancel_check` est consulté avant chaque nouvelle
+    itération et après une itération démarrée. `begin_operation_fn`, lorsqu'il
+    est fourni, constitue la frontière atomique qui engage une opération avant
+    son `run`; un refus empêche le démarrage. Une opération synchrone en cours
+    n'est pas interrompue. Retourne aussi `cancel_requested` et, si une
+    opération active échoue après la demande, `operation_error`.
     """
     pub = sse_publish or (lambda i, e, d: sse_bus.publish(i, e, d))
     run = run_fn or _default_run_entity
@@ -203,6 +210,9 @@ def expand_recursive(inv_id: str, entity_type: str, entity_value: str,
     frontier = [(str(entity_type), str(entity_value), 1)]
     summary = {"run": 0, "skipped": 0, "findings": 0, "depth_max": 0, "visited": []}
     while frontier and budget_used < max_budget:
+        if cancel_check and cancel_check():
+            summary["cancel_requested"] = True
+            break
         etype, value, depth = frontier.pop(0)
         norm = str(value).strip().lower()
         if (etype, norm) in seen:
@@ -219,8 +229,26 @@ def expand_recursive(inv_id: str, entity_type: str, entity_value: str,
         if not mark_in_flight(key):
             summary["skipped"] += 1
             continue
+        operation_started = False
         try:
-            pub(inv_id, "pivot.progress", {"entity": value[:120], "depth": depth, "running": True, "entropy": decision["reasons"]["entropy"]})
+            if begin_operation_fn:
+                operation_started = bool(begin_operation_fn(
+                    etype, value, depth, decision["reasons"]["entropy"]
+                ))
+                if not operation_started:
+                    summary["cancel_requested"] = True
+                    break
+            else:
+                if cancel_check and cancel_check():
+                    summary["cancel_requested"] = True
+                    break
+                pub(inv_id, "pivot.progress", {
+                    "entity": value[:120],
+                    "depth": depth,
+                    "running": True,
+                    "entropy": decision["reasons"]["entropy"],
+                })
+                operation_started = True
             results = run(inv_id, etype, value, {"inv_id": inv_id}) or []
             budget_used += 1 + len(results)
             summary["run"] += 1
@@ -249,10 +277,19 @@ def expand_recursive(inv_id: str, entity_type: str, entity_value: str,
                 "error": error_privacy.GENERIC_INTERNAL_ERROR,
                 "correlation_id": correlation_id,
             })
+            if cancel_check and cancel_check():
+                summary["cancel_requested"] = True
+                summary["operation_error"] = True
+                summary["correlation_id"] = correlation_id
+                break
         finally:
+            if operation_started and finish_operation_fn:
+                finish_operation_fn(etype, value, depth)
             unmark_in_flight(key)
+    if cancel_check and cancel_check():
+        summary["cancel_requested"] = True
     summary["budget_used"] = budget_used
-    summary["ok"] = True
+    summary["ok"] = not summary.get("operation_error", False)
     return summary
 
 
