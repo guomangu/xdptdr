@@ -23,6 +23,7 @@ import darkweb
 import deep_sources
 from connectors import registry as connectors_registry
 import export_service
+import error_privacy
 import http_router
 import investigation_service
 import mcp_server
@@ -34,6 +35,38 @@ import tree_engine
 import vault
 import webcheck
 import app as A
+
+
+def _safe_purge_failure(purge):
+    """Keep retry state and counts while dropping database/filesystem error text."""
+    purge = purge if isinstance(purge, dict) else {}
+    safe_counts = {}
+    raw_counts = purge.get("deleted_rows")
+    if isinstance(raw_counts, dict):
+        for key, value in raw_counts.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_:.-]{1,80}", key):
+                continue
+            try:
+                safe_counts[key] = max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+    reason_allowlist = {
+        "archivebox_external_retained",
+        "keyless_cache_purge_failed",
+        "local_dossier_cleanup_failed",
+        "renderer_snapshot_shared_retained",
+    }
+    return {
+        "complete": False,
+        "partial": True,
+        "retryable": bool(purge.get("retryable")),
+        "deleted_rows": safe_counts,
+        "deleted_files": max(0, int(purge.get("deleted_files", 0) or 0)) if str(purge.get("deleted_files", 0) or 0).isdigit() else 0,
+        "retained_external_archives": max(0, int(purge.get("retained_external_archives", 0) or 0)) if str(purge.get("retained_external_archives", 0) or 0).isdigit() else 0,
+        "retained_shared_snapshots": max(0, int(purge.get("retained_shared_snapshots", 0) or 0)) if str(purge.get("retained_shared_snapshots", 0) or 0).isdigit() else 0,
+        "partial_reasons": [reason for reason in purge.get("partial_reasons", []) if isinstance(reason, str) and reason in reason_allowlist]
+        if isinstance(purge.get("partial_reasons"), list) else [],
+    }
 
 
 def handle_get(handler, parsed, qs, A=None) -> bool:
@@ -80,8 +113,12 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
     if parsed.path == "/api/investigations":
         items, readable = A.load_investigations_result()
         if not readable:
+            error = error_privacy.report_http_error(
+                "investigations", "GET", "api.investigations", "StorageUnavailable",
+                error_kind="storage_unavailable",
+            )
             handler._send_json(
-                {"ok": False, "error": "Impossible de charger les dossiers sauvegardés."},
+                error,
                 status=500,
             )
             return True
@@ -142,15 +179,24 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 "running": A.investigate_status(),
             }, status=409)
             return True
+        job_creation_error = None
         try:
             enrichment_job_id = A.create_enrichment_job()
-        except Exception:
+        except Exception as exc:
+            job_creation_error = exc
             enrichment_job_id = None
         if not enrichment_job_id:
-            A._investigate_end(ok=False, error="")
+            error = error_privacy.report_http_error(
+                "investigations", "POST", "api.investigations.perform",
+                job_creation_error or "TrackingUnavailable",
+                error_kind="tracking_unavailable",
+            )
+            A._investigate_end(
+                ok=False,
+                error=f"{error_privacy.GENERIC_INTERNAL_ERROR} Correlation : {error['correlation_id']}",
+            )
             handler._send_json({
-                "ok": False,
-                "error": "Le suivi des tâches est temporairement indisponible.",
+                **error,
             }, status=503)
             return True
         A.set_investigate_enrichment_job(enrichment_job_id)
@@ -174,9 +220,15 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 enrichment_job_id=enrichment_job_id,
             )
         except Exception as exc:  # la recherche ne doit jamais laisser le verrou bloqué
-            res = {"ok": False, "error": f"Erreur interne pendant la recherche : {exc}"}
+            correlation_id = error_privacy.log_internal_error(
+                "investigations", "POST", "api.investigations.perform", exc
+            )
+            res = error_privacy.http_error_payload(correlation_id, error_kind="investigation_failed")
             A.seal_enrichment_job(enrichment_job_id, failed=True)
-            A._investigate_end(ok=False, error=str(exc))
+            A._investigate_end(
+                ok=False,
+                error=f"{error_privacy.GENERIC_INTERNAL_ERROR} Correlation : {correlation_id}",
+            )
             projection = A.enrichment_job_status(enrichment_job_id)
             if projection:
                 res.update(projection)
@@ -205,7 +257,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             inv_id=inv_id,
         )
         row = vault.get_term(term, inv_id=inv_id)
-        A.log_activity("terms", f"Terme confirmé par l'opérateur : '{term}' (preuve {row['evidence'] if row else 0})")
+        A.log_activity("terms", f"Terme confirmé par l'opérateur (preuve {row['evidence'] if row else 0}).")
         handler._send_json({"ok": ok, "term": row})
         return True
     if parsed.path == "/api/investigate/autopivot":
@@ -260,7 +312,7 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             max_depth=body.get("max_depth", 3),
             core_entity=str(body.get("target", "") or entity_value),
         )
-        A.log_activity("pivot", f"zero_key_auto_pivot ({entity_type}={entity_value[:48]}) : {res.get('pivots_run', 0)} pivot(s), +{res.get('findings_produced', 0)} finding(s)")
+        A.log_activity("pivot", f"zero_key_auto_pivot terminé : {res.get('pivots_run', 0)} pivot(s), +{res.get('findings_produced', 0)} finding(s).")
         handler._send_json(res)
         return True
     if parsed.path == "/api/investigations/notes":
@@ -290,18 +342,29 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         try:
             purge = vault.purge_investigation_data(inv_id)
         except Exception as exc:
-            handler._send_json({"ok": False, "error": f"Purge du dossier impossible : {exc}", "inv_id": inv_id}, status=500)
+            error = error_privacy.report_http_error(
+                "investigations", "POST", "api.investigations.delete", exc,
+                error_kind="purge_incomplete",
+            )
+            handler._send_json(error, status=500)
             return True
         if not isinstance(purge, dict):
-            handler._send_json({"ok": False, "error": "Résultat de purge invalide; dossier conservé.", "inv_id": inv_id}, status=500)
+            error = error_privacy.report_http_error(
+                "investigations", "POST", "api.investigations.delete", "PurgeResultInvalid",
+                error_kind="purge_result_invalid",
+            )
+            handler._send_json(error, status=500)
             return True
         if not purge.get("ok"):
+            correlation_id = error_privacy.log_internal_error(
+                "investigations", "POST", "api.investigations.delete", "PurgeIncomplete"
+            )
             handler._send_json({
                 "ok": False,
-                "error": "Purge incomplète; le dossier est conservé pour permettre une nouvelle tentative.",
-                "inv_id": inv_id,
-                "purge": purge,
-                "errors": list(purge.get("errors") or []),
+                "error": "La purge est incomplète; le dossier est conservé pour une nouvelle tentative.",
+                "error_kind": "purge_incomplete",
+                "correlation_id": correlation_id,
+                "purge": _safe_purge_failure(purge),
             }, status=500)
             return True
         A.save_investigations([i for i in items if i.get("id") != inv_id])

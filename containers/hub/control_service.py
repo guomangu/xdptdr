@@ -18,6 +18,7 @@ fonctions (évite tout import circulaire au démarrage).
 
 import hashlib
 import json
+import re
 import threading
 import time
 import uuid
@@ -26,6 +27,7 @@ import agent_audit
 import apikeys
 import connector_result
 import export_service
+import error_privacy
 import keyless_cache
 import opsec_router
 import pivot_engine
@@ -40,6 +42,83 @@ from connectors import registry as connectors_registry
 # ---------------------------------------------------------------------------
 _PENDING_LOCK = threading.Lock()
 _PENDING_APPROVALS = []
+_AUDIT_SAFE_ERROR_KINDS = frozenset({
+    "internal_error", "storage_unavailable", "tracking_unavailable", "investigation_failed",
+    "purge_incomplete", "purge_result_invalid", "renderer_unavailable", "connector_failed",
+})
+
+
+def _audit_value_shape(value):
+    """Summarize input/result shape without retaining keys or user-provided values."""
+    if isinstance(value, dict):
+        return {"shape": "object", "field_count": len(value)}
+    if isinstance(value, (list, tuple)):
+        return {"shape": "array", "item_count": len(value)}
+    if isinstance(value, str):
+        return {"shape": "string", "length": len(value)}
+    if value is None:
+        return {"shape": "null"}
+    if isinstance(value, bool):
+        return {"shape": "boolean"}
+    if isinstance(value, (int, float)):
+        return {"shape": "number"}
+    return {"shape": "other"}
+
+
+def _safe_audit_actor(actor):
+    """Keep the authenticated agent label while removing control characters."""
+    value = str(actor or "agent")
+    value = "".join(char for char in value if ord(char) >= 0x20 and ord(char) != 0x7F)
+    return value[:80] or "agent"
+
+
+def _audit_result_summary(result, ok):
+    summary = {"outcome": "success" if ok else "failure", **_audit_value_shape(result)}
+    if isinstance(result, dict):
+        error_kind = result.get("error_kind")
+        if isinstance(error_kind, str) and error_kind in _AUDIT_SAFE_ERROR_KINDS:
+            summary["error_kind"] = error_kind
+        correlation_id = result.get("correlation_id")
+        if isinstance(correlation_id, str) and re.fullmatch(r"[a-f0-9]{16}", correlation_id):
+            summary["correlation_id"] = correlation_id
+    return summary
+
+
+def _safe_purge_summary(purge):
+    purge = purge if isinstance(purge, dict) else {}
+    safe_counts = {}
+    counts = purge.get("deleted_rows")
+    if isinstance(counts, dict):
+        for key, value in counts.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_:.-]{1,80}", key):
+                continue
+            try:
+                safe_counts[key] = max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+    reasons = {
+        "archivebox_external_retained", "keyless_cache_purge_failed",
+        "local_dossier_cleanup_failed", "renderer_snapshot_shared_retained",
+    }
+    partial = purge.get("partial_reasons")
+    return {
+        "complete": False,
+        "partial": True,
+        "retryable": bool(purge.get("retryable")),
+        "deleted_rows": safe_counts,
+        "deleted_files": _safe_nonnegative_int(purge.get("deleted_files")),
+        "retained_external_archives": _safe_nonnegative_int(purge.get("retained_external_archives")),
+        "retained_shared_snapshots": _safe_nonnegative_int(purge.get("retained_shared_snapshots")),
+        "partial_reasons": [reason for reason in partial if isinstance(reason, str) and reason in reasons]
+        if isinstance(partial, list) else [],
+    }
+
+
+def _safe_nonnegative_int(value):
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def require_human_confirmation(action: str, detail: dict = None) -> dict:
@@ -106,7 +185,15 @@ def _inv_metrics(inv: dict) -> dict:
             "findings_total": findings.get("findings", 0),
         }
     except Exception as exc:
-        return {"entities": 0, "confidence_global": None, "integrity_hash": "", "error": str(exc)}
+        correlation_id = error_privacy.log_internal_error("control", "GET", "api.control", exc)
+        return {
+            "entities": 0,
+            "confidence_global": None,
+            "integrity_hash": "",
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "error_kind": "internal_error",
+            "correlation_id": correlation_id,
+        }
 
 
 def list_investigations() -> dict:
@@ -150,7 +237,7 @@ def create_investigation(body: dict) -> dict:
     items.insert(0, inv)
     A.save_investigations(items)
     activate_investigation(inv["id"])
-    A.log_activity("control", f"Dossier créé via API de contrôle : {inv['id']} ({target})")
+    A.log_activity("control", "Dossier créé via API de contrôle.")
     return {"ok": True, "investigation": inv, **list_investigations()}
 
 
@@ -190,7 +277,7 @@ def export_investigation(inv_id: str, fmt: str = "json") -> dict:
         path = out_dir / f"export_{int(time.time())}.md"
         path.write_bytes(md)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    A.log_activity("control", f"Export dossier {inv_id} ({fmt}) -> {path.name} sha256={digest[:16]}…")
+    A.log_activity("control", f"Export dossier terminé (format {fmt}).")
     return {"ok": True, "inv_id": inv_id, "format": fmt, "path": str(path), "sha256": digest, "size_bytes": path.stat().st_size}
 
 
@@ -204,16 +291,29 @@ def delete_investigation(inv_id: str, human_confirmed: bool = False) -> dict:
     try:
         purge = vault.purge_investigation_data(inv_id)
     except Exception as exc:
-        return {"ok": False, "error": f"Purge du dossier impossible : {exc}", "inv_id": inv_id}
-    if not isinstance(purge, dict):
-        return {"ok": False, "error": "Résultat de purge invalide; dossier conservé.", "inv_id": inv_id}
-    if not purge.get("ok"):
+        correlation_id = error_privacy.log_internal_error("control", "OTHER", "api.control", exc)
         return {
             "ok": False,
-            "error": "Purge incomplète; le dossier est conservé pour permettre une nouvelle tentative.",
-            "inv_id": inv_id,
-            "purge": purge,
-            "errors": list(purge.get("errors") or []),
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "error_kind": "purge_incomplete",
+            "correlation_id": correlation_id,
+        }
+    if not isinstance(purge, dict):
+        correlation_id = error_privacy.log_internal_error("control", "OTHER", "api.control", "PurgeResultInvalid")
+        return {
+            "ok": False,
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "error_kind": "purge_result_invalid",
+            "correlation_id": correlation_id,
+        }
+    if not purge.get("ok"):
+        correlation_id = error_privacy.log_internal_error("control", "OTHER", "api.control", "PurgeIncomplete")
+        return {
+            "ok": False,
+            "error": "La purge est incomplète; le dossier est conservé pour une nouvelle tentative.",
+            "error_kind": "purge_incomplete",
+            "correlation_id": correlation_id,
+            "purge": _safe_purge_summary(purge),
         }
     A.save_investigations([i for i in items if i.get("id") != inv_id])
     return {
@@ -227,7 +327,13 @@ def delete_investigation(inv_id: str, human_confirmed: bool = False) -> dict:
 
 def delete_purge_summary(purge: dict) -> dict:
     """Expose partial retention counts so callers cannot report a full deletion."""
-    reasons = list(purge.get("partial_reasons") or [])
+    allowed_reasons = {
+        "archivebox_external_retained", "keyless_cache_purge_failed",
+        "local_dossier_cleanup_failed", "renderer_snapshot_shared_retained",
+    }
+    raw_reasons = purge.get("partial_reasons")
+    reasons = [reason for reason in raw_reasons if isinstance(reason, str) and reason in allowed_reasons] \
+        if isinstance(raw_reasons, list) else []
     try:
         retained_external = max(0, int(purge.get("retained_external_archives", 0) or 0))
     except (TypeError, ValueError):
@@ -377,9 +483,17 @@ def _run_job(job_id: str) -> None:
                 results = connectors_registry.run_connector_sync(conn, job["entity_type"], job["query"], {"inv_id": job["inv_id"], "opsec": route})
             except Exception as exc:
                 results = []
+                correlation_id = error_privacy.log_internal_error(
+                    "control", "POST", "api.control", exc
+                )
+                safe_error = f"Échec d’un connecteur. Corrélation : {correlation_id}"
                 with _JOBS_LOCK:
-                    _JOBS[job_id]["errors"].append(f"{conn.name}: {exc}")
-                _publish_job(job_id, "connector.failed", {"connector": conn.name, "error": str(exc)})
+                    _JOBS[job_id]["errors"].append(safe_error)
+                _publish_job(job_id, "connector.failed", {
+                    "connector": conn.name,
+                    "error": "Échec d’un connecteur.",
+                    "correlation_id": correlation_id,
+                })
             latency_ms = int((time.time() - started) * 1000)
             all_results.extend(results)
             for r in results:
@@ -420,12 +534,18 @@ def _run_job(job_id: str) -> None:
             except Exception:
                 pass
     except Exception as exc:
+        correlation_id = error_privacy.log_internal_error("control", "POST", "api.control", exc)
+        safe_error = f"{error_privacy.GENERIC_INTERNAL_ERROR} Corrélation : {correlation_id}"
         with _JOBS_LOCK:
             if job_id in _JOBS:
                 _JOBS[job_id]["status"] = "error"
-                _JOBS[job_id]["errors"].append(str(exc))
+                _JOBS[job_id]["errors"].append(safe_error)
                 _JOBS[job_id]["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        _publish_job(job_id, "job.failed", {"error": str(exc)})
+                _JOBS[job_id]["correlation_id"] = correlation_id
+        _publish_job(job_id, "job.failed", {
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "correlation_id": correlation_id,
+        })
 
 
 def job_status(job_id: str) -> dict:
@@ -490,6 +610,14 @@ def add_vault_entity(inv_id: str, entity: dict) -> dict:
         confidence = 0.7
     source = str(entity.get("source", "ai_agent") or "ai_agent")[:40]
     reasoning = str(entity.get("reasoning", ""))[:2000]
+    audit_type_allowlist = frozenset({
+        "address", "analytics_id", "asn", "avatar", "bio_text", "company", "crypto_address",
+        "date", "domain", "email", "hash", "iban", "ip", "ip_v4", "ip_v6", "keyword",
+        "name", "named_entity", "onion", "organization", "person", "person_name", "phone",
+        "pgp_key", "siren", "siret", "social_profile", "ssh_key", "tls_cert", "url", "username",
+    })
+    normalized_audit_type = etype.strip().lower().removeprefix("type:").replace("-", "_")
+    safe_audit_type = normalized_audit_type if normalized_audit_type in audit_type_allowlist else "other"
     A = _app()
     items = A.load_investigations()
     inv = next((i for i in items if i.get("id") == inv_id), None)
@@ -515,7 +643,13 @@ def add_vault_entity(inv_id: str, entity: dict) -> dict:
         sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"ai_entity": value[:80]}})
     except Exception:
         pass
-    agent_audit.log_call(actor=source, tool="add_vault_evidence", params={"inv_id": inv_id, "type": etype, "value": value[:120]}, result={"stored": stored}, scope="analyst")
+    agent_audit.log_call(
+        actor="agent",
+        tool="add_vault_evidence",
+        params={"shape": "object", "field_count": len(entity), "entity_type": safe_audit_type},
+        result={"outcome": "success", "stored": _safe_nonnegative_int(stored)},
+        scope="analyst",
+    )
     return {"ok": True, "stored": stored, "inv_id": inv_id, "entity": {"type": etype, "value": value, "confidence": confidence, "source": source}}
 
 
@@ -672,14 +806,30 @@ def audited_call(actor: str, scope: str, tool: str, fn, params: dict = None):
     started = time.time()
     try:
         result = fn()
-        ok = not (isinstance(result, dict) and result.get("ok") is False)
-        entry = agent_audit.log_call(actor=actor, tool=tool, params=params or {}, result=result if isinstance(result, dict) else {"value": result}, duration_ms=(time.time() - started) * 1000.0, scope=scope, ok=ok)
-        if isinstance(result, dict):
-            result.setdefault("audit_id", entry.get("ts", ""))
-        return result
     except Exception as exc:
-        agent_audit.log_call(actor=actor, tool=tool, params=params or {}, result=str(exc), duration_ms=(time.time() - started) * 1000.0, scope=scope, ok=False)
-        return {"ok": False, "error": str(exc)}
+        correlation_id = error_privacy.log_internal_error("control", "OTHER", "api.control", exc)
+        result = {
+            "ok": False,
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "error_kind": "internal_error",
+            "correlation_id": correlation_id,
+        }
+        ok = False
+    else:
+        ok = not (isinstance(result, dict) and result.get("ok") is False)
+
+    audit_entry = agent_audit.log_call(
+        actor=_safe_audit_actor(actor),
+        tool=tool,
+        params=_audit_value_shape(params or {}),
+        result=_audit_result_summary(result, ok),
+        duration_ms=(time.time() - started) * 1000.0,
+        scope=scope,
+        ok=ok,
+    )
+    if isinstance(result, dict):
+        result.setdefault("audit_id", audit_entry.get("ts", ""))
+    return result
 
 
 def authorize(headers, required_scope: str) -> dict:
@@ -708,7 +858,13 @@ def _seal_and_export(args: dict) -> dict:
         verif = evidence_sealer.build_verifiable_export(inv_id, "json" if fmt in ("json", "forensic_archive") else "md")
         out["verifiable_export"] = {k: verif.get(k) for k in ("ok", "path", "sha256", "custody")}
     except Exception as exc:
-        out["verifiable_export"] = {"ok": False, "error": str(exc)}
+        correlation_id = error_privacy.log_internal_error("control", "OTHER", "api.control", exc)
+        out["verifiable_export"] = {
+            "ok": False,
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "error_kind": "internal_error",
+            "correlation_id": correlation_id,
+        }
     return out
 
 

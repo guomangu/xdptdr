@@ -30,6 +30,7 @@ import connector_result
 import darkweb
 import deep_sources
 from connectors import registry as connectors_registry
+import error_privacy
 import export_service
 import http_router
 import investigation_service
@@ -370,25 +371,45 @@ def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight
                 return int(st_res or 0)
 
             exec_res = pivot_playbooks.execute_pivot_playbook(plan, searxng_fn=_run_sx)
+            pivot_failure_id = ""
+            result = exec_res
+            if not exec_res.get("ok") and not exec_res.get("skipped"):
+                pivot_failure_id = error_privacy.log_internal_error(
+                    "http", "POST", "api.investigations", "PivotPlaybookFailure"
+                )
+                result = {
+                    key: value for key, value in exec_res.items()
+                    if key != "errors"
+                }
+                result["errors"] = [error_privacy.GENERIC_INTERNAL_ERROR]
+                result["correlation_id"] = pivot_failure_id
             if piv_id:
                 vault.update_pivot_status(
                     piv_id,
                     "done" if exec_res.get("ok") else ("skipped" if exec_res.get("skipped") else "error"),
                     connectors_run=exec_res.get("connectors_run", []),
                     findings_produced=exec_res.get("findings_produced", 0),
-                    error_msg="; ".join(exec_res.get("errors", [])),
+                    error_msg=f"{error_privacy.GENERIC_INTERNAL_ERROR} Corrélation : {pivot_failure_id}" if pivot_failure_id else "",
                 )
-            sse_bus.publish(inv_id, "pivot.progress", {
-                "inv_id": inv_id,
-                "current_entity": plan["entity_raw"],
+            pivot_event = {
                 "queue_pending": len(vault.list_pivot_queue(inv_id, status="pending")),
                 "queue_done": len(vault.list_pivot_queue(inv_id, status="done")),
                 "findings_added": exec_res.get("findings_produced", 0),
                 "client_seq": client_seq,
-            })
+            }
+            if pivot_failure_id:
+                pivot_event.update({
+                    "error": error_privacy.GENERIC_INTERNAL_ERROR,
+                    "correlation_id": pivot_failure_id,
+                })
+            else:
+                pivot_event.update({
+                    "inv_id": inv_id,
+                    "current_entity": plan["entity_raw"],
+                })
+            sse_bus.publish(inv_id, "pivot.progress", pivot_event)
             if exec_res.get("findings_produced", 0) > 0:
                 sse_bus.publish(inv_id, "tree.invalidated", {"inv_id": inv_id, "stats": {"pivot_added": exec_res["findings_produced"]}, "client_seq": client_seq})
-            result = exec_res
 
         elif action == "archive_url":
             url = str(p.get("url") or "").strip()
@@ -449,9 +470,14 @@ def _run_dispatched_action(job_id, inv_id, action, payload, client_seq, inflight
             "result": result,
         })
     except Exception as exc:
+        correlation_id = error_privacy.log_internal_error(
+            "http", "POST", "api.investigations", exc
+        )
         sse_bus.publish(inv_id, "action.ack", {
             "job_id": job_id, "action": action, "target_id": target_id,
-            "client_seq": client_seq, "state": "error", "error": str(exc)[:240],
+            "client_seq": client_seq, "state": "error",
+            "error": error_privacy.GENERIC_INTERNAL_ERROR,
+            "correlation_id": correlation_id,
         })
     finally:
         with _INFLIGHT_LOCK:
@@ -4397,8 +4423,22 @@ class HubHandler(BaseHTTPRequestHandler):
         self._send_method_not_allowed()
 
     def log_message(self, fmt, *args):
-        message = re.sub(r"(?i)([?&]cursor=)[^&\s\"']*", r"\1[redacted]", fmt % args)
-        print(f"[osint-hub] {self.address_string()} - {message}", flush=True)
+        method = "OTHER"
+        status = "unknown"
+        if args:
+            request_line = args[0]
+            if isinstance(request_line, str) and request_line:
+                candidate = request_line.split(" ", 1)[0].upper()
+                if candidate in {"GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"}:
+                    method = candidate
+            if len(args) > 1:
+                try:
+                    status_code = int(args[1])
+                    if 100 <= status_code <= 599:
+                        status = str(status_code)
+                except (TypeError, ValueError):
+                    pass
+        print(f"[osint-hub] HTTP method={method} status={status}", flush=True)
 
 
 if __name__ == "__main__":

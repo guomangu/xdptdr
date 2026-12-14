@@ -23,6 +23,7 @@ import darkweb
 import deep_sources
 from connectors import registry as connectors_registry
 import export_service
+import error_privacy
 import http_router
 import investigation_service
 import mcp_server
@@ -194,7 +195,11 @@ def handle_post(handler, parsed, body, A=None) -> bool:
         elif error in ("missing_inv_id", "invalid_decision", "invalid_candidate_id"):
             status = 400
         else:
-            status = 500
+            safe_error = error_privacy.report_http_error(
+                "vault", "POST", "api.vault.contact_reviews", "ContactReviewFailure"
+            )
+            handler._send_json(safe_error, status=500)
+            return True
         handler._send_json(result, status=status)
         return True
     if parsed.path == "/api/vault/merge":

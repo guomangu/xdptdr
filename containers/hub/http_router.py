@@ -13,6 +13,7 @@ import urllib.parse
 
 import export_service
 import sse_bus
+import error_privacy
 
 
 _STATIC_MIME = {
@@ -327,21 +328,17 @@ def _safe_send_json(handler, payload, status):
         pass
 
 
-def _log_http_error(method, path, exc):
-    try:
-        from app import log_activity
-        log_activity("http", f"Erreur interne {method} {path} : {exc}", level="error")
-    except Exception:
-        try:
-            print(f"[osint-hub] Erreur interne {method} {path} : {exc}", flush=True)
-        except Exception:
-            pass
+def _log_http_error(method, path, exc, correlation_id=None):
+    route_group = error_privacy.safe_http_route_group(path)
+    component = "mcp" if route_group == "api.mcp" else "http"
+    return error_privacy.log_internal_error(component, method, route_group, exc, correlation_id)
 
 
 def handle_get_safe(handler):
     """do_GET avec garde-fou global : AUCUNE erreur de route ne coupe la connexion
     sans réponse JSON 500 (sinon l'UI perdrait la recherche en cours)."""
     import urllib.parse
+    parsed = None
     try:
         parsed = urllib.parse.urlparse(handler.path)
         qs = urllib.parse.parse_qs(parsed.query)
@@ -352,15 +349,21 @@ def handle_get_safe(handler):
     except (BrokenPipeError, ConnectionResetError):
         pass
     except RequestBodyError as exc:
-        _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
+        if exc.status < 500:
+            _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
+        else:
+            correlation_id = _log_http_error("GET", parsed.path if parsed else handler.path, exc)
+            _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
     except Exception as exc:
-        _log_http_error("GET", handler.path, exc)
-        _safe_send_json(handler, {"ok": False, "error": f"Erreur interne : {exc}"}, 500)
+        correlation_id = _log_http_error("GET", parsed.path if parsed else handler.path, exc)
+        _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
 
 
 def handle_post_safe(handler):
     """do_POST avec garde-fou global : réponse JSON 500 garantie à chaque requête POST."""
     import urllib.parse
+    parsed = None
+    body = None
     try:
         parsed = urllib.parse.urlparse(handler.path)
         body = handler._read_json_body()
@@ -372,10 +375,30 @@ def handle_post_safe(handler):
     except (BrokenPipeError, ConnectionResetError):
         pass
     except RequestBodyError as exc:
-        _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
+        if exc.status < 500:
+            _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
+        else:
+            correlation_id = _log_http_error("POST", parsed.path if parsed else handler.path, exc)
+            _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
     except Exception as exc:
-        _log_http_error("POST", handler.path, exc)
-        _safe_send_json(handler, {"ok": False, "error": f"Erreur interne : {exc}"}, 500)
+        route = parsed.path if parsed else handler.path
+        correlation_id = _log_http_error("POST", route, exc)
+        if error_privacy.safe_http_route_group(route) == "api.mcp":
+            request_id = body.get("id") if isinstance(body, dict) else None
+            payload = {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {
+                    "code": -32603,
+                    "message": error_privacy.GENERIC_MCP_ERROR,
+                    "data": error_privacy.mcp_error_data(correlation_id),
+                },
+            }
+            # MCP transports JSON-RPC errors in the response body; keep its
+            # established HTTP 200 envelope while retaining JSON-RPC -32603.
+            _safe_send_json(handler, payload, 200)
+        else:
+            _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
 
 
 def handle_export_investigation(handler, inv_id: str, fmt: str, load_investigations_fn, vault_mod) -> None:

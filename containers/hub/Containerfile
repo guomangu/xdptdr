@@ -17,6 +17,7 @@ COPY hub/tree_engine.py /opt/osint-hub/tree_engine.py
 COPY hub/tree_scoring.py /opt/osint-hub/tree_scoring.py
 COPY hub/tree_builder.py /opt/osint-hub/tree_builder.py
 COPY hub/mcp_server.py /opt/osint-hub/mcp_server.py
+COPY hub/error_privacy.py /opt/osint-hub/error_privacy.py
 COPY hub/vault_crypto.py /opt/osint-hub/vault_crypto.py
 COPY hub/vault_schema.py /opt/osint-hub/vault_schema.py
 COPY hub/vault_correlator.py /opt/osint-hub/vault_correlator.py
