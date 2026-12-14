@@ -3,6 +3,7 @@ const ENRICHMENT_JOB_STORAGE_KEY = 'xdptdr_enrichment_job_ids_v1';
 const MAX_TRACKED_ENRICHMENT_JOBS = 128;
 const _trackedEnrichmentJobs = new Map();
 const _untrackedMonitorStatuses = {};
+let _untrackedEnrichmentStatus = null;
 let _enrichmentPollTimer = null;
 let _enrichmentPollRunning = false;
 
@@ -53,10 +54,15 @@ function createTrackedEnrichmentJob(id, response = {}, restored = false) {
     restored: restored || !!(previous && previous.restored),
   };
   if (!_trackedEnrichmentJobs.has(id) && _trackedEnrichmentJobs.size >= MAX_TRACKED_ENRICHMENT_JOBS) {
-    const oldestId = _trackedEnrichmentJobs.keys().next().value;
-    if (oldestId) _trackedEnrichmentJobs.delete(oldestId);
+    const terminalJob = Array.from(_trackedEnrichmentJobs.values()).find(trackedJobIsTerminal);
+    if (!terminalJob) {
+      _untrackedEnrichmentStatus = 'unknown';
+      return null;
+    }
+    _trackedEnrichmentJobs.delete(terminalJob.id);
   }
   _trackedEnrichmentJobs.set(id, record);
+  renderTrackedInvestigationProgress();
   refreshTrackedEnrichmentPersistence();
   return record;
 }
@@ -83,8 +89,12 @@ function refreshTrackedEnrichmentPersistence() {
 function renderTrackedInvestigationProgress() {
   const jobs = Array.from(_trackedEnrichmentJobs.values());
   const hasUntrackedMonitor = Object.keys(_untrackedMonitorStatuses).length > 0;
-  if (!jobs.length && !hasUntrackedMonitor) return;
-  renderInvestigationProgress({jobs, untracked_monitor_states: _untrackedMonitorStatuses});
+  if (!jobs.length && !hasUntrackedMonitor && !_untrackedEnrichmentStatus) return;
+  renderInvestigationProgress({
+    jobs,
+    untracked_monitor_states: _untrackedMonitorStatuses,
+    untracked_enrichment_status: _untrackedEnrichmentStatus,
+  });
 }
 
 function scheduleEnrichmentPolling(delay = 3000) {
@@ -97,6 +107,7 @@ function scheduleEnrichmentPolling(delay = 3000) {
 async function pollInvestigationEnrichmentStatus(jobId, options = {}) {
   if (!validEnrichmentJobId(jobId)) return null;
   const current = _trackedEnrichmentJobs.get(jobId) || createTrackedEnrichmentJob(jobId, {}, true);
+  if (!current) return null;
   try {
     const response = await api('/api/investigate/status?job_id=' + encodeURIComponent(jobId), {timeoutMs: 10000});
     if (!response || response.ok !== true || (response.enrichment_job_id && response.enrichment_job_id !== jobId)) {
@@ -142,6 +153,10 @@ function trackInvestigationEnrichment(response) {
   const id = response && response.enrichment_job_id;
   if (!validEnrichmentJobId(id)) return;
   const job = createTrackedEnrichmentJob(id, response);
+  if (!job) {
+    renderTrackedInvestigationProgress();
+    return;
+  }
   renderTrackedInvestigationProgress();
   if (['pending', 'running'].includes(String(job.tracked_enrichment_status || '').toLowerCase())) {
     pollInvestigationEnrichmentStatus(id);
