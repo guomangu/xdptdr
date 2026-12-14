@@ -53,6 +53,17 @@ def handle_get(handler, parsed, qs, A=None) -> bool:
             handler._send_json({"ok": True, "terms": vault.search_terms(q, limit=14)})
         return True
     if parsed.path == "/api/investigate/status":
+        job_values = urllib.parse.parse_qs(parsed.query, keep_blank_values=True).get("job_id")
+        if job_values is not None:
+            if len(job_values) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", job_values[0]):
+                handler._send_json({"ok": False, "error": "Identifiant de tâche invalide."}, status=400)
+                return True
+            projection = A.enrichment_job_status(job_values[0])
+            if projection is None:
+                handler._send_json({"ok": False, "error": "Tâche introuvable ou expirée."}, status=404)
+                return True
+            handler._send_json({"ok": True, **projection})
+            return True
         handler._send_json({"ok": True, "status": A.investigate_status()})
         return True
     if parsed.path == "/api/stream":
@@ -125,6 +136,17 @@ def handle_post(handler, parsed, body, A=None) -> bool:
             }, status=409)
             return True
         try:
+            enrichment_job_id = A.create_enrichment_job()
+        except Exception:
+            enrichment_job_id = None
+        if not enrichment_job_id:
+            A._investigate_end(ok=False, error="")
+            handler._send_json({
+                "ok": False,
+                "error": "Le suivi des tâches est temporairement indisponible.",
+            }, status=503)
+            return True
+        try:
             res = A.perform_investigation(
                 target=target,
                 name=str(body.get("name", "")).strip(),
@@ -141,12 +163,21 @@ def handle_post(handler, parsed, body, A=None) -> bool:
                 autopivot_depth=int(body.get("autopivot_depth", 0) if body.get("autopivot_depth") is not None else (2 if not inv_id_req else 0)),
                 inv_id=inv_id_req or None,
                 append_tokens=append_tokens,
+                enrichment_job_id=enrichment_job_id,
             )
         except Exception as exc:  # la recherche ne doit jamais laisser le verrou bloqué
             res = {"ok": False, "error": f"Erreur interne pendant la recherche : {exc}"}
+            A.seal_enrichment_job(enrichment_job_id, failed=True)
             A._investigate_end(ok=False, error=str(exc))
+            projection = A.enrichment_job_status(enrichment_job_id)
+            if projection:
+                res.update(projection)
             handler._send_json(res, status=500)
             return True
+        A.seal_enrichment_job(enrichment_job_id, failed=not bool(res.get("ok")))
+        projection = A.enrichment_job_status(enrichment_job_id)
+        if projection:
+            res.update(projection)
         A._investigate_end(ok=bool(res.get("ok")), error=str(res.get("error", "")))
         handler._send_json(res)
         return True
