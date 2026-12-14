@@ -105,12 +105,22 @@ class HubStartupCacheMigrationTests(unittest.TestCase):
                 keyless_cache._CACHE_PATH = previous_cache_path_key
 
         app_source = Path(app.__file__).read_text(encoding="utf-8")
-        main_block = app_source.split('if __name__ == "__main__":', 1)[1]
+        run_server_block = app_source.split("def _run_hub_server(", 1)[1].split("\n\ndef ", 1)[0]
+        proxy_start = run_server_block.index("proxy = _start_archivebox_filter_proxy()")
+        storage_start = run_server_block.index("initialize_runtime_storage()")
+        http_listener_start = run_server_block.index("http_server_factory((")
         self.assertLess(
-            main_block.index("initialize_runtime_storage()"),
-            main_block.index("ThreadingHTTPServer("),
+            proxy_start,
+            storage_start,
+            "the egress filter must bind before Hub storage startup",
+        )
+        self.assertLess(
+            storage_start,
+            http_listener_start,
             "storage migration must complete before the Hub starts accepting /api/health",
         )
+        main_block = app_source.split('if __name__ == "__main__":', 1)[1]
+        self.assertIn("_run_hub_server()", main_block)
 
 
 if __name__ == "__main__":
