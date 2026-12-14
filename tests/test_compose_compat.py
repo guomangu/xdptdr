@@ -185,6 +185,16 @@ class ComposeReadinessContractTests(unittest.TestCase):
         cls.text = COMPOSE_FILE.read_text(encoding="utf-8")
         cls.services = _service_blocks(cls.text)
 
+    def test_archivebox_requires_tls_certificate_validation(self):
+        archivebox = self.services.get("archivebox")
+        self.assertIsNotNone(archivebox, "ArchiveBox service is missing from compose.yml")
+        self.assertRegex(
+            archivebox,
+            r"(?m)^      - CHECK_SSL_VALIDITY=True\s*$",
+            "ArchiveBox must explicitly validate TLS certificates in Compose",
+        )
+        self.assertNotRegex(archivebox, r"(?m)^      - CHECK_SSL_VALIDITY=False\s*$")
+
     def test_shared_network_services_wait_for_healthy_sentinel_and_specific_peers(self):
         for name, block in self.services.items():
             if 'network_mode: "service:sentinel-dvpn"' not in block:
