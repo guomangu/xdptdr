@@ -42,13 +42,13 @@ class HubReadinessHelperTests(unittest.TestCase):
             result = self._run_helper(
                 """
                 SECONDS=0
-                curl_calls=0
                 curl() {
-                  curl_calls=$((curl_calls + 1))
                   printf '%s\\n' "$*" >> "$READINESS_CALL_LOG"
+                  local call_lines=()
+                  mapfile -t call_lines < "$READINESS_CALL_LOG"
                   printf '%s\\n' 'SYNTHETIC_RESPONSE_SECRET' >&2
                   printf '%s\\n' 'SYNTHETIC_CURL_DIAGNOSTIC' >&2
-                  if (( curl_calls < 3 )); then return 7; fi
+                  if (( ${#call_lines[@]} < 3 )); then return 7; fi
                   printf '200'
                   return 0
                 }
