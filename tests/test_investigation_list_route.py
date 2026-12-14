@@ -113,6 +113,19 @@ class InvestigationListRouteTests(unittest.TestCase):
 
         self.assert_storage_error_is_generic(response, marker)
 
+    def test_symlink_to_valid_storage_is_rejected_without_leaking_its_contents(self):
+        target = Path(self.temp_dir.name) / "synthetic-valid-target.json"
+        marker = "SYNTHETIC-SYMLINK-SECRET"
+        target.write_text(json.dumps([{"id": marker}]), encoding="utf-8")
+        try:
+            self.app.INVESTIGATIONS_FILE.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks are unavailable in this environment: {exc}")
+
+        response = self.request_list()
+
+        self.assert_storage_error_is_generic(response, marker)
+
 
 if __name__ == "__main__":
     unittest.main()
