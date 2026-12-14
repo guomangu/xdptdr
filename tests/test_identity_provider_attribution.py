@@ -456,6 +456,35 @@ class IdentityProviderAttributionTests(unittest.TestCase):
                     self.assertNotIn("AFFILIATED_WITH", relation_types)
 
 
+
+    def test_person_employer_legal_form_does_not_override_name_and_dob_scope(self):
+        raw_target = "Aster Example née le 23/04/1991, employé chez Synthetic Widgets SAS"
+        spec = self._person_spec(raw_target)
+        self.assertEqual(spec.get("kind"), "person")
+        self.assertEqual(spec.get("core_tokens"), ["aster", "example"])
+        self.assertEqual(spec.get("birth_date"), "1991-04-23")
+
+        for director_dob, should_affiliate in (("1991-05-02", False), ("1991-04-02", True)):
+            with self.subTest(director_birth_month=director_dob[:7]):
+                inv_id = f"{SYNTHETIC_INV_PREFIX}employer-sas-{director_dob[:7]}"
+                _, requests = self._run_enterprises(
+                    spec,
+                    inv_id,
+                    [self._enterprise(director_first="Aster", director_last="Example", director_dob=director_dob)],
+                )
+                self.assertEqual(len(requests), 2)
+                for url, _ in requests:
+                    query = parse_qs(urlsplit(url).query)
+                    self.assertEqual(query.get("type_personne"), ["dirigeant"])
+                    self.assertEqual(query.get("date_naissance_personne_min"), ["1991-04"])
+                    self.assertEqual(query.get("date_naissance_personne_max"), ["1991-04"])
+                    self.assertNotIn("Synthetic Widgets SAS", query.get("q", [""])[0])
+                relation_types = {edge.get("relation_type") for edge in self._edges(inv_id)}
+                if should_affiliate:
+                    self.assertIn("AFFILIATED_WITH", relation_types)
+                else:
+                    self.assertNotIn("AFFILIATED_WITH", relation_types)
+
     def test_synthetic_legal_form_is_a_company_target_without_person_filters(self):
         # The current taxonomy parser classifies multiword text as person. The
         # provider must still recognize this unambiguous corporate suffix.
