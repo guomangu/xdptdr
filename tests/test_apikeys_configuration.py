@@ -213,7 +213,9 @@ let pendingApi = null;
 async function api(url, options = {}) {
   apiCalls.push({url, options});
   if (pendingApi) return await pendingApi;
-  return responses.shift();
+  const response = responses.shift();
+  if (response && response.reject) throw new Error(response.reject);
+  return response;
 }
 const toastCalls = [];
 function toast(message) { toastCalls.push(String(message)); }
@@ -258,17 +260,48 @@ async function main() {
   assertEnabled(true);
   assert.equal(document.getElementById('ak-github').value, '••••6812');
 
+  // A save that races with corruption must lock and clear the form too.
+  setFormValues('synthetic stale value before POST');
+  responses = [{ok: false, state: 'invalid', error: 'synthetic POST parser detail'}];
+  await context.testSave();
+  assertEnabled(false);
+  assert.ok(providers.every(p => document.getElementById('ak-' + p).value === ''), 'invalid POST must clear values');
+  const postRecoveryStatus = document.getElementById('ak-status').textContent;
+  assert.match(postRecoveryStatus.toLowerCase(), /corrige|restaur|local/);
+  assert.ok(!postRecoveryStatus.includes('synthetic POST parser detail'));
+
   // Invalid state clears prior values, announces a safe status, and prevents POST.
   responses = [{ok: false, state: 'invalid', error: 'synthetic parser/path detail must not be shown'}];
   await context.testOpen();
   assertEnabled(false);
   assert.ok(providers.every(p => document.getElementById('ak-' + p).value === ''), 'invalid state must clear values');
-  const status = document.getElementById('ak-status').textContent;
-  assert.ok(status.length > 0);
-  assert.ok(!status.includes('synthetic parser/path detail'));
+  const recoveryStatus = document.getElementById('ak-status').textContent;
+  assert.match(recoveryStatus.toLowerCase(), /corrige|restaur|local/);
+  assert.ok(!recoveryStatus.includes('synthetic parser/path detail'));
   const callsBeforeSave = apiCalls.length;
   await context.testSave();
   assert.equal(apiCalls.length, callsBeforeSave, 'save must not issue an API call while configuration is invalid');
+
+  // Transport, sanitized 5xx, and unexpected schema all fail closed with one
+  // generic verification message, distinct from the local-recovery guidance.
+  const genericFailures = [
+    {response: {ok: false, error: 'SYNTHETIC_HTTP_500_DETAIL'}},
+    {response: {ok: true, state: 'unknown', keys: keys()}, detail: 'SYNTHETIC_SCHEMA_DETAIL'},
+    {response: {reject: 'SYNTHETIC_TRANSPORT_DETAIL'}, detail: 'SYNTHETIC_TRANSPORT_DETAIL'},
+  ];
+  for (const failure of genericFailures) {
+    setFormValues('stale synthetic value before failed reload');
+    responses = [failure.response];
+    await context.testOpen();
+    assertEnabled(false);
+    assert.ok(providers.every(p => document.getElementById('ak-' + p).value === ''), 'failed load must clear values');
+    const genericStatus = document.getElementById('ak-status').textContent;
+    assert.match(genericStatus.toLowerCase(), /impossible.*vérifier/);
+    assert.notEqual(genericStatus, recoveryStatus, 'failure categories must have distinct guidance');
+    for (const detail of ['SYNTHETIC_HTTP_500_DETAIL', 'SYNTHETIC_SCHEMA_DETAIL', 'SYNTHETIC_TRANSPORT_DETAIL']) {
+      assert.ok(!genericStatus.includes(detail), 'must not expose ' + detail);
+    }
+  }
 
   // Reopening first clears stale values, even before an invalid response arrives.
   setFormValues('stale value from previous render');
