@@ -362,32 +362,103 @@ def _run_webcheck_async(url, inv_id, target, on_complete=None):
     return True
 
 
+def _invalid_archive_verification(
+    arch_id, seal_version=None, message="Archive impossible à vérifier.", error="", hmac_sealed=False
+):
+    return {
+        "ok": False,
+        "valid": False,
+        "tampered": False,
+        "archive_id": arch_id,
+        "seal_version": seal_version,
+        "verification_status": "invalid",
+        "verification_scope": "unknown",
+        "sha256_match": None,
+        "text_sha256_match": None,
+        "screenshot_sha256_match": None,
+        "hmac_sealed": bool(hmac_sealed),
+        "metadata_sealed": seal_version == 2,
+        "hmac_match": None,
+        "text_seal_present": False,
+        "message": message,
+        "error": error,
+    }
+
+
 def verify_archive(arch_id):
-    """Vérifie le contenu et, pour les sceaux v2, les métadonnées et chaque fichier."""
+    """Vérifie l'archive selon sa version de sceau, sans valider le legacy unsigned."""
     A.init_db()
     with A._DB_LOCK:
         conn = A._connect()
         try:
             row = conn.execute("SELECT * FROM archives WHERE id = ?", (arch_id,)).fetchone()
             if not row:
-                return {"ok": False, "valid": False, "error": "Archive introuvable."}
+                return _invalid_archive_verification(
+                    arch_id, message="Archive impossible à vérifier : archive introuvable.",
+                    error="Archive introuvable.",
+                )
             info = dict(row)
         finally:
             conn.close()
 
-    seal_version = int(info.get("seal_version") or 1)
+    raw_seal_version = info.get("seal_version")
+    if raw_seal_version in (None, ""):
+        raw_seal_version = 1
+    if type(raw_seal_version) is int:
+        seal_version = raw_seal_version
+    elif isinstance(raw_seal_version, str) and raw_seal_version in ("1", "2"):
+        seal_version = int(raw_seal_version)
+    else:
+        seal_version = None
+    if seal_version not in (1, 2):
+        return {
+            "ok": True,
+            "valid": False,
+            "tampered": False,
+            "archive_id": arch_id,
+            "seal_version": raw_seal_version,
+            "verification_status": "unsupported_version",
+            "verification_scope": "unknown",
+            "sha256_match": None,
+            "text_sha256_match": None,
+            "screenshot_sha256_match": None,
+            "hmac_sealed": bool(str(info.get("hmac_seal") or "")),
+            "metadata_sealed": False,
+            "hmac_match": None,
+            "text_seal_present": False,
+            "message": "Version du sceau non prise en charge; archive non vérifiée.",
+        }
+
     try:
         archive_root = vault_storage.resolve_storage_root(A.DATA_DIR, A.ARCHIVES_DIR)
         html_file = vault_storage.resolve_under_root(archive_root, info.get("html_path") or "")
         text_file = vault_storage.resolve_under_root(archive_root, info.get("text_path") or "")
         screenshot_path = str(info.get("screenshot_path") or "")
         screenshot_file = vault_storage.resolve_under_root(archive_root, screenshot_path) if screenshot_path else None
-    except (OSError, ValueError) as exc:
-        return {"ok": False, "valid": False, "error": f"Chemin d’archive refusé: {exc}"}
+    except (OSError, ValueError):
+        return _invalid_archive_verification(
+            arch_id, seal_version,
+            message="Archive impossible à vérifier : chemin manquant ou refusé.",
+            error="Chemin d’archive manquant ou refusé.",
+            hmac_sealed=bool(str(info.get("hmac_seal") or "")),
+        )
     if not html_file.is_file():
-        return {"ok": False, "valid": False, "error": "Fichier HTML manquant sur disque."}
+        return _invalid_archive_verification(
+            arch_id, seal_version,
+            message="Archive impossible à vérifier : fichier HTML manquant.",
+            error="Fichier HTML manquant sur disque.",
+            hmac_sealed=bool(str(info.get("hmac_seal") or "")),
+        )
 
-    html_bytes = html_file.read_bytes()
+    try:
+        html_bytes = html_file.read_bytes()
+    except OSError:
+        return _invalid_archive_verification(
+            arch_id, seal_version,
+            message="Archive impossible à vérifier : fichier HTML illisible.",
+            error="Fichier HTML illisible sur disque.",
+            hmac_sealed=bool(str(info.get("hmac_seal") or "")),
+        )
     actual_sha256 = hashlib.sha256(html_bytes).hexdigest()
     sha256_match = hmac.compare_digest(actual_sha256, str(info.get("sha256") or ""))
     stored_seal = str(info.get("hmac_seal") or "")
@@ -396,8 +467,28 @@ def verify_archive(arch_id):
     screenshot_sha256_match = None
     screenshot_sha256 = ""
     text_sha256 = ""
+    verification_scope = ""
+    tampered = False
+
+    # Missing referenced files are not proof of tampering by themselves: the
+    # archive cannot be evaluated until every recorded file can be read.
+    if (seal_version == 2 or str(info.get("text_path") or "")) and not text_file.is_file():
+        return _invalid_archive_verification(
+            arch_id, seal_version,
+            message="Archive impossible à vérifier : fichier texte manquant.",
+            error="Fichier texte manquant sur disque.",
+            hmac_sealed=bool(stored_seal),
+        )
+    if screenshot_path and (screenshot_file is None or not screenshot_file.is_file()):
+        return _invalid_archive_verification(
+            arch_id, seal_version,
+            message="Archive impossible à vérifier : capture d’écran manquante.",
+            error="Capture d’écran manquante sur disque.",
+            hmac_sealed=bool(stored_seal),
+        )
 
     if seal_version == 1:
+        verification_scope = "v1_content_and_legacy_fields" if stored_seal else "sha256_digest_only"
         expected_seal = A.compute_hmac_seal(
             actual_sha256,
             info.get("captured_at", ""),
@@ -406,14 +497,37 @@ def verify_archive(arch_id):
         )
         hmac_match = bool(stored_seal and hmac.compare_digest(expected_seal, stored_seal))
         if text_file.is_file():
-            txt_content = text_file.read_text(encoding="utf-8", errors="replace")
+            try:
+                txt_content = text_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return _invalid_archive_verification(
+                    arch_id, seal_version,
+                    message="Archive impossible à vérifier : fichier texte illisible.",
+                    error="Fichier texte illisible sur disque.",
+                    hmac_sealed=bool(stored_seal),
+                )
             text_seal_present = bool(stored_seal and f"HMAC-SEAL      : {stored_seal}" in txt_content)
-        # Legacy archive seals never covered title, URL, investigation, paths or
-        # sidecar files; keep them verifiable with the original v1 contract.
-        valid = sha256_match and (hmac_match if stored_seal else True)
+        # A legacy v1 HMAC authenticates only content hash, capture time, VPN IP
+        # and target. It cannot certify the complete archive as v2 does.
+        if not sha256_match or (stored_seal and not hmac_match):
+            verification_status = "tampered"
+            tampered = True
+        elif stored_seal and hmac_match:
+            verification_status = "legacy_content_only"
+        else:
+            verification_status = "unsigned_legacy"
     elif seal_version == 2:
+        verification_scope = "sha256_hmac_v2_content_sidecars_paths_metadata"
         if text_file.is_file():
-            txt_bytes = text_file.read_bytes()
+            try:
+                txt_bytes = text_file.read_bytes()
+            except OSError:
+                return _invalid_archive_verification(
+                    arch_id, seal_version,
+                    message="Archive impossible à vérifier : fichier texte illisible.",
+                    error="Fichier texte illisible sur disque.",
+                    hmac_sealed=bool(stored_seal),
+                )
             marker = b"\n=== PREUVE D'INT\xc3\x89GRIT\xc3\x89 OSINT HUB ===\n"
             marker_index = txt_bytes.find(marker)
             if marker_index >= 0 and txt_bytes.count(marker) == 1:
@@ -434,7 +548,16 @@ def verify_archive(arch_id):
                 )
         if screenshot_path:
             if screenshot_file and screenshot_file.is_file():
-                screenshot_sha256 = hashlib.sha256(screenshot_file.read_bytes()).hexdigest()
+                try:
+                    screenshot_bytes = screenshot_file.read_bytes()
+                except OSError:
+                    return _invalid_archive_verification(
+                        arch_id, seal_version,
+                        message="Archive impossible à vérifier : capture d’écran illisible.",
+                        error="Capture d’écran illisible sur disque.",
+                        hmac_sealed=bool(stored_seal),
+                    )
+                screenshot_sha256 = hashlib.sha256(screenshot_bytes).hexdigest()
                 screenshot_sha256_match = hmac.compare_digest(
                     screenshot_sha256, str(info.get("screenshot_sha256") or "")
                 )
@@ -460,18 +583,50 @@ def verify_archive(arch_id):
             source_snapshot_path=info.get("source_snapshot_path", ""),
         )
         hmac_match = bool(stored_seal and hmac.compare_digest(expected_seal, stored_seal))
-        valid = bool(
+        v2_valid = bool(
             sha256_match and text_sha256_match and screenshot_sha256_match
             and text_seal_present and hmac_match
         )
+        if v2_valid:
+            verification_status = "verified"
+        elif (
+            not sha256_match
+            or text_sha256_match is False
+            or screenshot_sha256_match is False
+            or (stored_seal and (not hmac_match or not text_seal_present))
+        ):
+            verification_status = "tampered"
+            tampered = True
+        else:
+            # A v2 record without its HMAC cannot be authenticated. Missing
+            # proof is distinct from a mismatch in proof that is present.
+            verification_status = "invalid"
+    valid = verification_status == "verified"
+    if verification_status == "verified":
+        message = "Archive vérifiée par SHA-256 + HMAC-SHA256 v2 (contenu, chemins, métadonnées et sidecars)."
+    elif verification_status == "legacy_content_only":
+        message = (
+            "Archive legacy : HMAC v1 vérifié dans sa portée historique "
+            "(SHA-256, date, IP VPN, cible). URL, titre, dossier, chemins et sidecars "
+            "ne sont pas scellés comme en v2."
+        )
+    elif verification_status == "unsigned_legacy":
+        message = (
+            "Archive legacy non scellée : SHA-256 correspond, mais aucune preuve HMAC "
+            "n’est présente; l’intégrité cryptographique n’est pas vérifiée."
+        )
+    elif verification_status == "invalid":
+        message = "Archive non vérifiable : preuve HMAC v2 absente ou preuve requise indisponible."
     else:
-        hmac_match = False
-        valid = False
+        message = "Altération détectée : les sommes de contrôle ou le HMAC ne concordent pas."
     return {
         "ok": True,
         "valid": valid,
+        "tampered": tampered,
         "archive_id": arch_id,
         "seal_version": seal_version,
+        "verification_status": verification_status,
+        "verification_scope": verification_scope,
         "sha256_match": sha256_match,
         "text_sha256_match": text_sha256_match,
         "screenshot_sha256_match": screenshot_sha256_match,
@@ -482,11 +637,7 @@ def verify_archive(arch_id):
         "sha256": actual_sha256,
         "captured_at": info.get("captured_at", ""),
         "vpn_ip": info.get("vpn_ip", ""),
-        "message": (
-            "Intégrité cryptographique VALIDÉE (SHA-256 + HMAC-SHA256 intacts)."
-            if (valid and stored_seal)
-            else ("SHA-256 intact (archive antérieure au scellement HMAC)." if valid else "ALERTE : altération détectée sur cette archive !")
-        ),
+        "message": message,
     }
 
 
@@ -505,22 +656,34 @@ def verify_all_archives(inv_id=""):
             conn.close()
 
     results = []
-    valid_count = 0
-    tampered_count = 0
+    counts = {
+        "verified": 0,
+        "legacy_content_only": 0,
+        "unsigned_legacy": 0,
+        "tampered": 0,
+        "unsupported_version": 0,
+        "invalid": 0,
+    }
     for item in ids:
         res = verify_archive(item["id"])
         res["title"] = item["title"]
         res["url"] = item["url"]
         results.append(res)
-        if res.get("valid"):
-            valid_count += 1
+        status = res.get("verification_status")
+        if status in counts:
+            counts[status] += 1
         else:
-            tampered_count += 1
+            counts["invalid"] += 1
     return {
         "ok": True,
         "total": len(results),
-        "valid": valid_count,
-        "tampered": tampered_count,
+        "valid": counts["verified"],
+        "verified": counts["verified"],
+        "legacy_content_only": counts["legacy_content_only"],
+        "unsigned_legacy": counts["unsigned_legacy"],
+        "tampered": counts["tampered"],
+        "unsupported_version": counts["unsupported_version"],
+        "invalid": counts["invalid"],
         "results": results,
     }
 

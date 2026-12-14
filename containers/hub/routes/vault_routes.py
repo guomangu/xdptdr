@@ -237,14 +237,30 @@ def handle_post(handler, parsed, body, A=None) -> bool:
     if parsed.path == "/api/archives/verify-all":
         inv_id = str(body.get("inv_id", "")).strip()
         res = vault.verify_all_archives(inv_id=inv_id)
-        A.log_activity("integrity", f"Audit HMAC en lot : {res['valid']}/{res['total']} archive(s) intègre(s)")
+        A.log_activity(
+            "integrity",
+            "Audit archives : "
+            f"{res['valid']} vérifiée(s), {res['legacy_content_only']} legacy v1 à portée limitée, "
+            f"{res['unsigned_legacy']} legacy non scellée(s), {res['tampered']} altérée(s), "
+            f"{res['unsupported_version'] + res['invalid']} non vérifiable(s) "
+            f"sur {res['total']} archive(s).",
+        )
         handler._send_json(res)
         return True
     if parsed.path.startswith("/api/archives/") and parsed.path.endswith("/verify"):
         parts = parsed.path.strip("/").split("/")
         arch_id = parts[2] if len(parts) >= 4 else ""
         res = vault.verify_archive(arch_id)
-        A.log_activity("integrity", f"Vérification archive {arch_id} -> {'OK' if res.get('valid') else 'ALERTE'}")
+        status_messages = {
+            "verified": "vérifiée",
+            "legacy_content_only": "legacy v1 vérifiée dans sa portée limitée",
+            "unsigned_legacy": "legacy non scellée, preuve HMAC absente",
+            "tampered": "altération détectée",
+            "unsupported_version": "version de sceau non prise en charge",
+            "invalid": "non vérifiable",
+        }
+        status_message = status_messages.get(res.get("verification_status"), "non vérifiable")
+        A.log_activity("integrity", f"Vérification archive {arch_id} -> {status_message}")
         handler._send_json(res)
         return True
     if parsed.path == "/api/vault/sync-spiderfoot":
