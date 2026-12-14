@@ -353,10 +353,18 @@ def handle_get_safe(handler):
             _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
         else:
             correlation_id = _log_http_error("GET", parsed.path if parsed else handler.path, exc)
-            _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
+            _safe_send_json(
+                handler,
+                error_privacy.http_error_payload(correlation_id, error_kind="internal_error"),
+                500,
+            )
     except Exception as exc:
         correlation_id = _log_http_error("GET", parsed.path if parsed else handler.path, exc)
-        _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
+        _safe_send_json(
+            handler,
+            error_privacy.http_error_payload(correlation_id, error_kind="internal_error"),
+            500,
+        )
 
 
 def handle_post_safe(handler):
@@ -379,7 +387,11 @@ def handle_post_safe(handler):
             _safe_send_json(handler, {"ok": False, "error": str(exc)}, exc.status)
         else:
             correlation_id = _log_http_error("POST", parsed.path if parsed else handler.path, exc)
-            _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
+            _safe_send_json(
+                handler,
+                error_privacy.http_error_payload(correlation_id, error_kind="internal_error"),
+                500,
+            )
     except Exception as exc:
         route = parsed.path if parsed else handler.path
         correlation_id = _log_http_error("POST", route, exc)
@@ -398,7 +410,11 @@ def handle_post_safe(handler):
             # established HTTP 200 envelope while retaining JSON-RPC -32603.
             _safe_send_json(handler, payload, 200)
         else:
-            _safe_send_json(handler, error_privacy.http_error_payload(correlation_id), 500)
+            _safe_send_json(
+                handler,
+                error_privacy.http_error_payload(correlation_id, error_kind="internal_error"),
+                500,
+            )
 
 
 def handle_export_investigation(handler, inv_id: str, fmt: str, load_investigations_fn, vault_mod) -> None:
