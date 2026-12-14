@@ -49,6 +49,7 @@ class HubReadinessHelperTests(unittest.TestCase):
                   printf '%s\\n' 'SYNTHETIC_RESPONSE_SECRET' >&2
                   printf '%s\\n' 'SYNTHETIC_CURL_DIAGNOSTIC' >&2
                   if (( curl_calls < 3 )); then return 7; fi
+                  printf '200'
                   return 0
                 }
                 sleep() { SECONDS=$((SECONDS + 1)); }
