@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-14T03:12:50+01:00_
+_Dernière mise à jour : 2026-12-14T03:21:19+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -94,3 +94,5 @@ _Dernière mise à jour : 2026-12-14T03:12:50+01:00_
   - Ajout d’un test de contrat qui compare l’enum attendue avec `VPNGATE_CATALOGUE_FAILURE_KINDS`, vérifie l’unicité des valeurs et la taille de l’ensemble pour détecter tout ajout/retrait implicite. Validations depuis main sous `bwrap --unshare-net`: Sentinel 110/110 OK; CI 271 OK, 2 skips (renderer Podman indisponible); py_compile et git diff --check PASS. Seul `tests/test_sentinel_node_pricing.py` a changé. Aucun Podman/userns/network/API live/VPN/identity. Phase2aj reste bloquée jusqu’au gate Podman rootless.
 - [-] **Phase2am — Corriger le débordement du grid mobile** (`BLOCKED` — 2026-12-14T03:12:50+01:00)
   - Intégré: `.grid` utilise `minmax(min(100%, 280px), 1fr)` et le champ texte `min-width: min(220px, 100%)`/`max-width: 100%`; les lignes de formulaire se replient. Contrats ciblés pour 320/280 px et aria-live: module UI 12/12, CI complète 273 OK, 2 skips, py_compile/diff-check PASS sous bwrap --unshare-net. Revue BrowserOS partielle dans l’onglet existant: quatre états GET synthétiques et leurs messages/aria-live corrects; focus clavier visible au 5e Tab; aucun débordement au viewport disponible de 554 px. 320/280 px non mesurés: BrowserOS n’expose pas d’émulation/resize, et l’environnement ne fournit ni Chromium/Chrome, Playwright, Puppeteer, Selenium ou geckodriver utilisable; seul Firefox sans client d’automatisation est installé. Condition de reprise: viewport emulation BrowserOS ou runner Chromium/Playwright déjà approuvé disponible, puis vérifier le rendu réel à 320 et 280 px. Preview loopback temporaire arrêtée; aucun runtime produit, Podman, réseau externe, VPN, Hub/SearXNG ou identité.
+- [ ] **Phase2an — Suivre les enrichissements jusqu’à leur état terminal** (`IN_PROGRESS` — 2026-12-14T03:21:19+01:00)
+  - Vérifier et, si nécessaire, corriger le suivi des enrichissements asynchrones après /api/investigate. Le modèle garde uniquement un état borné en mémoire (pending/running/complete/failed), sans requête, cible ni résultat supplémentaires. Ajouter tests synthétiques du démarrage, terminaison, échec et exposition API; toute UI doit continuer le suivi sans annoncer complete prématurément. Aucun appel externe, runtime Sentinel, tunnel, Hub/SearXNG live ou recherche d’identité.
