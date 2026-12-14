@@ -998,6 +998,7 @@ class Phase4InvestigationDeletionRouteTests(unittest.TestCase):
             "deleted_rows": {"findings": 1},
             "deleted_files": 0,
             "retained_external_archives": 0,
+            "retryable": True,
             "partial_reasons": [],
             "errors": ["synthetic local purge failure"],
         }
@@ -1010,7 +1011,12 @@ class Phase4InvestigationDeletionRouteTests(unittest.TestCase):
         with mock.patch.object(self.vault, "purge_investigation_data", side_effect=fail_after_observing_list) as purge:
             failed = self._legacy_delete({"id": SYNTHETIC_INV_A, "human_confirmed": True})
         self.assertEqual(failed.status, 500)
-        self.assertIn("synthetic local purge failure", json.dumps(failed.payload))
+        self.assertEqual(failed.payload.get("error_kind"), "purge_incomplete")
+        correlation_id = failed.payload.get("correlation_id", "")
+        self.assertRegex(correlation_id, r"^[0-9a-f]{16}$")
+        self.assertNotIn("synthetic local purge failure", json.dumps(failed.payload))
+        self.assertTrue(failed.payload.get("purge", {}).get("partial"))
+        self.assertTrue(failed.payload.get("purge", {}).get("retryable"))
         self.assertEqual(call_order, [("purge", SYNTHETIC_INV_A, [SYNTHETIC_INV_A, SYNTHETIC_INV_B])])
         self.assertEqual([item["id"] for item in self.app.load_investigations()], [SYNTHETIC_INV_A, SYNTHETIC_INV_B])
         purge.assert_called_once_with(SYNTHETIC_INV_A)
