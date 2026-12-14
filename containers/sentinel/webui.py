@@ -73,6 +73,17 @@ VPNGATE_OVPN_MAX_PROFILE_BYTES = 256 * 1024
 VPNGATE_OVPN_MAX_LINE_BYTES = 4 * 1024
 VPNGATE_OVPN_MAX_INLINE_BLOCK_BYTES = 128 * 1024
 VPNGATE_OVPN_CONFIG_PATH = "/tmp/osint_free_vpn.ovpn"
+VPNGATE_CATALOGUE_FAILURE_KINDS = frozenset({
+    "none",
+    "timeout",
+    "fetch_failed",
+    "size_limit",
+    "parse_invalid",
+    "catalogue_empty",
+    "no_eligible_candidate",
+    "cleanup_failed",
+    "internal_error",
+})
 VPNGATE_PROFILE_REJECTION_KINDS = frozenset({
     "none",
     "base64_invalid",
@@ -93,7 +104,11 @@ VPNGATE_PROFILE_REJECTION_KINDS = frozenset({
 class VPNGateFeedError(RuntimeError):
     """Generic, non-sensitive failure while fetching the VPN Gate feed."""
 
-    def __init__(self):
+    def __init__(self, kind="internal_error"):
+        self.kind = (
+            kind if isinstance(kind, str) and kind in VPNGATE_CATALOGUE_FAILURE_KINDS
+            else "internal_error"
+        )
         super().__init__("VPN Gate feed unavailable")
 
 
@@ -528,6 +543,7 @@ AUTOCONNECT_STATE = {
     "active_tunnel": None,
     "error_kind": "none",
     "profile_rejection_kind": "none",
+    "catalogue_failure_kind": "none",
     "log": [],
 }
 
@@ -548,6 +564,14 @@ def _set_profile_rejection_kind(kind):
     )
 
 
+def _set_catalogue_failure_kind(kind):
+    """Store only an allowlisted catalogue failure category."""
+    AUTOCONNECT_STATE["catalogue_failure_kind"] = (
+        kind if isinstance(kind, str) and kind in VPNGATE_CATALOGUE_FAILURE_KINDS
+        else "internal_error"
+    )
+
+
 def _project_autoconnect_status(state):
     """Return only validated scalar status fields; never expose internal tunnel state."""
     if not isinstance(state, dict):
@@ -558,6 +582,7 @@ def _project_autoconnect_status(state):
             "connected": False,
             "error_kind": "internal_error",
             "profile_rejection_kind": "internal_error",
+            "catalogue_failure_kind": "internal_error",
         }
 
     invalid = False
@@ -587,6 +612,10 @@ def _project_autoconnect_status(state):
     if not isinstance(profile_kind, str) or profile_kind not in VPNGATE_PROFILE_REJECTION_KINDS:
         profile_kind = "internal_error"
         invalid = True
+    catalogue_kind = state.get("catalogue_failure_kind", "none")
+    if not isinstance(catalogue_kind, str) or catalogue_kind not in VPNGATE_CATALOGUE_FAILURE_KINDS:
+        catalogue_kind = "internal_error"
+        invalid = True
     if invalid:
         error_kind = "internal_error"
 
@@ -597,6 +626,7 @@ def _project_autoconnect_status(state):
         "connected": connected,
         "error_kind": error_kind,
         "profile_rejection_kind": profile_kind,
+        "catalogue_failure_kind": catalogue_kind,
     }
 
 
@@ -1460,7 +1490,7 @@ def disconnect_vpn():
 def _vpngate_remaining(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise VPNGateFeedError()
+        raise VPNGateFeedError("timeout")
     return remaining
 
 
@@ -1503,7 +1533,12 @@ except Exception:
 
 
 def _fetch_vpngate_payload(deadline):
-    remaining = _vpngate_remaining(deadline)
+    try:
+        remaining = _vpngate_remaining(deadline)
+    except VPNGateFeedError:
+        raise
+    except Exception:
+        raise VPNGateFeedError("internal_error") from None
     try:
         result = subprocess.run(
             [
@@ -1520,39 +1555,53 @@ def _fetch_vpngate_payload(deadline):
             timeout=remaining,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        raise VPNGateFeedError("timeout") from None
     except Exception:
-        raise VPNGateFeedError() from None
+        raise VPNGateFeedError("fetch_failed") from None
 
-    if (
-        time.monotonic() >= deadline
-        or result.returncode != 0
-        or not isinstance(result.stdout, bytes)
-        or len(result.stdout) < 1
-        or len(result.stdout) > VPNGATE_MAX_COMPRESSED_BYTES + 1
-    ):
-        raise VPNGateFeedError()
+    if time.monotonic() >= deadline:
+        raise VPNGateFeedError("timeout")
+    if result.returncode == 2:
+        raise VPNGateFeedError("size_limit")
+    if result.returncode != 0:
+        raise VPNGateFeedError("fetch_failed")
+    if not isinstance(result.stdout, bytes):
+        raise VPNGateFeedError("internal_error")
+    if len(result.stdout) > VPNGATE_MAX_COMPRESSED_BYTES + 1:
+        raise VPNGateFeedError("size_limit")
+    if not result.stdout:
+        raise VPNGateFeedError("parse_invalid")
     encoding_flag, body = result.stdout[:1], result.stdout[1:]
-    if len(body) > VPNGATE_MAX_COMPRESSED_BYTES or encoding_flag not in (b"\x00", b"\x01"):
-        raise VPNGateFeedError()
+    if len(body) > VPNGATE_MAX_COMPRESSED_BYTES:
+        raise VPNGateFeedError("size_limit")
+    if encoding_flag not in (b"\x00", b"\x01"):
+        raise VPNGateFeedError("parse_invalid")
     return body, "gzip" if encoding_flag == b"\x01" else ""
 
 
 def _decode_vpngate_body(body, content_encoding, deadline):
+    if time.monotonic() >= deadline:
+        raise VPNGateFeedError("timeout")
+    if not isinstance(body, bytes):
+        raise VPNGateFeedError("internal_error")
+    if len(body) > VPNGATE_MAX_COMPRESSED_BYTES:
+        raise VPNGateFeedError("size_limit")
     is_gzip = content_encoding == "gzip" or body.startswith(b"\x1f\x8b")
     if not is_gzip:
-        if (
-            len(body) > VPNGATE_MAX_DECOMPRESSED_BYTES
-            or time.monotonic() >= deadline
-        ):
-            raise VPNGateFeedError()
-        return body.decode("utf-8", errors="replace")
+        if len(body) > VPNGATE_MAX_DECOMPRESSED_BYTES:
+            raise VPNGateFeedError("size_limit")
+        try:
+            return body.decode("utf-8")
+        except UnicodeDecodeError:
+            raise VPNGateFeedError("parse_invalid") from None
 
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
     decoded = bytearray()
     try:
         for offset in range(0, len(body), VPNGATE_READ_CHUNK_BYTES):
             if time.monotonic() >= deadline:
-                raise VPNGateFeedError()
+                raise VPNGateFeedError("timeout")
             pending = body[offset:offset + VPNGATE_READ_CHUNK_BYTES]
             while pending:
                 remaining = VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded)
@@ -1561,32 +1610,33 @@ def _decode_vpngate_body(body, content_encoding, deadline):
                     remaining + 1,
                 )
                 if len(output) > remaining:
-                    raise VPNGateFeedError()
+                    raise VPNGateFeedError("size_limit")
                 decoded.extend(output)
                 next_pending = decoder.unconsumed_tail
                 if next_pending and len(next_pending) == len(pending) and not output:
-                    raise VPNGateFeedError()
+                    raise VPNGateFeedError("parse_invalid")
                 pending = next_pending
         while True:
             remaining = VPNGATE_MAX_DECOMPRESSED_BYTES - len(decoded)
             output = decoder.decompress(b"", remaining + 1)
             if len(output) > remaining:
-                raise VPNGateFeedError()
+                raise VPNGateFeedError("size_limit")
             if not output:
                 break
             decoded.extend(output)
     except VPNGateFeedError:
         raise
     except Exception:
-        raise VPNGateFeedError() from None
+        raise VPNGateFeedError("parse_invalid") from None
 
-    if (
-        not decoder.eof
-        or decoder.unused_data
-        or time.monotonic() >= deadline
-    ):
-        raise VPNGateFeedError()
-    return decoded.decode("utf-8", errors="replace")
+    if time.monotonic() >= deadline:
+        raise VPNGateFeedError("timeout")
+    if not decoder.eof or decoder.unused_data:
+        raise VPNGateFeedError("parse_invalid")
+    try:
+        return decoded.decode("utf-8")
+    except UnicodeDecodeError:
+        raise VPNGateFeedError("parse_invalid") from None
 
 
 def fetch_ranked_free_tunnels(country="", exclude_ips=None):
@@ -1610,7 +1660,7 @@ def _fetch_ranked_free_tunnels(country="", exclude_ips=None):
                 with open(cache_path, "rb") as f:
                     cached = f.read(VPNGATE_MAX_DECOMPRESSED_BYTES + 1)
                 if len(cached) <= VPNGATE_MAX_DECOMPRESSED_BYTES and len(cached) > 500:
-                    text = cached.decode("utf-8", errors="replace")
+                    text = cached.decode("utf-8")
         except Exception:
             text = None
 
@@ -1620,70 +1670,79 @@ def _fetch_ranked_free_tunnels(country="", exclude_ips=None):
             raw, encoding = _fetch_vpngate_payload(deadline)
             text = _decode_vpngate_body(raw, encoding, deadline)
             fetched = True
+        except VPNGateFeedError:
+            raise
         except Exception:
-            raise VPNGateFeedError() from None
+            raise VPNGateFeedError("internal_error") from None
 
     lines = [l for l in text.splitlines() if l and not l.startswith("*")]
     if not lines:
-        if fetched:
-            raise VPNGateFeedError()
-        return []
+        raise VPNGateFeedError("parse_invalid")
     if lines[0].startswith("#"):
         lines[0] = lines[0][1:]
 
     reader = csv.DictReader(io.StringIO("\n".join(lines)))
     required_fields = {"IP", "OpenVPN_ConfigData_Base64"}
     if not reader.fieldnames or not required_fields.issubset(reader.fieldnames):
-        raise VPNGateFeedError()
+        raise VPNGateFeedError("parse_invalid")
 
     seen_ips = set()
     candidates = []
+    row_count = 0
     country_filter = country.strip().upper()
 
-    for row in reader:
-        ip = (row.get("IP") or "").strip()
-        b64 = (row.get("OpenVPN_ConfigData_Base64") or "").strip()
-        if not ip or not b64 or ip in seen_ips or ip in exclude_ips:
-            continue
-        if not re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", ip):
-            continue
-        cc = (row.get("CountryShort") or "").strip().upper()
-        if country_filter and country_filter != "ALL" and cc != country_filter:
-            continue
+    try:
+        for row in reader:
+            row_count += 1
+            ip = (row.get("IP") or "").strip()
+            b64 = (row.get("OpenVPN_ConfigData_Base64") or "").strip()
+            if not ip or not b64 or ip in seen_ips or ip in exclude_ips:
+                continue
+            if not re.match(r"^(?:\d{1,3}\.){3}\d{1,3}$", ip):
+                continue
+            cc = (row.get("CountryShort") or "").strip().upper()
+            if country_filter and country_filter != "ALL" and cc != country_filter:
+                continue
 
-        try:
-            speed_bps = float(row.get("Speed") or 0)
-        except ValueError:
-            speed_bps = 0.0
-        try:
-            ping_ms = float(row.get("Ping") or 999)
-            if ping_ms <= 0:
-                ping_ms = 50.0
-        except ValueError:
-            ping_ms = 250.0
-        try:
-            vg_score = float(row.get("Score") or 0)
-        except ValueError:
-            vg_score = 0.0
+            try:
+                speed_bps = float(row.get("Speed") or 0)
+            except ValueError:
+                speed_bps = 0.0
+            try:
+                ping_ms = float(row.get("Ping") or 999)
+                if ping_ms <= 0:
+                    ping_ms = 50.0
+            except ValueError:
+                ping_ms = 250.0
+            try:
+                vg_score = float(row.get("Score") or 0)
+            except ValueError:
+                vg_score = 0.0
 
-        speed_mbps = round(speed_bps / 1_000_000.0, 1)
-        if speed_mbps <= 0.5:
-            continue
+            speed_mbps = round(speed_bps / 1_000_000.0, 1)
+            if speed_mbps <= 0.5:
+                continue
 
-        # Score composite de performance : favorise le débit élevé (Mbps), la faible latence (ms) et la fiabilité
-        perf_score = (speed_mbps * 120.0) / max(ping_ms, 10.0) + (vg_score / 100_000.0)
-        seen_ips.add(ip)
-        candidates.append({
-            "hostname": (row.get("HostName") or "").strip(),
-            "ip": ip,
-            "country": (row.get("CountryLong") or cc).strip(),
-            "country_code": cc,
-            "speed_mbps": speed_mbps,
-            "ping_ms": int(ping_ms),
-            "vpngate_score": int(vg_score),
-            "perf_score": round(perf_score, 2),
-            "ovpn_b64": b64,
-        })
+            # Score composite de performance : favorise le débit élevé (Mbps), la faible latence (ms) et la fiabilité
+            perf_score = (speed_mbps * 120.0) / max(ping_ms, 10.0) + (vg_score / 100_000.0)
+            seen_ips.add(ip)
+            candidates.append({
+                "hostname": (row.get("HostName") or "").strip(),
+                "ip": ip,
+                "country": (row.get("CountryLong") or cc).strip(),
+                "country_code": cc,
+                "speed_mbps": speed_mbps,
+                "ping_ms": int(ping_ms),
+                "vpngate_score": int(vg_score),
+                "perf_score": round(perf_score, 2),
+                "ovpn_b64": b64,
+            })
+    except csv.Error:
+        raise VPNGateFeedError("parse_invalid") from None
+    except VPNGateFeedError:
+        raise
+    except Exception:
+        raise VPNGateFeedError("internal_error") from None
 
     candidates.sort(key=lambda c: c["perf_score"], reverse=True)
     if fetched:
@@ -1692,6 +1751,10 @@ def _fetch_ranked_free_tunnels(country="", exclude_ips=None):
                 f.write(text)
         except Exception:
             pass
+    if row_count == 0:
+        raise VPNGateFeedError("catalogue_empty")
+    if not candidates:
+        raise VPNGateFeedError("no_eligible_candidate")
     return candidates
 
 
@@ -1905,12 +1968,14 @@ def _run_autoconnect_worker(country="", max_attempts=7):
             "active_tunnel": None,
             "error_kind": "none",
             "profile_rejection_kind": "none",
+            "catalogue_failure_kind": "none",
             "log": [],
         })
         try:
             cleanup = disconnect_vpn()
             if not isinstance(cleanup, dict) or cleanup.get("ok") is not True:
                 _set_autoconnect_error_kind("cleanup_failed")
+                _set_catalogue_failure_kind("cleanup_failed")
                 _autoconnect_log("Nettoyage préalable impossible; connexion arrêtée.")
                 return
             _autoconnect_log("Recherche des tunnels gratuits les plus performants (classement débit/latence)...")
@@ -1919,11 +1984,25 @@ def _run_autoconnect_worker(country="", max_attempts=7):
                     country=country,
                     exclude_ips=[prev_ip] if prev_ip else [],
                 )
+            except VPNGateFeedError as exc:
+                _set_catalogue_failure_kind(exc.kind)
+                if exc.kind in {"catalogue_empty", "no_eligible_candidate"}:
+                    _set_autoconnect_error_kind("catalogue_empty")
+                    _autoconnect_log("Aucun tunnel gratuit disponible pour ce filtre.")
+                elif exc.kind == "cleanup_failed":
+                    _set_autoconnect_error_kind("cleanup_failed")
+                    _autoconnect_log("Nettoyage préalable impossible; connexion arrêtée.")
+                else:
+                    _set_autoconnect_error_kind("catalogue_unavailable")
+                    _autoconnect_log("Catalogue VPN Gate indisponible; détails masqués.")
+                return
             except Exception:
+                _set_catalogue_failure_kind("internal_error")
                 _set_autoconnect_error_kind("catalogue_unavailable")
                 _autoconnect_log("Catalogue VPN Gate indisponible; détails masqués.")
                 return
             if not candidates:
+                _set_catalogue_failure_kind("catalogue_empty")
                 _set_autoconnect_error_kind("catalogue_empty")
                 _autoconnect_log("Aucun tunnel gratuit disponible pour ce filtre.")
                 return
@@ -1960,6 +2039,8 @@ def _run_autoconnect_worker(country="", max_attempts=7):
 
             _autoconnect_log(f"❌ Les {len(top_n)} tentatives ont échoué. Kill Switch toujours actif (aucune fuite IP).")
         except Exception:
+            if AUTOCONNECT_STATE.get("attempt", 0) == 0:
+                _set_catalogue_failure_kind("internal_error")
             _set_autoconnect_error_kind("internal_error")
             _autoconnect_log("❌ Échec générique de l’auto-connexion VPN Gate.")
         finally:
@@ -2323,8 +2404,7 @@ class Handler(BaseHTTPRequestHandler):
                 "killswitch": get_killswitch_status(),
                 "public_ip": get_public_ip(),
                 "keys": get_keys(),
-                "active_tunnel": ACTIVE_TUNNEL,
-                "autoconnect": AUTOCONNECT_STATE,
+                "autoconnect": _project_autoconnect_status(AUTOCONNECT_STATE),
             })
         elif parsed.path == "/api/autoconnect/status":
             self._send_json(_project_autoconnect_status(AUTOCONNECT_STATE))
