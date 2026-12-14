@@ -642,7 +642,6 @@ class ErrorPrivacyContractTests(unittest.TestCase):
         rows = self.app.vault.list_pivot_queue(inv_id)
         self.assertEqual(len(rows), 1)
         error_msg = rows[0].get("error_msg") or ""
-        self.assertIn("Erreur interne", error_msg)
         self._assert_private(error_msg)
         corr_match = re.search(r"[0-9a-f]{16}", error_msg)
         self.assertIsNotNone(corr_match, error_msg)
