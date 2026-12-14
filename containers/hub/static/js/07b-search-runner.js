@@ -284,7 +284,6 @@ async function fluxLoadInv(invId, opts) {
     }
     // Marquer les tokens déjà présents dans le dossier comme appliqués (évite de tout ré-envoyer en append_tokens)
     HubState.appliedTokens = HubState.tokens.filter(t => t.mode !== 'exclude').map(t => t.token);
-    if (typeof syncExecutedQueries === 'function') syncExecutedQueries(inv.id);
     if (typeof renderInvestigationOutcome === 'function') renderInvestigationOutcome({search_status: 'not_run', enrichment_status: 'not_run'});
     renderTrackedInvestigationProgress();
     if (typeof loadContactReviews === 'function') await loadContactReviews(inv.id);
