@@ -142,7 +142,7 @@ services:
       - SAVE_SINGLEFILE=False
       - SAVE_READABILITY=True
       - SAVE_WGET=True
-      - CHECK_SSL_VALIDITY=False
+      - CHECK_SSL_VALIDITY=True
       - HTTP_PROXY=
       - HTTPS_PROXY=
       - http_proxy=
