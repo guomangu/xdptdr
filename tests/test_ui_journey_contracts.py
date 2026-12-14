@@ -361,7 +361,9 @@ class FakeElement {{
       ? String(node.className || '').split(/\\s+/).includes(selector.slice(1))
       : selector === '[data-action="refresh-enrichment-status"]'
         ? node.dataset && node.dataset.action === 'refresh-enrichment-status'
-        : false;
+        : /^[A-Za-z][A-Za-z0-9-]*$/.test(selector)
+          ? String(node.tagName || '').toLowerCase() === selector.toLowerCase()
+          : false;
     const visit = node => {{
       for (const child of node.children || []) {{
         if (matches(child)) return child;
@@ -428,6 +430,9 @@ const sandbox = {{
 }};
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync({json.dumps(str(outcome_path))}, 'utf8') + '\\n' + fs.readFileSync({json.dumps(str(tracker_path))}, 'utf8') + '\\n' + fs.readFileSync({json.dumps(str(runner_path))}, 'utf8'), sandbox);
+let lastProgress = null;
+const actualRenderProgress = sandbox.renderInvestigationProgress;
+sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; return actualRenderProgress(progress);}};
 (async () => {{
   // Reload while the main POST is active; the status endpoint provides its opaque job ID.
   await sandbox.reattachInvestigation();
@@ -440,18 +445,43 @@ vm.runInContext(fs.readFileSync({json.dumps(str(outcome_path))}, 'utf8') + '\\n'
   const heading = summary.querySelector('.outcome-tracking-heading');
   const line = summary.querySelector('.outcome-enrichment');
   const globalBadge = heading && heading.querySelector('.badge');
+  const terminalHeading = heading && heading.querySelector('strong') ? heading.querySelector('strong').textContent : '';
+  const terminalStatus = globalBadge ? globalBadge.textContent : '';
+  const terminalLine = line ? line.textContent : '';
+  const terminalStorage = JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]');
+  const terminalJob = {{
+    id: {json.dumps(job_id)},
+    tracked_enrichment_status: 'complete',
+    enrichment_tasks: [{{name: 'person_enrich', status: 'complete', scheduled: 1, completed: 1, failed: 0}}],
+    autonomous_monitors: {{spiderfoot_requested: false, autopivot_requested: false}},
+    monitor_statuses: {{}},
+  }};
+  const terminalProgress = {{jobs: [terminalJob], untracked_monitor_states: {{}}}};
+  sandbox.renderInvestigationProgress(terminalProgress); // absent optional field
+  const absentFieldHasNoCount = !summary.querySelector('.outcome-enrichment').textContent.includes('suivi(s) non terminé(s)');
+  sandbox.renderInvestigationProgress(Object.assign({{}}, terminalProgress, {{untracked_enrichment_status: null}}));
+  const nullFieldHasNoCount = !summary.querySelector('.outcome-enrichment').textContent.includes('suivi(s) non terminé(s)');
+  sandbox.renderInvestigationProgress(Object.assign({{}}, terminalProgress, {{untracked_enrichment_status: ''}}));
+  const emptyFieldHasNoCount = !summary.querySelector('.outcome-enrichment').textContent.includes('suivi(s) non terminé(s)');
+  sandbox.renderInvestigationProgress(Object.assign({{}}, terminalProgress, {{untracked_enrichment_status: 'unknown'}}));
+  const explicitUnknownLine = summary.querySelector('.outcome-enrichment').textContent;
+  const explicitUnknownBadge = summary.querySelector('.outcome-tracking-heading').querySelector('.badge').textContent;
   globalThis.__result = {{
     active_badge_seen: badgeWhileActive === 'EN COURS',
     explicit_idle_badge: badgeAfterMainTerminal === 'INACTIF',
     main_badge_not_stale: badgeAfterMainTerminal !== 'EN COURS',
-    global_heading: heading && heading.querySelector('strong') ? heading.querySelector('strong').textContent : '',
-    global_status: globalBadge ? globalBadge.textContent : '',
-    outcome_line: line ? line.textContent : '',
-    no_incomplete_count: !!line && !line.textContent.includes('suivi(s) non terminé(s)'),
-    empty_session_storage_after_terminal: JSON.stringify(JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]')) === '[]',
+    global_heading: terminalHeading,
+    global_status: terminalStatus,
+    outcome_line: terminalLine,
+    no_incomplete_count: !!line && !terminalLine.includes('suivi(s) non terminé(s)'),
+    empty_session_storage_after_terminal: JSON.stringify(terminalStorage) === '[]',
     both_monitors_false: !!apiDuringJobPoll && apiDuringJobPoll.autonomous_monitors.spiderfoot_requested === false && apiDuringJobPoll.autonomous_monitors.autopivot_requested === false,
     job_terminal: !!apiDuringJobPoll && apiDuringJobPoll.tracked_enrichment_status === 'complete',
+    final_job_state: lastProgress && lastProgress.jobs && lastProgress.jobs.map(job => ({{status: job.tracked_enrichment_status, tasks: job.enrichment_tasks, monitors: job.autonomous_monitors, monitor_states: job.monitor_statuses}})),
     id_was_persisted_while_active: storedWhileRunning.length === 1 && storedWhileRunning[0] === {json.dumps(job_id)},
+    absent_null_empty_fields_have_no_count: absentFieldHasNoCount && nullFieldHasNoCount && emptyFieldHasNoCount,
+    explicit_unknown_has_nonterminal_count: explicitUnknownLine.includes('1 suivi(s) non terminé(s)'),
+    explicit_unknown_status_is_nonterminal: explicitUnknownBadge === 'Suivi indisponible',
     no_extra_api_route: mainPollCount === 2 && jobPollCount === 2,
   }};
 }})().then(() => process.stdout.write(JSON.stringify(globalThis.__result))).catch(error => {{
@@ -479,6 +509,9 @@ vm.runInContext(fs.readFileSync({json.dumps(str(outcome_path))}, 'utf8') + '\\n'
         self.assertTrue(result["both_monitors_false"], result)
         self.assertTrue(result["job_terminal"], result)
         self.assertTrue(result["id_was_persisted_while_active"], result)
+        self.assertTrue(result["absent_null_empty_fields_have_no_count"], result)
+        self.assertTrue(result["explicit_unknown_has_nonterminal_count"], result)
+        self.assertTrue(result["explicit_unknown_status_is_nonterminal"], result)
         self.assertTrue(result["no_extra_api_route"], result)
 
     def test_enrichment_resume_storage_contains_only_bounded_opaque_ids(self):
