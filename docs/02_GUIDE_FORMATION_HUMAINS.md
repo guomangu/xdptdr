@@ -16,7 +16,7 @@ Vous pouvez essayer les données fictives `Aster Example` ou `contact@example.in
 
 ## 3. Vérifier les résultats
 
-- Consultez **État de la recherche** pour voir si la recherche a terminé, si une source est indisponible et si des enrichissements sont encore en cours ou incomplets. Cet état décrit la réponse reçue; il ne suit pas les tâches après la réponse.
+- Consultez **État de la recherche** pour suivre la recherche principale et les enrichissements gérés jusqu’à leur état terminal. Après un rechargement, l’interface reprend le suivi lorsqu’une tâche active est retrouvée. Les scans SpiderFoot et les recherches complémentaires gardent leurs propres indicateurs.
 - Pour les adresses et numéros extraits, lisez la provenance, l’extrait et ouvrez le lien de la source. Une mention de nom dans une page est un indice à vérifier, pas une confirmation d’identité.
 - Dans **Pistes à examiner**, ouvrez les sources avant de choisir **Garder** ou **Refuser**. **Passer** affiche une autre piste sans prendre de décision. Les résultats restent visibles dans les sources, même après un choix.
 - Utilisez **Relancer la recherche** pour continuer avec les informations gardées. Les refus restent exclus des recherches suivantes, sauf si vous les réintégrez explicitement.
