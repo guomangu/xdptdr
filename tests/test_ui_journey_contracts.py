@@ -172,20 +172,21 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertIn("async function pollInvestigationEnrichmentStatus(jobId, options = {})", tracking)
         self.assertIn("/api/investigate/status?job_id=' + encodeURIComponent(jobId)", tracking)
         self.assertIn("function trackedJobNeedsPolling(job)", tracking)
-        self.assertRegex(
-            tracking,
-            r"function trackedJobNeedsPolling\(job\)[\s\S]{0,300}\['pending',\s*'running'\]",
-        )
+        polling_start = tracking.index("function trackedJobNeedsPolling(job)")
+        polling_end = tracking.index("\nfunction ", polling_start + 1)
+        polling_function = tracking[polling_start:polling_end]
+        self.assertIn("['pending', 'running']", polling_function)
         self.assertIn("function trackedJobIsTerminal(job)", tracking)
         self.assertRegex(
             tracking,
             r"function trackedJobIsTerminal\(job\)[\s\S]{0,500}\['complete',\s*'failed'\]",
         )
         self.assertIn("function trackInvestigationEnrichment(response)", tracking)
-        self.assertRegex(
-            tracking,
-            r"trackInvestigationEnrichment\(response\)[\s\S]{0,800}\['pending',\s*'running'\][\s\S]{0,180}pollInvestigationEnrichmentStatus\(id\)",
-        )
+        track_start = tracking.index("function trackInvestigationEnrichment(response)")
+        track_end = tracking.index("\nfunction ", track_start + 1)
+        track_function = tracking[track_start:track_end]
+        self.assertIn("if (trackedJobNeedsPolling(job))", track_function)
+        self.assertIn("pollInvestigationEnrichmentStatus(id)", track_function)
         # A completed POST schedules tracking; it cannot itself mark the tracked job complete.
         self.assertIn("trackInvestigationEnrichment(res);", runner)
         self.assertNotRegex(
@@ -318,8 +319,8 @@ vm.runInContext(tracker + '\\n' + runner, sandbox);
         tracker_path = tracker_paths[0]
         outcome_path = HUB_DIR / "static" / "js" / "07a-investigation-outcome.js"
         if not shutil.which("node"):
-            self.assertIn("INACTIF", runner_path.read_text(encoding="utf-8"))
-            self.assertIn("Suivi global", outcome_path.read_text(encoding="utf-8"))
+            self.assertIn("Recherche au repos", runner_path.read_text(encoding="utf-8"))
+            self.assertIn("Suivi des tâches demandées", outcome_path.read_text(encoding="utf-8"))
             return
 
         job_id = "opaqueTerminalFixture456"
@@ -441,7 +442,7 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
   await pollMain(); // legacy no-ID status now says running=false, while the child job is still tracked
   const badgeAfterMainTerminal = mainBadge.textContent;
   const pendingHeading = summary.querySelector('.outcome-tracking-heading');
-  const pendingLine = summary.querySelector('.outcome-enrichment');
+  const pendingLine = summary.querySelector('.outcome-tracking-summary');
   const pendingBadge = pendingHeading && pendingHeading.querySelector('.badge');
   const progressWhileEnrichmentsRun = {{
     heading: pendingHeading && pendingHeading.querySelector('strong') && pendingHeading.querySelector('strong').textContent,
@@ -451,7 +452,7 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
   const storedWhileRunning = JSON.parse(stored.get('xdptdr_enrichment_job_ids_v1') || '[]');
   if (trackerPoll) await trackerPoll(); // child GET transitions running -> complete; monitors are false
   const heading = summary.querySelector('.outcome-tracking-heading');
-  const line = summary.querySelector('.outcome-enrichment');
+  const line = summary.querySelector('.outcome-tracking-summary');
   const globalBadge = heading && heading.querySelector('.badge');
   const terminalHeading = heading && heading.querySelector('strong') ? heading.querySelector('strong').textContent : '';
   const terminalStatus = globalBadge ? globalBadge.textContent : '';
@@ -466,13 +467,13 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
   }};
   const terminalProgress = {{jobs: [terminalJob], untracked_monitor_states: {{}}}};
   sandbox.renderInvestigationProgress(terminalProgress); // absent optional field
-  const absentFieldHasNoCount = !summary.querySelector('.outcome-enrichment').textContent.includes('suivi(s) non terminé(s)');
+  const absentFieldHasNoCount = !summary.querySelector('.outcome-tracking-summary').textContent.includes('suivi(s) actif(s) ou indisponible(s)');
   sandbox.renderInvestigationProgress(Object.assign({{}}, terminalProgress, {{untracked_enrichment_status: null}}));
-  const nullFieldHasNoCount = !summary.querySelector('.outcome-enrichment').textContent.includes('suivi(s) non terminé(s)');
+  const nullFieldHasNoCount = !summary.querySelector('.outcome-tracking-summary').textContent.includes('suivi(s) actif(s) ou indisponible(s)');
   sandbox.renderInvestigationProgress(Object.assign({{}}, terminalProgress, {{untracked_enrichment_status: ''}}));
-  const emptyFieldHasNoCount = !summary.querySelector('.outcome-enrichment').textContent.includes('suivi(s) non terminé(s)');
+  const emptyFieldHasNoCount = !summary.querySelector('.outcome-tracking-summary').textContent.includes('suivi(s) actif(s) ou indisponible(s)');
   sandbox.renderInvestigationProgress(Object.assign({{}}, terminalProgress, {{untracked_enrichment_status: 'unknown'}}));
-  const explicitUnknownLine = summary.querySelector('.outcome-enrichment').textContent;
+  const explicitUnknownLine = summary.querySelector('.outcome-tracking-summary').textContent;
   const explicitUnknownBadge = summary.querySelector('.outcome-tracking-heading').querySelector('.badge').textContent;
   globalThis.__result = {{
     active_badge_seen: badgeWhileActive === 'EN COURS',
@@ -484,15 +485,15 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
     global_heading: terminalHeading,
     global_status: terminalStatus,
     outcome_line: terminalLine,
-    no_incomplete_count: !!line && !terminalLine.includes('suivi(s) non terminé(s)'),
+    no_incomplete_count: !!line && !terminalLine.includes('suivi(s) actif(s) ou indisponible(s)'),
     empty_session_storage_after_terminal: JSON.stringify(terminalStorage) === '[]',
     both_monitors_false: !!apiDuringJobPoll && apiDuringJobPoll.autonomous_monitors.spiderfoot_requested === false && apiDuringJobPoll.autonomous_monitors.autopivot_requested === false,
     job_terminal: !!apiDuringJobPoll && apiDuringJobPoll.tracked_enrichment_status === 'complete',
     final_job_state: lastProgress && lastProgress.jobs && lastProgress.jobs.map(job => ({{status: job.tracked_enrichment_status, tasks: job.enrichment_tasks, monitors: job.autonomous_monitors, monitor_states: job.monitor_statuses}})),
     id_was_persisted_while_active: storedWhileRunning.length === 1 && storedWhileRunning[0] === {json.dumps(job_id)},
     absent_null_empty_fields_have_no_count: absentFieldHasNoCount && nullFieldHasNoCount && emptyFieldHasNoCount,
-    explicit_unknown_has_nonterminal_count: explicitUnknownLine.includes('1 suivi(s) non terminé(s)'),
-    explicit_unknown_status_is_nonterminal: explicitUnknownBadge === 'Suivi indisponible',
+    explicit_unknown_has_nonterminal_count: explicitUnknownLine.includes('1 suivi(s) actif(s) ou indisponible(s)'),
+    explicit_unknown_status_is_nonterminal: explicitUnknownBadge === 'Suivi des enrichissements indisponible',
     no_extra_api_route: mainPollCount === 2 && jobPollCount === 2,
   }};
 }})().then(() => process.stdout.write(JSON.stringify(globalThis.__result))).catch(error => {{
@@ -513,9 +514,9 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
         self.assertTrue(result["explicit_idle_badge"], result)
         self.assertTrue(result["main_badge_not_stale"], result)
         self.assertTrue(result["main_idle_while_enrichment_runs"], result)
-        self.assertEqual(result["pending_enrichment_state"]["heading"], "Suivi global", result)
+        self.assertEqual(result["pending_enrichment_state"]["heading"], "Suivi des tâches demandées", result)
         self.assertIn("Enrichissements en cours", result["pending_enrichment_state"]["line"], result)
-        self.assertEqual(result["global_heading"], "Suivi global", result)
+        self.assertEqual(result["global_heading"], "Suivi des tâches demandées", result)
         self.assertEqual(result["global_status"], "Enrichissements terminés", result)
         self.assertIn("Enrichissements terminés", result["outcome_line"], result)
         self.assertTrue(result["no_incomplete_count"], result)
@@ -532,7 +533,11 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
         self.assertIn("bottom-bar", self.elements)
         self.assertIn("inv-block-personal", self.elements)
         self.assertTrue(
-            re.search(r"--mobile-bottom-nav-height\s*:\s*calc\([^;]*env\(safe-area-inset-bottom\)", self.css),
+            re.search(r"--mobile-safe-area-bottom\s*:\s*env\(safe-area-inset-bottom(?:,\s*0px)?\)", self.css),
+            "The device safe area must be made available to the mobile navigation.",
+        )
+        self.assertTrue(
+            re.search(r"--mobile-bottom-nav-height\s*:\s*calc\([^;]*var\(--mobile-safe-area-bottom\)", self.css),
             "The fixed navigation height must include the device safe area.",
         )
         self.assertTrue(
@@ -550,7 +555,7 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
             "Scrollable tab content needs room below the final focusable content.",
         )
         self.assertTrue(
-            any(re.search(r"scroll-margin-bottom\s*:\s*var\(--mobile-content-clearance\)", rule) for rule in panel_rules),
+            any(re.search(r"scroll-margin-(?:bottom|block-end)\s*:\s*var\(--mobile-content-clearance\)", rule) for rule in panel_rules),
             "A focused/targeted panel must scroll clear of the fixed navigation.",
         )
         self.assertRegex(
@@ -576,7 +581,11 @@ sandbox.renderInvestigationProgress = progress => {{lastProgress = progress; ret
             for glyph in re.findall(r'<span\b([^>]*class="[^"]*\bric\b[^"]*"[^>]*)>', content):
                 self.assertRegex(glyph, r'\baria-hidden="true"', "Decorative mobile glyphs must be hidden from assistive technology.")
 
-        self.assertRegex(self.index_html, r'<button\b(?=[^>]*class="[^"]*live-console-toggle")(?=[^>]*aria-label="[^"]+")[^>]*>')
+        self.assertRegex(
+            self.index_html,
+            r'<button\b(?=[^>]*class="[^"]*live-console-toggle")(?=[^>]*aria-label="[^"]+")[^>]*>',
+            "The journal toggle needs an explicit action name.",
+        )
         self.assertRegex(self.index_html, r'<button\b(?=[^>]*id="btn-mobile-more")(?=[^>]*aria-label="[^"]+")[^>]*>')
 
     def test_completed_search_and_pending_enrichment_use_distinct_contextual_labels(self):
@@ -624,7 +633,7 @@ process.stdout.write(JSON.stringify({{
         self.assertEqual(result["search_status"], "complete", result)
         self.assertEqual(result["enrichment_status"], "pending", result)
         self.assertRegex(result["html"], r"Recherche principale</strong><span[^>]*>(?:Recherche terminée|Résultats reçus)</span>")
-        self.assertIn("Enrichissements en cours", result["html"])
+        self.assertIn("La réponse signale des tâches à suivre", result["html"])
 
     def test_enrichment_resume_storage_contains_only_bounded_opaque_ids(self):
         runner_path = HUB_DIR / "static" / "js" / "07b-search-runner.js"
@@ -733,7 +742,7 @@ process.stdout.write(JSON.stringify(sandbox.__result));
         self.assertIn("'pending', 'running', 'unknown'", outcome)
         self.assertIn("const isNonFinal = allStates.some(status => ['pending', 'running', 'unknown'].includes(status))", outcome)
         self.assertIn("function renderInvestigationProgress(progress = {})", outcome)
-        self.assertIn("title.textContent = 'Suivi global'", outcome)
+        self.assertIn("title.textContent = 'Suivi des tâches demandées'", outcome)
         self.assertIn("<strong>Recherche principale</strong>", outcome)
         self.assertIn("delete summary.dataset.enrichmentSignature;", outcome)
         self.assertIn('class="outcome-note"', outcome)
