@@ -902,7 +902,11 @@ class Phase4ArchiveSealTests(unittest.TestCase):
 
         self.vault.init_db()
         result = self.vault.verify_archive("legacy-v1")
-        self.assertTrue(result["valid"], result)
+        self.assertEqual(result.get("verification_status"), "legacy_content_only", result)
+        self.assertFalse(result["valid"], result)
+        self.assertFalse(result.get("tampered"), result)
+        self.assertFalse(result.get("metadata_sealed"), result)
+        self.assertEqual(result.get("verification_scope"), "v1_content_and_legacy_fields")
         conn = self.vault._connect()
         try:
             row = conn.execute("SELECT seal_version FROM archives WHERE id = 'legacy-v1'").fetchone()
