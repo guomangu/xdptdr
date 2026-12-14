@@ -63,7 +63,7 @@ Architecture modulaire (plan §2) : `app.py`, `vault.py`, `taxonomy.py` et `tree
 
 Le script installe les dépendances système manquantes (`podman`, un fournisseur Compose compatible et `curl`), prépare le runtime local, puis charge ou construit les 9 services du profil `light`. Sentinel tente de démarrer le tunnel dVPN; la disponibilité d’un fournisseur VPN dépend du réseau et des nœuds disponibles.
 
-Après `compose up -d`, `./osint-stack.sh` attend que le Hub réponde à `GET /api/health` sur `127.0.0.1` avant d’afficher les URL. Cela confirme uniquement que l’API du Hub répond : ce n’est pas un contrôle de disponibilité des moteurs externes ni du tunnel VPN. Le délai maximal est de 120 secondes par défaut; vous pouvez le régler entre 1 et 900 secondes avec `HUB_READY_TIMEOUT_SECONDS`. L’intervalle de vérification vaut 2 secondes par défaut et peut être réglé entre 1 et 10 avec `HUB_READY_POLL_INTERVAL_SECONDS`. Par exemple :
+Après `compose up -d`, `./osint-stack.sh` attend une réponse à `GET /` sur `127.0.0.1` avant d’afficher les URL. Ce chemin est le healthcheck HTTP du conteneur Hub : il confirme que l’interface HTTP répond, pas que les API du Hub, les fournisseurs externes ou le tunnel VPN sont prêts. Le délai maximal est de 120 secondes par défaut; vous pouvez le régler entre 1 et 900 secondes avec `HUB_READY_TIMEOUT_SECONDS`. L’intervalle de vérification vaut 2 secondes par défaut et peut être réglé entre 1 et 10 avec `HUB_READY_POLL_INTERVAL_SECONDS`. Par exemple :
 
 ```bash
 HUB_READY_TIMEOUT_SECONDS=300 ./osint-stack.sh up
