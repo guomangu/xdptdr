@@ -128,6 +128,7 @@ class TestInvestigateSingleFlight(unittest.TestCase):
         self.assertIs(sent["payload"]["ok"], True)
         self.assertTrue(sent["payload"]["status"]["running"])
         self.assertEqual(sent["payload"]["status"]["target"], "cible status")
+        self.assertNotIn("enrichment_job_id", sent["payload"]["status"])
         app._investigate_end(ok=True)
 
     def test_reload_during_active_post_reattaches_opaque_enrichment_job_until_terminal(self):
@@ -234,14 +235,13 @@ class TestInvestigateSingleFlight(unittest.TestCase):
             terminal_status = self._status_handler("/api/investigate/status")
             terminal_status.do_GET()
             self.assertNotIn("enrichment_job_id", terminal_status.sent["payload"]["status"])
-            serialized = json.dumps({
-                "legacy": initial_status,
-                "job": running.sent["payload"],
-            })
-            self.assertNotIn("SYNTHETIC_TARGET_MARKER", serialized)
-            self.assertNotIn("SYNTHETIC_INVESTIGATION_MARKER", serialized)
-            self.assertNotIn("query", serialized.lower())
-            self.assertNotIn("contact", serialized.lower())
+            job_projection = json.dumps(running.sent["payload"])
+            # Existing legacy status fields (including its existing target) are preserved;
+            # the newly additive job projection remains an opaque-ID/scalar-only view.
+            self.assertNotIn("SYNTHETIC_TARGET_MARKER", job_projection)
+            self.assertNotIn("SYNTHETIC_INVESTIGATION_MARKER", job_projection)
+            self.assertNotIn("query", job_projection.lower())
+            self.assertNotIn("contact", job_projection.lower())
         finally:
             allow_post_to_finish.set()
             allow_worker_to_finish.set()
