@@ -343,6 +343,11 @@ function renderSearchStatus() {
     b.style.display = 'none';
     b.innerHTML = '';
     if (btn) { btn.disabled = false; btn.textContent = 'Rechercher'; }
+    // Reset the main-search badge without overwriting a still-linked SpiderFoot scan.
+    if (badge && !currentLinkedSfId) {
+      badge.textContent = 'INACTIF';
+      badge.className = 'badge';
+    }
     // État inactif explicite : le bouton stop indique qu'aucune recherche n'est active
     if (typeof renderStopIdle === 'function') renderStopIdle();
     else {
