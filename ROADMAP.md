@@ -1,6 +1,6 @@
 # Roadmap Autonome — xdptdr
 
-_Dernière mise à jour : 2026-12-14T09:59:41+01:00_
+_Dernière mise à jour : 2026-12-14T10:05:51+01:00_
 
 - [x] **Phase 1 — Audit exhaustif** (`DONE` — 2026-12-13T00:31:26+01:00)
   - Audit statique consolidé dans AUDIT.md : 35 défauts et risques, répartis en sécurité/confidentialité, qualité de recherche, API/stockage, UX/accessibilité, tests et déploiement. Aucun runtime ni test utilisé; revue BrowserOS bloquée par Hub arrêté.
@@ -48,8 +48,8 @@ _Dernière mise à jour : 2026-12-14T09:59:41+01:00_
   - GET unique vers Validatus, limit=10/offset=0: HTTP 200 application/json; clés de premier niveau nodes,pagination; nodes_count=10; pagination next_key:string non vide et total:string de valeur numérique 0. Le total contradictoire confirme la cause du rejet interne; la doc officielle indique que total ne doit être demandé qu’avec count_total. Aucun node/address/remote/prix/cursor ou JSON brut divulgué; pas de retry/fallback/code modifié dans ce jalon.
 - [x] **Phase 2q — Ignorer le total LCD non sollicité** (`DONE` — 2026-12-13T20:09:59+01:00)
   - Le parseur ne lit/valide/stocke plus pagination.total car count_total n’est pas demandé. next_key pilote la continuation; l’offset sert de repli dans le segment et une page pleine au plafond sans key échoue fermé. Tests Sentinel/Hub 50/50, CI 206/206, py_compile et diff-check passent. Aucun appel live.
-- [ ] **Phase 2r — Vérifier tunnel et kill switch dans un runtime isolé** (`IN_PROGRESS` — 2026-12-13T20:37:57+01:00)
-  - L’image locale a été reconstruite et le conteneur réseau none valide le healthcheck, TUNSETIFF, OUTPUT DROP, loopback permis et egress synthétique bloqué. Prochaine vérification: connecter un candidat dont tous les prix ont été confirmés zéro, dans un conteneur éphémère avec les sources à jour et kill switch activé; confirmer interface/route/egress VPN par checks non-identifiants, puis arrêter/nettoyer. Ne jamais appeler Hub/SearXNG ou le moteur d’identité dans ce jalon.
+- [-] **Phase 2r — Vérifier tunnel et kill switch dans un runtime isolé** (`BLOCKED` — 2026-12-14T10:05:51+01:00)
+  - Cause: les validations restantes exigent une connexion Sentinel; `dvpncli connect` applique un coût de gas non nul (0.1udvpn par défaut) et aucun budget on-chain n’est autorisé. Le gate Podman rootless échoue aussi sur newuidmap dans ce runner. Condition de reprise: utilisateur autorisant explicitement un budget ou validation d’un chemin de tunnel sans transaction, et runner isolé avec user namespace rootless fonctionnel. Les tests de healthcheck, TUN synthétique, OUTPUT DROP et egress bloqué restent validés; aucun nœud connecté.
 - [x] **Phase 2s — Diagnostiquer le démarrage Sentinel sans logs bruts** (`DONE` — 2026-12-13T20:31:53+01:00)
   - Le probe antérieur utilisait bien le healthcheck in-container sur 127.0.0.1:3845/health; l’image locale était périmée. L’entrypoint et le webui.py courants, montés en lecture seule dans un conteneur network none avec CLI stub et AUTO_CONNECT_VPN=false, répondent immédiatement au healthcheck; OUTPUT DROP et loopback sont actifs. Conteneurs temporaires nettoyés; le conteneur préexistant qa-sentinel-inspect2 a été laissé intact. Aucun TUN, nœud ou identité. Aucun changement de code.
 - [x] **Phase 2t — Reconstruire l’image Sentinel et vérifier TUN isolé** (`DONE` — 2026-12-13T20:37:57+01:00)
