@@ -1,5 +1,6 @@
 """Static UI journey/accessibility contracts when browser automation is unavailable."""
 
+import ast
 from html.parser import HTMLParser
 from pathlib import Path
 import re
@@ -7,6 +8,7 @@ import unittest
 
 
 HUB_DIR = Path(__file__).resolve().parent.parent / "containers" / "hub"
+SENTINEL_WEBUI = Path(__file__).resolve().parent.parent / "containers" / "sentinel" / "webui.py"
 
 SYNTHETIC_CONTACTS = (
     {
@@ -176,6 +178,103 @@ class TestUIJourneyContracts(unittest.TestCase):
         self.assertRegex(rules, r"\.dossier-actions\s*\{[^}]*min-width:\s*0")
         self.assertRegex(rules, r"\.dossier-actions\s*>\s*button\s*\{[^}]*min-height:\s*44px")
         self.assertNotRegex(rules, r"\.dossier-actions\s*\{[^}]*display:\s*none")
+
+
+class TestSentinelMobileLayoutContract(unittest.TestCase):
+    """Check the actual inline Sentinel layout rules at narrow viewport widths.
+
+    This is a deterministic CSS contract test, not a browser layout measurement. The
+    exploratory BrowserOS review is responsible for confirming the rendered result.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        source = SENTINEL_WEBUI.read_text(encoding="utf-8")
+        module = ast.parse(source, filename=str(SENTINEL_WEBUI))
+        assignment = next(
+            node for node in module.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "HTML_PAGE" for target in node.targets)
+        )
+        cls.html = ast.literal_eval(assignment.value)
+        style = re.search(r"<style>([\s\S]*?)</style>", cls.html)
+        if style is None:
+            raise AssertionError("Sentinel HTML_PAGE must contain its inline style block")
+        cls.css = style.group(1)
+
+    @classmethod
+    def css_properties(cls, selector):
+        rule = re.search(rf"(?m)^\s*{re.escape(selector)}\s*\{{([^}}]*)\}}", cls.css)
+        if rule is None:
+            raise AssertionError(f"Missing Sentinel CSS rule for {selector}")
+        return {
+            name.strip(): value.strip()
+            for declaration in rule.group(1).split(";")
+            if ":" in declaration
+            for name, value in [declaration.split(":", 1)]
+        }
+
+    def test_grid_and_node_form_constraints_fit_320px_and_280px_viewports(self):
+        self.assertRegex(self.html, r'<meta\s+name="viewport"\s+content="width=device-width')
+        global_rules = self.css_properties("*")
+        self.assertEqual(global_rules.get("box-sizing"), "border-box")
+
+        body = self.css_properties("body")
+        padding = re.fullmatch(r"(\d+)px", body.get("padding", ""))
+        self.assertIsNotNone(padding, body)
+        body_padding = int(padding.group(1))
+
+        grid = self.css_properties(".grid")
+        template = re.fullmatch(
+            r"repeat\(auto-fit,\s*minmax\(min\(100%,\s*(\d+)px\),\s*1fr\)\)",
+            grid.get("grid-template-columns", ""),
+        )
+        self.assertIsNotNone(
+            template,
+            "The grid's minimum track must shrink to its available width below its preferred 280px.",
+        )
+        preferred_track_width = int(template.group(1))
+
+        card = self.css_properties(".card")
+        card_padding = re.fullmatch(r"(\d+)px", card.get("padding", ""))
+        self.assertIsNotNone(card_padding, card)
+        card_border = re.match(r"(\d+)px\s+solid\b", card.get("border", ""))
+        self.assertIsNotNone(card_border, card)
+        horizontal_card_inset = 2 * int(card_padding.group(1)) + 2 * int(card_border.group(1))
+
+        row = self.css_properties(".row")
+        self.assertEqual(row.get("flex-wrap"), "wrap", row)
+
+        field = self.css_properties("input[type=text]")
+        field_minimum = re.fullmatch(r"min\((\d+)px,\s*100%\)", field.get("min-width", ""))
+        self.assertIsNotNone(field_minimum, field)
+        preferred_field_width = int(field_minimum.group(1))
+        self.assertEqual(field.get("max-width"), "100%", field)
+
+        for viewport_width in (320, 280):
+            with self.subTest(viewport_width=viewport_width):
+                available_page_width = viewport_width - (2 * body_padding)
+                self.assertGreater(available_page_width, 0)
+                # Both test widths leave room for only one grid track. `min(100%, 280px)`
+                # therefore resolves to the available page width, preventing page overflow.
+                self.assertLess(available_page_width, preferred_track_width)
+                rendered_track_width = min(available_page_width, preferred_track_width)
+                self.assertLessEqual(rendered_track_width, available_page_width)
+
+                card_content_width = rendered_track_width - horizontal_card_inset
+                self.assertGreater(card_content_width, 0)
+                # The input's min(220px, 100%) and max-width:100% let the field shrink to
+                # this content width (194px at 280px viewport); flex-wrap moves its button
+                # to another line instead of forcing the row wider than the card.
+                rendered_input_minimum = min(preferred_field_width, card_content_width)
+                self.assertLessEqual(rendered_input_minimum, card_content_width)
+                self.assertLessEqual(card_content_width, rendered_track_width)
+
+    def test_autoconnect_error_remains_announced_in_the_narrow_layout(self):
+        self.assertRegex(
+            self.html,
+            r'<p\s+id="autoconnect-error"[^>]*role="status"[^>]*aria-live="polite"',
+        )
 
 
 if __name__ == "__main__":
