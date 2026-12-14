@@ -227,7 +227,9 @@ def init_db():
     with _DB_LOCK:
         # LOT 5 : schéma & migrations délégués à vault_storage (idempotent)
         vault_storage.init_db(DB_PATH, DATA_DIR)
-        conn = _connect()
+        # Keep initialization/migration outside the public _connect seam: callers
+        # may patch that helper to exercise a later domain operation's DB failure.
+        conn = vault_storage.connect(DB_PATH, DATA_DIR)
         try:
             vault_schema.migrate_executed_queries(
                 conn,
